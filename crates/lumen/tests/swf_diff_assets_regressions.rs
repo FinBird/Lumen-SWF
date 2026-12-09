@@ -644,3 +644,113 @@ fn edited_renumbered_sprite_keeps_its_symbol_name() {
         "the normalized hash of the edited timeline must ignore file ids"
     );
 }
+
+#[test]
+fn companion_edits_and_id_shifts_are_mirror_symmetric() {
+    let movie = |name, id, extra| {
+        swf(
+            10,
+            vec![
+                binary(7, b"font"),
+                font_name(7, name),
+                export_name(7, "face"),
+                binary(id, b"fixed"),
+                export_name(id, "shifted"),
+                extra,
+            ],
+        )
+    };
+    let old = movie("Old Name", 20, binary(40, b"old only"));
+    let new = movie("New Name", 21, binary(41, b"new only"));
+    let opts = assets_only(&[DiffKind::Export(Kind::BinaryData)]);
+    let forward = diff_swfs(&old, &new, &opts).unwrap();
+    let reverse = diff_swfs(&new, &old, &opts).unwrap();
+    assert!(forward.is_complete() && reverse.is_complete());
+    assert_eq!(forward.summary, reverse.summary);
+    assert_eq!(
+        (
+            forward.summary.added,
+            forward.summary.removed,
+            forward.summary.modified
+        ),
+        (1, 1, 2)
+    );
+    assert_eq!(forward.assets.len(), 4);
+    assert_eq!(reverse.assets.len(), forward.assets.len());
+
+    let change = |report, key| &asset(report, key).unwrap().change;
+    for (a, b, key, id) in [
+        (&forward, &reverse, "binaryData:41", 41),
+        (&reverse, &forward, "binaryData:40", 40),
+    ] {
+        let AssetChange::Added {
+            new_id,
+            new_sha256,
+            new_bytes,
+        } = change(a, key)
+        else {
+            panic!("expected added {key}: {a:#?}");
+        };
+        assert_eq!(*new_id, Some(id));
+        assert_eq!(
+            change(b, key),
+            &AssetChange::Removed {
+                old_id: *new_id,
+                old_sha256: new_sha256.clone(),
+                old_bytes: *new_bytes,
+            }
+        );
+    }
+    let AssetChange::Modified {
+        old_id,
+        new_id,
+        old_sha256,
+        new_sha256,
+        old_bytes,
+        new_bytes,
+        details,
+        text_hunks,
+    } = change(&forward, "face")
+    else {
+        panic!("{forward:#?}");
+    };
+    assert_ne!(old_sha256, new_sha256);
+    assert!(!details.is_empty());
+    assert!(text_hunks.is_empty());
+    assert_eq!(
+        change(&reverse, "face"),
+        &AssetChange::Modified {
+            old_id: *new_id,
+            new_id: *old_id,
+            old_sha256: new_sha256.clone(),
+            new_sha256: old_sha256.clone(),
+            old_bytes: *new_bytes,
+            new_bytes: *old_bytes,
+            details: details
+                .iter()
+                .map(|detail| lumen::diff::FieldChange {
+                    field: detail.field.clone(),
+                    old: detail.new.clone(),
+                    new: detail.old.clone(),
+                })
+                .collect(),
+            text_hunks: Vec::new(),
+        }
+    );
+    let AssetChange::IdShifted {
+        old_id: 20,
+        new_id: 21,
+        sha256,
+    } = change(&forward, "shifted")
+    else {
+        panic!("{forward:#?}");
+    };
+    assert_eq!(
+        change(&reverse, "shifted"),
+        &AssetChange::IdShifted {
+            old_id: 21,
+            new_id: 20,
+            sha256: sha256.clone()
+        }
+    );
+}

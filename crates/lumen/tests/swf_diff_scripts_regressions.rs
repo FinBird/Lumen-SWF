@@ -1,5 +1,5 @@
 use lumen::abc::{ns_kind, pool, Abc, Class, Instance, MethodBody, MethodInfo, Script, Trait, TraitData};
-use lumen::diff::{diff_swfs, write_stat, write_unified, DiffKind, DiffOptions, ScriptChange};
+use lumen::diff::{diff_swfs, write_stat, write_unified, DiffKind, DiffOptions, DiffReport, ScriptChange};
 use lumen::export::Kind;
 use lumen::tags::code;
 use lumen::types::Rect;
@@ -52,7 +52,7 @@ fn method(abc: &mut Abc, bytes: &[u8]) -> usize {
     method
 }
 
-fn const_trait(abc: &mut Abc, name: &str, value: i32) -> Trait {
+fn const_trait(abc: &mut Abc, name: &str, value: i32, slot_id: usize) -> Trait {
     // Registers the constant value in the int pool and returns its index.
     let int_index = pool::int_id(abc, value);
     let ns = pool::ns(abc, ns_kind::PACKAGE, "");
@@ -60,7 +60,7 @@ fn const_trait(abc: &mut Abc, name: &str, value: i32) -> Trait {
         name: pool::qname(abc, ns, name),
         attrs: 0,
         data: TraitData::Const {
-            slot_id: 0,
+            slot_id,
             type_name: 0,
             value: Some(lumen::abc::ValueKind {
                 kind: 0x03,
@@ -76,6 +76,10 @@ fn const_trait(abc: &mut Abc, name: &str, value: i32) -> Trait {
 /// script initializer; `first_method_early` controls the method pool order without changing
 /// any program semantics.
 fn multi_class_abc(init_body: &[u8], between: i32, tail: i32, first_method_early: bool) -> Swf {
+    multi_class_abc_slots(init_body, between, tail, first_method_early, 0)
+}
+
+fn multi_class_abc_slots(init_body: &[u8], between: i32, tail: i32, first_method_early: bool, between_slot: usize) -> Swf {
     let mut abc = Abc::empty();
     let script_init = method(&mut abc, init_body);
     let cinit = method(&mut abc, &[0x47]);
@@ -115,9 +119,9 @@ fn multi_class_abc(init_body: &[u8], between: i32, tail: i32, first_method_early
     }
     // One script holds both class traits; the consts between and after them are the
     // orphaned top-level ones under test.
-    let before = const_trait(&mut abc, "Before", 1);
-    let between = const_trait(&mut abc, "Between", between);
-    let tail = const_trait(&mut abc, "Tail", tail);
+    let before = const_trait(&mut abc, "Before", 1, 0);
+    let between = const_trait(&mut abc, "Between", between, between_slot);
+    let tail = const_trait(&mut abc, "Tail", tail, 0);
     abc.scripts.push(Script {
         init: script_init,
         traits: vec![
@@ -224,6 +228,67 @@ fn method_pool_and_const_ordering_changes_are_not_differences() {
     assert!(tail.contains("Tail") && tail.contains("= Integer(2)") && tail.contains("= Integer(1)"), "{fields:?}");
 }
 
+#[test]
+fn top_level_slot_changes_are_mirror_symmetric() {
+    // A changed top-level slot default stays one Modified entry in both directions, with the
+    // old/new sides swapped and no spurious Added/Removed classification.
+    let old = multi_class_abc(&[0x47], 1, 2, false);
+    let new = multi_class_abc(&[0x47], 3, 2, false);
+    let forward = diff_swfs(&old, &new, &scripts()).unwrap();
+    let reverse = diff_swfs(&new, &old, &scripts()).unwrap();
+    assert_eq!(forward.summary.modified, 1, "{forward:#?}");
+    assert_eq!(reverse.summary.modified, 1, "{reverse:#?}");
+    for report in [&forward, &reverse] {
+        assert_eq!((report.summary.added, report.summary.removed), (0, 0), "{report:#?}");
+    }
+
+    let between_fields = |report: &DiffReport| -> Vec<(String, String, String)> {
+        report
+            .scripts
+            .iter()
+            .flat_map(|script| match &script.change {
+                ScriptChange::Modified { structure, .. } => structure
+                    .iter()
+                    .filter(|f| f.field.contains("Between"))
+                    .map(|f| (f.field.clone(), f.old.clone(), f.new.clone()))
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect()
+    };
+    let forward_fields = between_fields(&forward);
+    assert_eq!(forward_fields.len(), 1, "{forward:#?}");
+    assert!(forward_fields[0].1.contains("Integer(1)") && forward_fields[0].2.contains("Integer(3)"), "{forward_fields:?}");
+    let reverse_fields = between_fields(&reverse);
+    assert_eq!(reverse_fields.len(), 1, "{reverse:#?}");
+    assert_eq!(reverse_fields[0].1, forward_fields[0].2, "reverse old must be forward new");
+    assert_eq!(reverse_fields[0].2, forward_fields[0].1, "reverse new must be forward old");
+
+    // The slot id itself (visible only under strict mode) mirrors the same way.
+    let strict = DiffOptions { strict: true, ..scripts() };
+    let old = multi_class_abc_slots(&[0x47], 1, 2, false, 0);
+    let new = multi_class_abc_slots(&[0x47], 1, 2, false, 1);
+    let forward = diff_swfs(&old, &new, &strict).unwrap();
+    let reverse = diff_swfs(&new, &old, &strict).unwrap();
+    for report in [&forward, &reverse] {
+        assert_eq!(
+            (report.summary.added, report.summary.removed, report.summary.modified),
+            (0, 0, 1),
+            "{report:#?}"
+        );
+    }
+    let forward_fields = between_fields(&forward);
+    assert_eq!(forward_fields.len(), 1, "{forward:#?}");
+    assert!(
+        forward_fields[0].1.contains("[slot 0]") && forward_fields[0].2.contains("[slot 1]"),
+        "{forward_fields:?}"
+    );
+    let reverse_fields = between_fields(&reverse);
+    assert_eq!(reverse_fields.len(), 1, "{reverse:#?}");
+    assert_eq!(reverse_fields[0].1, forward_fields[0].2, "reverse old must be forward new");
+    assert_eq!(reverse_fields[0].2, forward_fields[0].1, "reverse new must be forward old");
+}
+
 // -- PR2: explicit incompleteness and raw-ABC fallback --------------------------------------
 
 /// A DoABC2 tag whose payload is not a parsable ABC.
@@ -284,6 +349,41 @@ fn one_sided_parse_failure_reports_the_failing_side() {
     assert!(report.scripts.iter().any(|script| script.key == "demo.First"), "{report:#?}");
     assert!(report.scripts.iter().any(|script| script.key == "demo.Second"), "{report:#?}");
     assert!(report.scripts.iter().any(|script| script.key.contains("script initializer")), "{report:#?}");
+}
+
+#[test]
+fn one_sided_parse_failure_is_mirror_symmetric() {
+    let valid = multi_class_abc(&[0x47], 1, 2, false);
+    let broken = swf(vec![broken_abc(b"\xde\xad\xbe\xef")]);
+    let forward = diff_swfs(&valid, &broken, &scripts()).unwrap();
+    let reverse = diff_swfs(&broken, &valid, &scripts()).unwrap();
+
+    // The failure is pinned to the broken side, whichever direction it sits on.
+    assert_eq!(forward.incomplete.len(), 1, "{forward:#?}");
+    assert_eq!(reverse.incomplete.len(), 1, "{reverse:#?}");
+    assert_eq!(forward.incomplete[0].side, "new", "{forward:#?}");
+    assert_eq!(reverse.incomplete[0].side, "old", "{reverse:#?}");
+    assert_eq!(forward.incomplete[0].location, reverse.incomplete[0].location);
+    assert!(forward.incomplete[0].reason.contains("failed to parse"), "{forward:#?}");
+    assert!(reverse.incomplete[0].reason.contains("failed to parse"), "{reverse:#?}");
+    assert_eq!(forward.incomplete[0].raw_bytes_differ, None, "one side carries no bytes");
+    assert_eq!(reverse.incomplete[0].raw_bytes_differ, None, "one side carries no bytes");
+    assert!(!forward.is_complete() && !reverse.is_complete());
+
+    // Everything indexed from the valid side is Removed forward and Added in reverse.
+    assert!(forward.scripts.iter().all(|s| matches!(s.change, ScriptChange::Removed { .. })), "{forward:#?}");
+    assert!(reverse.scripts.iter().all(|s| matches!(s.change, ScriptChange::Added { .. })), "{reverse:#?}");
+    let removed: Vec<&str> = forward.scripts.iter().map(|s| s.key.as_str()).collect();
+    let added: Vec<&str> = reverse.scripts.iter().map(|s| s.key.as_str()).collect();
+    assert_eq!(removed, added, "the mirrored direction must cover the same keys");
+    assert_eq!(removed.len(), 3, "{forward:#?}");
+    assert_eq!(forward.summary.removed, reverse.summary.added);
+    assert_eq!(forward.summary.removed, 3);
+    for report in [&forward, &reverse] {
+        assert_eq!(report.summary.modified, 0, "{report:#?}");
+        assert!(report.has_differences(), "{report:#?}");
+    }
+    assert_eq!((forward.summary.added, reverse.summary.removed), (0, 0));
 }
 
 #[test]
