@@ -303,10 +303,10 @@ impl Order3 {
             q = -2.0 * q.sqrt();
             t = self.refine(a, b, c, y, q * math::cos(theta / 3.0) - a_3);
             if t < 0.0 {
-                t = self.refine(a, b, c, y, q * math::cos((theta + 6.283185307179586) / 3.0) - a_3);
+                t = self.refine(a, b, c, y, q * math::cos((theta + std::f64::consts::TAU) / 3.0) - a_3);
             }
             if t < 0.0 {
-                t = self.refine(a, b, c, y, q * math::cos((theta - 6.283185307179586) / 3.0) - a_3);
+                t = self.refine(a, b, c, y, q * math::cos((theta - std::f64::consts::TAU) / 3.0) - a_3);
             }
         } else {
             let neg = r < 0.0;

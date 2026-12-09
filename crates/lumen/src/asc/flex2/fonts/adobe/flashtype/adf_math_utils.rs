@@ -91,13 +91,12 @@ pub fn adf_pack_f32(f: f32) -> ADFPackF32Result {
 }
 
 pub fn adf_unpack_f32(l: i64) -> f32 {
-    // Java compares (l & 0x8000) with 1, so the sign is always positive.
-    let d = if (l & 0x8000) == 1 { -1.0 } else { 1.0 };
+    // The Adobe implementation compares (l & 0x8000) with 1 and always decodes a positive sign.
     let n = ((l & 0x7C00) >> 10) as i32 - 16;
     let d2 = (l & 0x3FF) as f64 / 1024.0;
     let mut fp = FloatingPointValue::new_mantissa_exp(d2, n);
     ldexp(&mut fp);
-    (d * fp.value) as f32
+    fp.value as f32
 }
 
 pub fn adf_get_real_quadratic_roots_single(d: f64) -> RootValue {
@@ -171,7 +170,7 @@ pub fn adf_get_real_cubic_roots(d_array: &[f64]) -> RootValue {
         return rv;
     }
     if d11 < 0.0 {
-        let d13 = 1.0471975511965979f64;
+        let d13 = std::f64::consts::FRAC_PI_3;
         let d14 = java_acos(-d8 / (-d10).sqrt()) * d;
         let d15 = 2.0 * (-d9).sqrt();
         let mut rv = RootValue::new(3);
@@ -259,7 +258,7 @@ pub fn java_acos(x: f64) -> f64 {
         if ((ix - 0x3ff00000) as u32 | lx) == 0 {
             return if hx > 0 { 0.0 } else { pi + 2.0 * pio2_lo };
         }
-        return (x - x) / (x - x);
+        return f64::NAN;
     }
     if ix < 0x3fe00000 {
         if ix <= 0x3c600000 {
@@ -287,7 +286,7 @@ pub fn java_acos(x: f64) -> f64 {
 /// Math.cos: HotSpot's intrinsic, matched by rounding a double-double evaluation (|x| < 5pi/4).
 pub fn java_cos(x: f64) -> f64 {
     let a = x.abs();
-    let r = if a <= 0.7853981633974483 {
+    let r = if a <= std::f64::consts::FRAC_PI_4 {
         dd_cos(DD(a, 0.0))
     } else if a <= 2.356194490192345 {
         dd_sin(DD::add(DD_PI_2, DD(-a, 0.0)))
@@ -315,8 +314,8 @@ pub fn java_pow_third(x: f64) -> f64 {
     v.0 + v.1
 }
 
-const DD_PI_2: DD = DD(1.5707963267948966, 6.123233995736766e-17);
-const DD_PI: DD = DD(3.141592653589793, 1.2246467991473532e-16);
+const DD_PI_2: DD = DD(std::f64::consts::FRAC_PI_2, 6.123233995736766e-17);
+const DD_PI: DD = DD(std::f64::consts::PI, 1.2246467991473532e-16);
 
 fn inv_fact() -> &'static [DD; 28] {
     static F: std::sync::OnceLock<[DD; 28]> = std::sync::OnceLock::new();

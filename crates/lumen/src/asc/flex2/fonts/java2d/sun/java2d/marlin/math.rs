@@ -107,7 +107,7 @@ pub fn acos(x: f64) -> f64 {
                 return pi + 2.0 * pio2_lo;
             }
         }
-        return (x - x) / (x - x);
+        return f64::NAN;
     }
     if ix < 0x3fe00000 {
         if ix <= 0x3c600000 {

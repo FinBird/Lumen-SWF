@@ -127,7 +127,9 @@ fn long_5_pow(i: i32) -> i64 {
 
 fn estimate_dec_exp(fract_bits: i64, bin_exp: i32) -> i32 {
     let d2 = f64::from_bits((1023u64 << 52) | (fract_bits as u64 & SIGNIF));
-    let d = (d2 - 1.5) * 0.289529654 + 0.176091259 + bin_exp as f64 * 0.301029995663981;
+    // FloatingDecimal uses a rounded coefficient that differs from LOG10_2.
+    const BIN_EXP_FACTOR: f64 = f64::from_bits(0x3fd3_4413_509f_79fb);
+    let d = (d2 - 1.5) * 0.289529654 + 0.176091259 + bin_exp as f64 * BIN_EXP_FACTOR;
     let bits = d.to_bits();
     let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023;
     let negative = bits >> 63 != 0;

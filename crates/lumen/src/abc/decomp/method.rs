@@ -1233,8 +1233,11 @@ fn stored_through_temporary(sub: &It, killed: &FxHashSet<i32>) -> bool {
 /// peephole pass compiles `setlocal r; getlocal r` to `dup; setlocal r`, which is where the chain came from.
 fn split_chain(current: &It, sub: &It, reg: i32) -> bool {
     let assigns = matches!(current.borrow().k, K::SetLocal { .. } | K::SetSlot { .. } | K::SetProperty { .. } | K::InitProperty { .. } | K::SetSuper { .. });
+    if !assigns {
+        return false;
+    }
     let mut p = current.clone();
-    while assigns {
+    loop {
         let Some(v) = p.borrow().value.clone() else { return false };
         if same(&v, sub) {
             let ty = match &sub.borrow().k {
@@ -1250,7 +1253,6 @@ fn split_chain(current: &It, sub: &It, reg: i32) -> bool {
         }
         p = v;
     }
-    false
 }
 
 fn items_on_line(item: &It) -> Vec<It> {
