@@ -1,0 +1,220 @@
+use super::{DiffLine, TextHunk};
+
+#[derive(Clone, Copy)]
+enum Edit {
+    Equal,
+    Delete,
+    Insert,
+}
+
+// The trace stores one entry per reachable diagonal. Cap it at about 16 MiB on 64-bit hosts.
+const MAX_DISTANCE: usize = 2048;
+
+fn before(layer: &[usize], diagonal: usize) -> bool {
+    diagonal == 0 || (diagonal < layer.len() && layer[diagonal - 1] < layer[diagonal])
+}
+
+fn myers(old: &[String], new: &[String]) -> Option<Vec<Edit>> {
+    let mut trace: Vec<Vec<usize>> = Vec::new();
+    for distance in 0..=old.len().saturating_add(new.len()).min(MAX_DISTANCE) {
+        let mut layer = Vec::with_capacity(distance + 1);
+        for diagonal in 0..=distance {
+            let mut x = if let Some(prev) = trace.last() {
+                if before(prev, diagonal) {
+                    prev[diagonal]
+                } else {
+                    prev[diagonal - 1] + 1
+                }
+            } else {
+                0
+            };
+            let mut y = (x + distance).checked_sub(2 * diagonal).expect("valid Myers diagonal");
+            while x < old.len() && y < new.len() && old[x] == new[y] {
+                x += 1;
+                y += 1;
+            }
+            if x == old.len() && y == new.len() {
+                let mut edits = Vec::with_capacity(old.len() + new.len());
+                let mut diagonal = diagonal;
+                for (d, prev) in trace.iter().enumerate().rev() {
+                    let insert = before(prev, diagonal);
+                    let prev_diagonal = if insert { diagonal } else { diagonal - 1 };
+                    let prev_x = prev[prev_diagonal];
+                    let prev_y = prev_x + d - 2 * prev_diagonal;
+                    while x > prev_x && y > prev_y {
+                        edits.push(Edit::Equal);
+                        x -= 1;
+                        y -= 1;
+                    }
+                    edits.push(if insert { Edit::Insert } else { Edit::Delete });
+                    (x, y, diagonal) = (prev_x, prev_y, prev_diagonal);
+                }
+                edits.extend(std::iter::repeat_n(Edit::Equal, x));
+                edits.reverse();
+                return Some(edits);
+            }
+            layer.push(x);
+        }
+        trace.push(layer);
+    }
+    None
+}
+
+pub(super) fn diff_lines(old: &[String], new: &[String], context_lines: usize, header_note: Option<String>) -> Vec<TextHunk> {
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_middle = &old[prefix..old.len() - suffix];
+    let new_middle = &new[prefix..new.len() - suffix];
+    if old_middle.is_empty() && new_middle.is_empty() {
+        return Vec::new();
+    }
+    let (edits, header_note) = if old_middle.is_empty() {
+        (vec![Edit::Insert; new_middle.len()], header_note)
+    } else if new_middle.is_empty() {
+        (vec![Edit::Delete; old_middle.len()], header_note)
+    } else if let Some(edits) = myers(old_middle, new_middle) {
+        (edits, header_note)
+    } else {
+        let mut edits = vec![Edit::Delete; old_middle.len()];
+        edits.extend(std::iter::repeat_n(Edit::Insert, new_middle.len()));
+        let note = "edit distance limit reached";
+        (
+            edits,
+            Some(header_note.map_or_else(|| note.to_owned(), |header| format!("{header} ({note})"))),
+        )
+    };
+
+    let before = prefix.min(context_lines);
+    let after = suffix.min(context_lines);
+    let edits: Vec<_> = std::iter::repeat_n(Edit::Equal, before)
+        .chain(edits)
+        .chain(std::iter::repeat_n(Edit::Equal, after))
+        .collect();
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for (index, edit) in edits.iter().enumerate() {
+        if matches!(edit, Edit::Equal) {
+            continue;
+        }
+        let start = index.saturating_sub(context_lines);
+        let end = index.saturating_add(context_lines).saturating_add(1).min(edits.len());
+        if let Some(last) = ranges.last_mut().filter(|range| start <= range.end) {
+            last.end = end;
+        } else {
+            ranges.push(start..end);
+        }
+    }
+
+    let (mut x, mut y, mut pos) = (prefix - before, prefix - before, 0);
+    ranges
+        .into_iter()
+        .map(|range| {
+            for edit in &edits[pos..range.start] {
+                x += usize::from(!matches!(edit, Edit::Insert));
+                y += usize::from(!matches!(edit, Edit::Delete));
+            }
+            let (old_offset, new_offset) = (x, y);
+            let lines = edits[range.clone()]
+                .iter()
+                .map(|edit| match edit {
+                    Edit::Equal => {
+                        x += 1;
+                        y += 1;
+                        DiffLine::Context(old[x - 1].clone())
+                    }
+                    Edit::Delete => {
+                        x += 1;
+                        DiffLine::Delete(old[x - 1].clone())
+                    }
+                    Edit::Insert => {
+                        y += 1;
+                        DiffLine::Insert(new[y - 1].clone())
+                    }
+                })
+                .collect();
+            pos = range.end;
+            let (old_lines, new_lines) = (x - old_offset, y - new_offset);
+            TextHunk {
+                old_start: old_offset + usize::from(old_lines != 0),
+                old_lines,
+                new_start: new_offset + usize::from(new_lines != 0),
+                new_lines,
+                header_note: header_note.clone(),
+                lines,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(text: &str) -> Vec<String> {
+        text.lines().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn splits_and_merges_context() {
+        let old = lines("a\nb\nc\nd\ne\nf\ng");
+        let new = lines("a\nB\nc\nd\ne\nF\ng");
+        let split = diff_lines(&old, &new, 1, None);
+        assert_eq!(split.len(), 2);
+        assert_eq!((split[1].old_start, split[1].old_lines), (5, 3));
+        let merged = diff_lines(&old, &new, 2, None);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].old_lines, 7);
+        let insertion = diff_lines(&[], &new, 0, None);
+        assert_eq!((insertion[0].old_start, insertion[0].new_start), (0, 1));
+    }
+
+    #[test]
+    fn bounds_the_trace_for_disjoint_rewrites() {
+        let count = MAX_DISTANCE / 2 + 1;
+        let old = vec!["old".into(); count];
+        let new = vec!["new".into(); count];
+        let hunks = diff_lines(&old, &new, 0, None);
+        let [hunk] = hunks.as_slice() else {
+            panic!("expected one replacement hunk")
+        };
+        assert_eq!((hunk.old_lines, hunk.new_lines), (count, count));
+        assert_eq!(hunk.header_note.as_deref(), Some("edit distance limit reached"));
+        assert!(hunk.lines[..count].iter().all(|line| matches!(line, DiffLine::Delete(_))));
+        assert!(hunk.lines[count..].iter().all(|line| matches!(line, DiffLine::Insert(_))));
+    }
+
+    #[test]
+    fn myers_matches_small_lcs_distances() {
+        for a in 0..32 {
+            for b in 0..32 {
+                let make = |n: usize| format!("{n:b}").chars().map(|c| c.to_string()).collect::<Vec<_>>();
+                let (old, new) = (make(a), make(b));
+                let mut lcs = vec![vec![0; new.len() + 1]; old.len() + 1];
+                for (i, x) in old.iter().enumerate() {
+                    for (j, y) in new.iter().enumerate() {
+                        lcs[i + 1][j + 1] = if x == y { lcs[i][j] + 1 } else { lcs[i][j + 1].max(lcs[i + 1][j]) };
+                    }
+                }
+                let edits = myers(&old, &new).unwrap();
+                let (mut i, mut j, mut equal) = (0, 0, 0);
+                for edit in edits {
+                    match edit {
+                        Edit::Equal => {
+                            assert_eq!(old[i], new[j]);
+                            i += 1;
+                            j += 1;
+                            equal += 1;
+                        }
+                        Edit::Delete => i += 1,
+                        Edit::Insert => j += 1,
+                    }
+                }
+                assert_eq!((i, j, equal), (old.len(), new.len(), lcs[old.len()][new.len()]));
+            }
+        }
+    }
+}

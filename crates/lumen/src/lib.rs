@@ -7,6 +7,7 @@ pub mod asc;
 pub mod bundle;
 pub mod action;
 pub mod container;
+pub mod diff;
 pub mod edit;
 pub mod error;
 pub mod export;

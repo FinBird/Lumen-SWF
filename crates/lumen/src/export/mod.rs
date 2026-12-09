@@ -30,7 +30,7 @@ use crate::render::{raster, Renderer};
 use crate::tags::{code::*, Tag, Timeline};
 use crate::Swf;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Kind {
     Images,

@@ -10,7 +10,7 @@ use crate::Swf;
 
 use super::ActionList;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
     DoAction,
     DoInitAction,
@@ -202,7 +202,7 @@ fn key_part(key: u32, file: bool) -> String {
 }
 
 /// BUTTONCONDACTION `getHeader`.
-fn button_header(flags: u16, key: u32, file: bool) -> String {
+pub(crate) fn button_header(flags: u16, key: u32, file: bool) -> String {
     let bit = |n: u32| flags & (1 << (15 - n)) != 0;
     // Bit order: IdleToOverDown, OutDownToIdle, OutDownToOverDown, OverDownToOutDown,
     // OverDownToOverUp, OverUpToOverDown, OverUpToIdle, IdleToOverUp, KeyPress(7), OverDownToIdle.
@@ -235,7 +235,7 @@ fn button_header(flags: u16, key: u32, file: bool) -> String {
 }
 
 /// CLIPEVENTFLAGS `getHeader`; `flags` holds the 32 flag bits from the high bit down.
-fn clip_header(flags: u32, key: u32, file: bool) -> String {
+pub(crate) fn clip_header(flags: u32, key: u32, file: bool) -> String {
     let bit = |n: u32| flags & (1 << (31 - n)) != 0;
     let mut ret = "";
     for (n, name) in [(0, "keyUp"), (1, "keyDown"), (2, "mouseUp"), (3, "mouseDown"), (4, "mouseMove"), (5, "unload"), (6, "enterFrame"), (7, "load"), (15, "data")] {
@@ -304,7 +304,7 @@ fn clip_flags(r: &mut Reader, version: u8) -> crate::error::Result<u32> {
 
 /// The clip action records of a PlaceObject2/3/4 body as (flags, key, start, end), with the
 /// placed character, depth and the offset of AllEventFlags.
-fn clip_actions(tag: &Tag, version: u8) -> Option<(i32, u16, Vec<(u32, u32, usize, usize)>, usize)> {
+pub(crate) fn clip_actions(tag: &Tag, version: u8) -> Option<(i32, u16, Vec<(u32, u32, usize, usize)>, usize)> {
     if let Some((character, depth, recs, all_at, _)) = place_layout(tag, version) {
         return Some((character, depth, recs, all_at));
     }
@@ -427,7 +427,7 @@ fn skip_button_records(r: &mut Reader, v2: bool) -> crate::error::Result<()> {
 }
 
 /// DefineButton2 condition records as (flags, key, start, end).
-fn button_conds(tag: &Tag) -> Vec<(u16, u32, usize, usize)> {
+pub(crate) fn button_conds(tag: &Tag) -> Vec<(u16, u32, usize, usize)> {
     let mut r = Reader::new(&tag.body);
     let mut out = Vec::new();
     let ok = (|| -> crate::error::Result<bool> {
@@ -457,7 +457,7 @@ fn button_conds(tag: &Tag) -> Vec<(u16, u32, usize, usize)> {
     out
 }
 
-fn button_actions_start(tag: &Tag) -> Option<usize> {
+pub(crate) fn button_actions_start(tag: &Tag) -> Option<usize> {
     let mut r = Reader::new(&tag.body);
     r.u16().ok()?;
     skip_button_records(&mut r, false).ok()?;

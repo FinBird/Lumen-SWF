@@ -1,7 +1,9 @@
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use lumen::diff::{self, DiffKind, DiffOptions, ScriptMode};
 use lumen::export::{Exporter, Kind, Options};
 use lumen::tree::{self, Node};
 use lumen::{Compression, SaveOptions, Swf};
@@ -30,6 +32,8 @@ With a Flex SDK (FLEX_HOME, or +flexlib=<sdk>/frameworks) the SDK's flex-config.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Compare the headers, assets, and scripts of two SWFs
+    Diff(DiffArgs),
     /// Print the header and any parse warnings
     #[command(after_help = "Examples:
   lumen-swf-cli info movie.swf")]
@@ -662,9 +666,119 @@ fn parse_batch_manifest(manifest: &Path) -> Result<Vec<lumen::export::batch::Bat
     Ok(inputs)
 }
 
+#[derive(clap::Args)]
+struct DiffArgs {
+    old: PathBuf,
+    new: PathBuf,
+    /// Comma-separated categories, including header and export kinds
+    #[arg(long, value_delimiter = ',')]
+    kinds: Vec<String>,
+    /// Script view to emit
+    #[arg(long, value_enum, default_value = "auto")]
+    mode: DiffMode,
+    /// Script FQN or asset key prefix, or a glob containing * or ?
+    #[arg(long)]
+    filter: Option<String>,
+    /// Minimum rename similarity in percent (0 disables rename pairing)
+    #[arg(long, default_value_t = 75.0)]
+    rename_threshold: f64,
+    /// Show cosmetic changes, including pure character ID shifts
+    #[arg(long)]
+    show_cosmetic: bool,
+    /// Compare script registers, offsets, and debug instructions verbatim
+    #[arg(long)]
+    strict: bool,
+    /// Context lines around each changed hunk
+    #[arg(short = 'U', long, default_value_t = 3)]
+    context: usize,
+    #[arg(long, value_enum, default_value = "unified")]
+    format: DiffFormat,
+    /// Write to this file instead of stdout
+    #[arg(short, long)]
+    out: Option<PathBuf>,
+    /// Number of large-stack worker threads
+    #[arg(long)]
+    threads: Option<usize>,
+    /// Return 0 for identical, 1 for differences, or 2 on error
+    #[arg(long)]
+    exit_code: bool,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum DiffMode {
+    Auto,
+    As,
+    Pcode,
+    Both,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum DiffFormat {
+    Unified,
+    Stat,
+}
+
+fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
+    if !(0.0..=100.0).contains(&args.rename_threshold) {
+        return Err(anyhow!("rename threshold must be between 0 and 100 percent"));
+    }
+    if args.threads == Some(0) {
+        return Err(anyhow!("threads must be greater than zero"));
+    }
+    let opts = DiffOptions {
+        kinds: args.kinds.iter().map(|k| DiffKind::parse(k).ok_or_else(|| anyhow!("unknown diff kind '{k}'"))).collect::<Result<_>>()?,
+        script_mode: match args.mode {
+            DiffMode::Auto => ScriptMode::Auto,
+            DiffMode::As => ScriptMode::As,
+            DiffMode::Pcode => ScriptMode::Pcode,
+            DiffMode::Both => ScriptMode::Both,
+        },
+        deobfuscate,
+        strict: args.strict,
+        show_cosmetic: args.show_cosmetic,
+        rename_threshold_bps: (args.rename_threshold * 100.0).round() as u16,
+        filter: args.filter,
+        context_lines: args.context,
+    };
+    let old = open(&args.old)?;
+    let new = open(&args.new)?;
+    let report = if let Some(threads) = args.threads {
+        let pool = lumen::abc::decomp::BigStackPool::new(threads, 32 << 20)?;
+        diff::diff_swfs_with_pool(&pool, &old, &new, &opts)?
+    } else {
+        diff::diff_swfs(&old, &new, &opts)?
+    };
+    let write_report = |out: &mut dyn Write| {
+        match args.format {
+            DiffFormat::Unified => diff::write_unified(&report, out)?,
+            DiffFormat::Stat => diff::write_stat(&report, out)?,
+        }
+        out.flush()
+    };
+    if let Some(path) = args.out {
+        let mut out = io::BufWriter::new(std::fs::File::create(&path).with_context(|| format!("creating {}", path.display()))?);
+        write_report(&mut out).with_context(|| format!("writing {}", path.display()))?;
+    } else {
+        write_report(&mut io::stdout().lock()).context("writing diff to stdout")?;
+    }
+    Ok(report.has_differences())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
+        Cmd::Diff(args) => {
+            let exit_code = args.exit_code;
+            match run_diff(args, cli.deobfuscate) {
+                Ok(true) if exit_code => std::process::exit(1),
+                Ok(_) => (),
+                Err(err) if exit_code => {
+                    eprintln!("error: {err:#}");
+                    std::process::exit(2);
+                }
+                Err(err) => return Err(err),
+            }
+        }
         Cmd::Mxmlc { args } => {
             let (opts, output, configs) = mxmlc_options(&args)?;
             for c in &configs {

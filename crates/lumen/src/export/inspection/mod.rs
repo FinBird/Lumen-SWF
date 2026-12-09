@@ -943,8 +943,18 @@ impl Exporter<'_> {
         I: for<'a> Fn(PackView<'a>, PackAst<'a>) -> R + Sync,
         R: Send,
     {
-        // Phase 1: the inventory's single decode, the path/proof planning, the selection.
-        let mut inv = InputView::build("", self.swf());
+        self.inspect_as3_inventory(InputView::build("", self.swf()), plan, inspect)
+    }
+
+    /// The diff has already inventoried the input to compare raw packs before conversion.
+    pub(crate) fn inspect_as3_inventory<R, P, I>(&self, mut inv: InputView<'_>, plan: P, inspect: I) -> InputReport<R>
+    where
+        P: Fn(&InputView<'_>) -> Selection + Sync,
+        I: for<'a> Fn(PackView<'a>, PackAst<'a>) -> R + Sync,
+        R: Send,
+    {
+        debug_assert!(std::ptr::eq(inv.swf(), self.swf()));
+        // Phase 1: path/proof planning and selection on the already-decoded inventory.
         let abc_parses = inv.abcs().filter(|v| v.raw_abc().is_some()).count();
         let rounds = Rounds { input_reads: 0, swf_parses: 0, abc_parses: abc_parses as u64 };
         let input_id = inv.identity().id;

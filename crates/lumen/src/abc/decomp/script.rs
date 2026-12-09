@@ -299,6 +299,7 @@ impl<'c, 'a> Sp<'c, 'a> {
             cd: &self.cd,
             declaration_initializers: &self.declaration_initializers.values,
             absence_trustworthy,
+            ctx: Some(self.ctx),
         }
     }
 }
@@ -333,9 +334,15 @@ pub struct PackAst<'a> {
     cd: &'a ConvertData,
     declaration_initializers: &'a [DeclarationInitializerRecord],
     absence_trustworthy: bool,
+    ctx: Option<&'a Ctx<'a>>,
 }
 
 impl<'a> PackAst<'a> {
+    /// The conversion context for projecting a method body during diff inspection.
+    pub(crate) fn ctx(&self) -> Option<&'a Ctx<'a>> {
+        self.ctx
+    }
+
     /// Converted bodies in method order.
     pub fn methods(&self) -> impl Iterator<Item = (usize, &'a Result<Converted, String>)> + '_ {
         self.order.iter().map(|&m| (m, &self.convs[&m]))
@@ -537,13 +544,13 @@ fn holds_new_function(value: &It) -> bool {
 /// render prints the value only with its owning declaration, in whichever pack renders it, and
 /// an embed identifier allocated here would reorder the pool and change the printed names, and
 /// with them the paths of packs computed after this one.
-struct ProbeIdents<'a> {
+pub(crate) struct ProbeIdents<'a> {
     ids: &'a Idents,
     snapshot: Vec<(String, String)>,
 }
 
 impl<'a> ProbeIdents<'a> {
-    fn new(ids: &'a Idents) -> ProbeIdents<'a> {
+    pub(crate) fn new(ids: &'a Idents) -> ProbeIdents<'a> {
         ProbeIdents { ids, snapshot: ids.snapshot() }
     }
 }
@@ -2263,6 +2270,7 @@ returnvoid"#);
             cd: &ConvertData::default(),
             declaration_initializers: &[],
             absence_trustworthy: true,
+            ctx: None,
         };
         assert!(matches!(ast.body_states().next().expect("the instance").1, BodyState::PrintPanic), "a root print panic is visible as PrintPanic, not Ok");
         assert_eq!(ast.body_states().nth(1).unwrap().1, BodyState::Ok);
@@ -2290,6 +2298,7 @@ returnvoid"#);
             cd: &ConvertData::default(),
             declaration_initializers: &[],
             absence_trustworthy: true,
+            ctx: None,
         };
         let states: Vec<(usize, BodyState)> = ast.body_states().map(|(b, s)| (b.method, s)).collect();
         assert!(matches!(states.iter().find(|(m, _)| *m == 8).map(|(_, s)| s), Some(BodyState::CfgFallbackEmpty)), "degradation outranks the print panic: {states:?}");
