@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
@@ -530,6 +530,147 @@ fn open(path: &PathBuf) -> Result<Swf> {
     Ok(Swf::parse(&data)?)
 }
 
+/// One diff input: the file held open (its handle anchors the identity checks below). The
+/// bytes are read through the handle and released right after parsing.
+struct Input {
+    path: PathBuf,
+    handle: std::fs::File,
+}
+
+impl Input {
+    fn open(path: &PathBuf) -> Result<Self> {
+        let handle = std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+        Ok(Self { path: path.clone(), handle })
+    }
+
+    fn parse(&self) -> Result<Swf> {
+        let mut data = Vec::new();
+        (&self.handle).read_to_end(&mut data).with_context(|| format!("reading {}", self.path.display()))?;
+        Ok(Swf::parse(&data)?)
+    }
+}
+
+#[cfg(unix)]
+fn handles_alias(a: &std::fs::File, b: &std::fs::File) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let (x, y) = (a.metadata()?, b.metadata()?);
+    Ok((x.dev(), x.ino()) == (y.dev(), y.ino()))
+}
+
+#[cfg(windows)]
+mod file_id {
+    #![allow(non_snake_case)]
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+
+    /// The official 13-DWORD `BY_HANDLE_FILE_INFORMATION` (52 bytes, aligned 4).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ByHandleFileInformation {
+        dwFileAttributes: u32,
+        ftCreationTime: [u32; 2],
+        ftLastAccessTime: [u32; 2],
+        ftLastWriteTime: [u32; 2],
+        dwVolumeSerialNumber: u32,
+        nFileSizeHigh: u32,
+        nFileSizeLow: u32,
+        nNumberOfLinks: u32,
+        nFileIndexHigh: u32,
+        nFileIndexLow: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(handle: *mut core::ffi::c_void, info: *mut ByHandleFileInformation) -> i32;
+    }
+
+    /// Volume serial plus 64-bit file index: the identity Windows uses for hard links. An
+    /// unknown identity (the kernel call failed) is an error, never a "different" verdict.
+    pub fn identity(file: &std::fs::File) -> io::Result<(u32, u64)> {
+        let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
+        // SAFETY: `file` holds a valid, open kernel handle for the duration of the call
+        // (it is not closed or moved), and `info` is a valid, writable buffer of exactly
+        // `ByHandleFileInformation`'s layout.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as *mut _, info.as_mut_ptr()) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the kernel returned success, so it initialized the documented fields of
+        // the structure.
+        let info = unsafe { info.assume_init() };
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        Ok((info.dwVolumeSerialNumber, index))
+    }
+}
+
+#[cfg(windows)]
+fn handles_alias(a: &std::fs::File, b: &std::fs::File) -> io::Result<bool> {
+    Ok(file_id::identity(a)? == file_id::identity(b)?)
+}
+
+/// Whether two paths currently resolve to the same physical file, without writing to either.
+/// Unix reads `(dev, ino)` from the path metadata. Windows opens a metadata-only handle
+/// (`access_mode(0)`) of the first path and compares the kernel file identity against the
+/// second path's, so a hard link is caught before any input is read or parsed. A handle that
+/// cannot be opened (the output does not exist yet) reads "different": `open_output` later
+/// re-verifies through the real handle.
+fn same_path_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(x), Ok(y)) => (x.dev(), x.ino()) == (y.dev(), y.ino()),
+            _ => false,
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let Ok(meta) = std::fs::OpenOptions::new().access_mode(0).open(a) else {
+            return false;
+        };
+        let Ok(other) = std::fs::File::open(b) else {
+            return false;
+        };
+        handles_alias(&meta, &other).unwrap_or(false)
+    }
+}
+
+/// Whether the opened output handle is the same physical file as one of the opened inputs.
+/// Canonical paths catch case variants, 8.3 names, relative paths, symlinks and directory
+/// junctions; when the canonical paths differ (two hard links to one file do), the kernel
+/// file identity decides. Identity queries failing is an error, not a "different" verdict.
+fn output_hits_input(out: &Path, inputs: &[&Input], handle: &std::fs::File) -> io::Result<bool> {
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let out_canon = canon(out);
+    for input in inputs {
+        if out_canon == canon(&input.path) {
+            return Ok(true);
+        }
+        if handles_alias(handle, &input.handle)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Opens the diff output without truncating, re-verifies the already-open handle against both
+/// inputs, and only then truncates regular files. A `--out` that is an alias of, or a hard
+/// link to, an input is refused before any byte is lost; because the verdict binds to the
+/// handle (an inode), a path swapped in after the early checks cannot slip past it. A handle
+/// that is not a regular file (a character device such as `/dev/null`) is written as-is.
+fn open_output(out: &PathBuf, inputs: &[&Input]) -> Result<io::BufWriter<std::fs::File>> {
+    let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(out).with_context(|| format!("creating {}", out.display()))?;
+    if output_hits_input(out, inputs, &file).with_context(|| format!("checking {} against the inputs", out.display()))? {
+        return Err(anyhow!("output '{}' is the same file as an input; refusing to overwrite it", out.display()));
+    }
+    let regular = file.metadata().map(|m| m.is_file()).unwrap_or(true);
+    if regular {
+        file.set_len(0).with_context(|| format!("truncating {}", out.display()))?;
+    }
+    Ok(io::BufWriter::new(file))
+}
+
 fn abcs(swf: &Swf) -> Vec<(Vec<usize>, lumen::abc::Abc)> {
     let mut out = Vec::new();
     swf.walk(|path, t| {
@@ -725,6 +866,21 @@ fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
     if args.threads == Some(0) {
         return Err(anyhow!("threads must be greater than zero"));
     }
+    // Fail fast on an output path that already looks like an input, before either input is
+    // read or parsed. Canonical paths catch case variants and junctions; on Unix the path
+    // metadata (dev, ino) also catches hard links here, cheaply and without opening the
+    // output. The opened-handle re-verification in `open_output` closes the window this
+    // early path check leaves (a path swapped in between the two) and is what decides on
+    // Windows hard links.
+    if let Some(out) = &args.out {
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let path_alias = [&args.old, &args.new]
+            .into_iter()
+            .any(|input| canon(out) == canon(input) || same_path_file(out, input));
+        if path_alias {
+            return Err(anyhow!("output '{}' is the same file as an input; refusing to overwrite it", out.display()));
+        }
+    }
     let opts = DiffOptions {
         kinds: args.kinds.iter().map(|k| DiffKind::parse(k).ok_or_else(|| anyhow!("unknown diff kind '{k}'"))).collect::<Result<_>>()?,
         script_mode: match args.mode {
@@ -740,13 +896,15 @@ fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
         filter: args.filter,
         context_lines: args.context,
     };
-    let old = open(&args.old)?;
-    let new = open(&args.new)?;
+    let old = Input::open(&args.old)?;
+    let new = Input::open(&args.new)?;
+    // The bytes are parsed and released immediately: only the open handles stay alive, so a
+    // large input is not held in memory for the whole run just for the identity checks.
     let report = if let Some(threads) = args.threads {
         let pool = lumen::abc::decomp::BigStackPool::new(threads, 32 << 20)?;
-        diff::diff_swfs_with_pool(&pool, &old, &new, &opts)?
+        diff::diff_swfs_with_pool(&pool, &old.parse()?, &new.parse()?, &opts)?
     } else {
-        diff::diff_swfs(&old, &new, &opts)?
+        diff::diff_swfs(&old.parse()?, &new.parse()?, &opts)?
     };
     let write_report = |out: &mut dyn Write| {
         match args.format {
@@ -756,7 +914,7 @@ fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
         out.flush()
     };
     if let Some(path) = args.out {
-        let mut out = io::BufWriter::new(std::fs::File::create(&path).with_context(|| format!("creating {}", path.display()))?);
+        let mut out = open_output(&path, &[&old, &new])?;
         write_report(&mut out).with_context(|| format!("writing {}", path.display()))?;
     } else {
         write_report(&mut io::stdout().lock()).context("writing diff to stdout")?;

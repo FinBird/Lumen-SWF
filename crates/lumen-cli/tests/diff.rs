@@ -88,3 +88,53 @@ fn exits_and_writes_output_as_requested() {
     assert_eq!(stat.status.code(), Some(0), "{stat:?}");
     assert_eq!(stat.stdout.iter().filter(|&&b| b == b'\n').count(), 1);
 }
+
+#[test]
+fn refuses_an_output_aliased_to_an_input() {
+    let root = TempDir::new("cli-diff-alias");
+    let root = root.path();
+    movie(&root.join("in.swf"), "same");
+    let before = std::fs::read(root.join("in.swf")).unwrap();
+
+    // A case-variant of the input path is the same file when the file system folds case
+    // (Windows): the variant already resolves to the input. A case-sensitive fs keeps it a
+    // distinct name, and the plain diff must succeed there.
+    let case_folded = root.join("IN.swf").exists();
+    let case = diff(root, &["in.swf", "in.swf", "--out", "IN.swf", "--exit-code"]);
+    if case_folded {
+        assert_eq!(case.status.code(), Some(2), "{case:?}");
+        assert!(String::from_utf8_lossy(&case.stderr).contains("same file"), "{case:?}");
+    } else {
+        assert_eq!(case.status.code(), Some(0), "{case:?}");
+    }
+
+    // Distinct old/new files with the output aliasing the new side: still refused.
+    movie(&root.join("other.swf"), "other");
+    let alias_new = diff(root, &["in.swf", "other.swf", "--out", "other.swf", "--exit-code"]);
+    if case_folded || cfg!(unix) {
+        assert_eq!(alias_new.status.code(), Some(2), "{alias_new:?}");
+    }
+    // The same comparison into a fresh file succeeds.
+    let ok_pair = diff(root, &["in.swf", "other.swf", "--out", "pair.txt", "--exit-code"]);
+    assert_eq!(ok_pair.status.code(), Some(1), "{ok_pair:?}");
+
+    // A symlink to the input (plain files only; Windows denies them without developer mode).
+    #[cfg(unix)]
+    if std::os::unix::fs::symlink(root.join("in.swf"), root.join("sym.swf")).is_ok() {
+        let run = diff(root, &["in.swf", "in.swf", "--out", "sym.swf", "--exit-code"]);
+        assert_eq!(run.status.code(), Some(2), "{run:?}");
+        assert!(String::from_utf8_lossy(&run.stderr).contains("same file"), "{run:?}");
+    }
+
+    // A non-regular output (a character device) is written without truncating it.
+    #[cfg(unix)]
+    {
+        let run = diff(root, &["in.swf", "in.swf", "--out", "/dev/null", "--exit-code"]);
+        assert_eq!(run.status.code(), Some(0), "{run:?}");
+    }
+
+    // A distinct output path keeps working, and no run ever touched the input.
+    let ok = diff(root, &["in.swf", "in.swf", "--out", "diff.txt", "--exit-code"]);
+    assert_eq!(ok.status.code(), Some(0), "{ok:?}");
+    assert_eq!(std::fs::read(root.join("in.swf")).unwrap(), before, "the input must keep its original bytes");
+}
