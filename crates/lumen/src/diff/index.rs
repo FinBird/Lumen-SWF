@@ -134,6 +134,10 @@ fn build_index(swf: &Swf, opts: &DiffOptions, side: &str) -> SideIndex {
         }
     });
 
+    let mut companions: BTreeMap<u16, Vec<Tag>> = BTreeMap::new();
+    let mut orphan_companions: Vec<String> = Vec::new();
+    collect_companions(swf, &mut companions, &mut orphan_companions);
+
     let mut index = SideIndex::default();
     let mut order = 0usize;
     swf.walk(|path, tag| {
@@ -149,14 +153,15 @@ fn build_index(swf: &Swf, opts: &DiffOptions, side: &str) -> SideIndex {
         }
         order += 1;
 
+        let companions = companions.remove(&id).unwrap_or_default();
         let frames = if kind == Kind::Movies {
             video_frames.get(&id).map(Vec::as_slice)
         } else {
             None
         };
-        let (sha256, bytes) = asset_hash(swf, tag, kind, jpeg_tables, frames);
+        let (sha256, bytes) = asset_hash(swf, tag, kind, jpeg_tables, frames, &companions);
         let name = asset_name(&names, id);
-        let metadata = metadata_fields(tag);
+        let metadata = metadata_fields(tag, &companions);
         let text = if matches!(tag.code, code::DEFINE_TEXT | code::DEFINE_TEXT2 | code::DEFINE_EDIT_TEXT) {
             text_renderer.as_ref().and_then(|renderer| match text_lines(tag, renderer) {
                 Ok(lines) => Some(lines),
@@ -187,6 +192,16 @@ fn build_index(swf: &Swf, opts: &DiffOptions, side: &str) -> SideIndex {
         }
     });
 
+    for (_, tags) in companions {
+        for tag in tags {
+            index.warnings.push(format!(
+                "{side} companion {} at 0x{:x} references character {} without an indexed asset",
+                tag.name(),
+                tag.offset,
+                tag.character_id().unwrap_or(0)
+            ));
+        }
+    }
     if includes(opts, DiffKind::Export(Kind::Sounds)) {
         add_stream_sounds(swf, &mut index, &mut order);
     }
@@ -210,12 +225,59 @@ fn asset_name(names: &Names, id: u16) -> Option<String> {
         })
 }
 
-fn asset_hash(swf: &Swf, tag: &Tag, kind: Kind, jpeg_tables: Option<&[u8]>, frames: Option<&[(u16, Vec<u8>)]>) -> (String, usize) {
-    match kind {
+fn asset_hash(swf: &Swf, tag: &Tag, kind: Kind, jpeg_tables: Option<&[u8]>, frames: Option<&[(u16, Vec<u8>)]>, companions: &[Tag]) -> (String, usize) {
+    let (mut sha256, mut bytes) = match kind {
         Kind::Sprites => sprite_hash(swf, tag),
         Kind::Buttons => button_hash(tag),
         _ => content_hash(tag, jpeg_tables, frames),
+    };
+    if !companions.is_empty() {
+        let mut hasher = Sha256::new();
+        hasher.update(sha256.as_bytes());
+        let mut ordered: Vec<_> = companions.iter().map(|tag| (tag.code, &tag.body[2..])).collect();
+        ordered.sort_unstable();
+        for (code, payload) in ordered {
+            update_framed(&mut hasher, code, payload);
+            bytes += payload.len() + 2;
+        }
+        sha256 = hex_digest(hasher);
     }
+    (sha256, bytes)
+}
+
+
+/// Companion tags: display/layout data attached to a character by reference rather than by
+/// definition, keyed by the character they modify. Collected for every character regardless of
+/// the kind filter, because their content belongs to the referenced asset's identity wherever
+/// that asset is compared.
+fn collect_companions(swf: &Swf, companions: &mut BTreeMap<u16, Vec<Tag>>, orphans: &mut Vec<String>) {
+    fn companion(code: u16) -> bool {
+        matches!(
+            code,
+            code::DEFINE_FONT_INFO
+                | code::DEFINE_FONT_INFO2
+                | code::DEFINE_FONT_ALIGN_ZONES
+                | code::DEFINE_FONT_NAME
+                | code::CSM_SETTINGS
+                | code::DEFINE_SCALING_GRID
+                | code::DEFINE_BUTTON_SOUND
+                | code::DEFINE_BUTTON_CXFORM
+        )
+    }
+    fn push(tl: &Timeline, companions: &mut BTreeMap<u16, Vec<Tag>>, orphans: &mut Vec<String>) {
+        for tag in &tl.tags {
+            if companion(tag.code) {
+                match tag.character_id() {
+                    Some(id) => companions.entry(id).or_default().push(tag.clone()),
+                    None => orphans.push(format!("{} at 0x{:x} has no character id", tag.name(), tag.offset)),
+                }
+            }
+            if let Some(sprite) = &tag.sprite {
+                push(sprite, companions, orphans);
+            }
+        }
+    }
+    push(&swf.timeline, companions, orphans);
 }
 
 /// Length-framed hash input: multi-tag payloads cannot alias by shifting bytes across the
@@ -318,7 +380,7 @@ fn hex_digest(hasher: Sha256) -> String {
 /// Durable, decoded metadata for details. Tag offsets, lengths, the character id and the raw
 /// edit-text body are excluded: they either move with unrelated editing or duplicate the text
 /// hunks.
-fn metadata_fields(tag: &Tag) -> BTreeMap<String, String> {
+fn metadata_fields(tag: &Tag, companions: &[Tag]) -> BTreeMap<String, String> {
     let mut metadata = BTreeMap::new();
     for field in crate::info::describe(tag) {
         if matches!(
@@ -329,7 +391,45 @@ fn metadata_fields(tag: &Tag) -> BTreeMap<String, String> {
         }
         metadata.insert(field.name, field.value);
     }
+    for companion in companions {
+        if matches!(companion.code, code::DEFINE_FONT_INFO | code::DEFINE_FONT_INFO2) {
+            add_font_info_fields(companion, &mut metadata);
+        }
+        for field in crate::info::describe(companion) {
+            if matches!(
+                field.name.as_str(),
+                "Tag" | "Offset" | "Length" | "Error" | "Parse error" | "Character ID" | "Button ID" | "Font ID" | "Text ID"
+            ) {
+                continue;
+            }
+            metadata.insert(format!("{} {}", companion.name(), field.name), field.value);
+        }
+    }
     metadata
+}
+
+fn add_font_info_fields(tag: &Tag, metadata: &mut BTreeMap<String, String>) {
+    let Some(&name_len) = tag.body.get(2) else { return };
+    let Some((&flags, mut table)) = tag.body.get(3 + usize::from(name_len)..).and_then(|rest| rest.split_first()) else { return };
+    let label = tag.name();
+    if tag.code == code::DEFINE_FONT_INFO2 {
+        let Some((&language, rest)) = table.split_first() else { return };
+        metadata.insert(format!("{label} Language code"), language.to_string());
+        table = rest;
+    }
+    let width = if flags & 1 == 0 { 1 } else { 2 };
+    let preview = table.chunks_exact(width).take(16).map(|bytes| {
+        let code = if width == 1 { u16::from(bytes[0]) } else { u16::from_le_bytes([bytes[0], bytes[1]]) };
+        format!("U+{code:04X}")
+    }).collect::<Vec<_>>().join(", ");
+    let value = if table.len() > width * 16 {
+        let mut hash = Sha256::new();
+        hash.update(table);
+        format!("{preview}, … ({} codes, SHA-256 {})", table.len() / width, hex_digest(hash))
+    } else {
+        preview
+    };
+    metadata.insert(format!("{label} Character mapping"), value);
 }
 
 fn text_lines(tag: &Tag, renderer: &Renderer<'_>) -> crate::Result<Vec<String>> {
@@ -392,7 +492,7 @@ fn add_stream_sounds(swf: &Swf, index: &mut SideIndex, order: &mut usize) {
                 name: Some(name.clone()),
                 sha256: hex_digest(hasher),
                 bytes,
-                metadata: metadata_fields(tag),
+                metadata: metadata_fields(tag, &[]),
                 text: None,
                 order: *order,
             };
