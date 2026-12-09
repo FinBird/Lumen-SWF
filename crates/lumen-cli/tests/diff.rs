@@ -174,3 +174,139 @@ fn incomplete_scripts_exit_2_with_exit_code_and_show_in_both_formats() {
     assert_eq!(plain.status.code(), Some(0), "{plain:?}");
     assert!(String::from_utf8(plain.stdout.clone()).unwrap().contains("[incomplete]"), "{plain:?}");
 }
+
+fn register_movie(path: &Path, register: u8) {
+    use lumen::abc::{
+        ns_kind, pool, Abc, Class, Instance, MethodBody, MethodInfo, Script, Trait, TraitData,
+    };
+    let mut abc = Abc::empty();
+    let package = pool::ns(&mut abc, ns_kind::PACKAGE, "demo");
+    let class = pool::qname(&mut abc, package, "Example");
+    let run = pool::qname(&mut abc, package, "run");
+    let code = [0x24, 7, 0xd4 + register, 0xd0 + register, 0x48];
+    for method in 0..4 {
+        abc.methods.push(MethodInfo {
+            name: 0,
+            return_type: 0,
+            param_types: vec![],
+            flags: 0,
+            optional: vec![],
+            param_names: vec![],
+        });
+        abc.body_of.push(Some(abc.bodies.len()));
+        abc.bodies.push(MethodBody {
+            method,
+            max_stack: 1,
+            max_regs: 3,
+            init_scope_depth: 0,
+            max_scope_depth: 1,
+            code: if method == 3 {
+                code.to_vec()
+            } else {
+                vec![0x47]
+            },
+            exceptions: vec![],
+            traits: vec![],
+        });
+    }
+    abc.instances.push(Instance {
+        name: class,
+        super_name: 0,
+        flags: 0,
+        protected_ns: 0,
+        interfaces: vec![],
+        iinit: 2,
+        traits: vec![],
+    });
+    abc.classes.push(Class {
+        cinit: 1,
+        traits: vec![Trait {
+            name: run,
+            attrs: 0,
+            data: TraitData::Method {
+                disp_id: 0,
+                method: 3,
+            },
+            metadata: vec![],
+        }],
+    });
+    abc.scripts.push(Script {
+        init: 0,
+        traits: vec![Trait {
+            name: class,
+            attrs: 0,
+            data: TraitData::Class {
+                slot_id: 0,
+                class: 0,
+            },
+            metadata: vec![],
+        }],
+    });
+    let mut bytes = vec![0; 5];
+    bytes.extend(abc.to_bytes());
+    let swf = Swf::new(
+        10,
+        Rect {
+            x_min: 0,
+            x_max: 400,
+            y_min: 0,
+            y_max: 300,
+        },
+        24.0,
+        1,
+        vec![
+            Tag::new(code::DO_ABC2, bytes),
+            Tag::new(code::SHOW_FRAME, vec![]),
+            Tag::new(code::END, vec![]),
+        ],
+    );
+    std::fs::write(
+        path,
+        swf.save(&SaveOptions {
+            compression: Compression::None,
+            encrypt: false,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn register_renumbering_exit_codes_agree_in_stat_and_unified() {
+    let root = TempDir::new("cli-diff-registers");
+    let root = root.path();
+    register_movie(&root.join("old.swf"), 1);
+    register_movie(&root.join("new.swf"), 2);
+
+    for (flags, exit, summary) in [
+        (&[][..], 0, "0 modified, 0 renamed, 1 cosmetic suppressed"),
+        (
+            &["--strict"][..],
+            1,
+            "1 modified, 0 renamed, 0 cosmetic suppressed",
+        ),
+        (
+            &["--show-cosmetic"][..],
+            1,
+            "1 modified, 0 renamed, 0 cosmetic suppressed",
+        ),
+    ] {
+        let run = |format| {
+            let mut args = vec!["old.swf", "new.swf", "--exit-code", "--format", format];
+            args.extend_from_slice(flags);
+            let output = diff(root, &args);
+            assert_eq!(output.status.code(), Some(exit), "{args:?}: {output:?}");
+            assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let stat = run("stat");
+        let unified = run("unified");
+        assert_eq!(stat.lines().next(), unified.lines().next());
+        assert!(stat.contains(summary), "{flags:?}: {stat}");
+        assert_eq!(
+            unified.lines().any(|line| line.contains("(cosmetic)")),
+            flags == ["--show-cosmetic"],
+            "{unified}"
+        );
+    }
+}
