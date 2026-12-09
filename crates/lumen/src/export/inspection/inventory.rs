@@ -8,6 +8,11 @@
 //! records and pass tokens behind it are crate-internal.
 
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
+use sha2::{Digest, Sha256};
 
 use super::report::{Coverage, Diagnostic, DiagnosticKind, Location, Stage};
 use crate::abc::decomp::script::{self, Pack};
@@ -176,6 +181,36 @@ pub(crate) struct PackRecord {
     pub path: Option<String>,
 }
 
+/// Storage of parsed ABCs inside [`InputView`].
+#[derive(Debug)]
+enum ParsedStore {
+    /// Standalone single-input path (`InputView::with_input_id`): ABCs live directly in this
+    /// vec so `into_parsed_abc_tags` moves them without changing element addresses.
+    Owned(Vec<(Vec<usize>, Abc)>),
+    /// Shared cross-side dedup path (`InputView::collect_pair`): identical raw DoABC payloads
+    /// across `old` and `new` share a single `Arc<Abc>`.
+    Shared(Vec<(Vec<usize>, Arc<Abc>)>),
+}
+
+impl ParsedStore {
+    fn get(&self, slot: usize) -> Option<&Abc> {
+        match self {
+            Self::Owned(v) => Some(&v.get(slot)?.1),
+            Self::Shared(v) => Some(v.get(slot)?.1.as_ref()),
+        }
+    }
+
+    fn into_owned(self) -> Vec<(Vec<usize>, Abc)> {
+        match self {
+            Self::Owned(v) => v,
+            Self::Shared(v) => v
+                .into_iter()
+                .map(|(path, abc)| (path, Arc::try_unwrap(abc).unwrap_or_else(|a| (*a).clone())))
+                .collect(),
+        }
+    }
+}
+
 /// The public view of one ABC tag: identity, raw bytes from the `Swf`, the parsed model, and
 /// what the instrumented parse recorded.
 #[derive(Debug, Clone)]
@@ -183,9 +218,8 @@ pub struct AbcView<'a> {
     id: AbcId,
     tag: &'a Tag,
     record: &'a AbcRecord,
-    /// The inventory's parsed storage, borrowed for as long as the record: the `Abc`
-    /// addresses in here are the ones the AST index is keyed by.
-    parsed: &'a [(Vec<usize>, Abc)],
+    /// The inventory's parsed storage, borrowed for as long as the record.
+    parsed: &'a ParsedStore,
     /// Whether the input's container/decompression was short of its declared size — the one
     /// input-level condition that untrusts a tag's own clean parse (the bytes behind the
     /// declared end never existed). Cloned into every view from [`InputView`].
@@ -277,7 +311,7 @@ impl<'a> AbcView<'a> {
     /// The parsed ABC; `None` when the payload did not parse (see [`AbcView::parse_error`]).
     /// Method bodies are read through it directly (`abc.bodies`, `abc.body_of`).
     pub fn abc(&self) -> Option<&'a Abc> {
-        Some(&self.parsed.get(self.record.parsed_slot?)?.1)
+        self.parsed.get(self.record.parsed_slot?)
     }
 
     pub fn parse_error(&self) -> Option<&'a str> {
@@ -378,12 +412,11 @@ pub struct InputView<'a> {
     swf: &'a Swf,
     pass: PassToken,
     abcs: Vec<AbcRecord>,
-    /// The parsed ABCs, in tag order (one slot per record with `parsed_slot = Some`); filled
-    /// once during [`InputView::collect`] and never repacked, so the `Abc` addresses planning
-    /// hands out (the AST index is keyed by them) stay valid until
-    /// [`InputView::into_parsed_abc_tags`] moves the whole vec out at once.
-    parsed: Vec<(Vec<usize>, Abc)>,
+    /// The parsed ABCs, in tag order (one slot per record with `parsed_slot = Some`).
+    parsed: ParsedStore,
     diagnostics: Vec<Diagnostic>,
+    /// Untraversable `DefineSprite` tags (`tag.sprite.is_none()`): `(tag_path, sha256(tag.body))`.
+    untraversable_sprites: Vec<(Vec<usize>, [u8; 32])>,
     /// Whether the container/decompression came up short of its declared size (any
     /// `Swf::warnings` entry that says bytes were missing). Drives the input's coverage and
     /// the per-tag [`AbcView::absence_trustworthy`].
@@ -409,9 +442,73 @@ impl<'a> InputView<'a> {
                 || w.starts_with("decompressed ")
                 || w.starts_with("file is ")
         });
-        let mut inv = InputView { id, key: key.into(), swf, pass: PassToken::next_pass(), abcs: Vec::new(), parsed: Vec::new(), diagnostics: Vec::new(), short_container };
+        let mut inv = InputView {
+            id,
+            key: key.into(),
+            swf,
+            pass: PassToken::next_pass(),
+            abcs: Vec::new(),
+            parsed: ParsedStore::Owned(Vec::new()),
+            diagnostics: Vec::new(),
+            untraversable_sprites: Vec::new(),
+            short_container,
+        };
         inv.collect();
         inv
+    }
+
+    /// Collects `old` and `new` inventories together, deduplicating identical raw DoABC/DoABC2
+    /// payloads across both sides and parsing/preflighting/pack-enumerating each unique ABC
+    /// payload once (in parallel when `parallel` is `true`).
+    pub(crate) fn collect_pair<'b>(
+        old_id: InputId,
+        old_swf: &'a Swf,
+        new_id: InputId,
+        new_swf: &'b Swf,
+        parallel: bool,
+    ) -> (InputView<'a>, InputView<'b>, PairRawDedup) {
+        let old_scan = scan_swf_tags(old_id, old_swf);
+        let new_scan = scan_swf_tags(new_id, new_swf);
+
+        // Deduplicate raw ABC payloads across both sides by (128-bit hash, length) + exact bytes.
+        let mut unique_payloads: Vec<&[u8]> = Vec::new();
+        let mut by_hash: FxHashMap<(u128, usize), Vec<usize>> = FxHashMap::default();
+        let old_tag_unique: Vec<Option<usize>> = old_scan
+            .tags
+            .iter()
+            .map(|t| t.raw_abc.map(|data| intern_raw_abc(data, &mut unique_payloads, &mut by_hash)))
+            .collect();
+        let new_tag_unique: Vec<Option<usize>> = new_scan
+            .tags
+            .iter()
+            .map(|t| t.raw_abc.map(|data| intern_raw_abc(data, &mut unique_payloads, &mut by_hash)))
+            .collect();
+
+        let unique_parsed: Vec<UniqueAbcParsed> = if parallel && unique_payloads.len() > 1 {
+            unique_payloads
+                .par_iter()
+                .map(|&data| parse_and_validate_abc(data))
+                .collect()
+        } else {
+            unique_payloads
+                .iter()
+                .map(|&data| parse_and_validate_abc(data))
+                .collect()
+        };
+
+        let old_inv = materialize_view(old_id, old_swf, old_scan, &old_tag_unique, &unique_parsed);
+        let new_inv = materialize_view(new_id, new_swf, new_scan, &new_tag_unique, &unique_parsed);
+        let dedup = PairRawDedup {
+            unique_abcs: unique_parsed.into_iter().map(|u| u.abc).collect(),
+            old_unique_of_ordinal: old_tag_unique,
+            new_unique_of_ordinal: new_tag_unique,
+        };
+        (old_inv, new_inv, dedup)
+    }
+
+    /// Untraversable `DefineSprite` tags (`tag.sprite.is_none()`): `(tag_path, sha256(tag.body))`.
+    pub(crate) fn untraversable_sprites(&self) -> &[(Vec<usize>, [u8; 32])] {
+        &self.untraversable_sprites
     }
 
     pub fn identity(&self) -> InputIdentity<'_> {
@@ -458,7 +555,7 @@ impl<'a> InputView<'a> {
     /// The parsed ABC of a record, borrowed from the inventory's own storage — the addresses
     /// here are the ones the AST index is keyed by.
     fn abc_of(&self, rec: &AbcRecord) -> Option<&Abc> {
-        Some(&self.parsed.get(rec.parsed_slot?)?.1)
+        self.parsed.get(rec.parsed_slot?)
     }
 
     /// Attaches the output path planning computed for a pack, after its safety proof. Returns
@@ -506,7 +603,7 @@ impl<'a> InputView<'a> {
     /// addresses, so the inventory's own vec is handed over by value — no per-ABC move ever
     /// happens between the index build and this handover.
     pub(crate) fn into_parsed_abc_tags(self) -> (Vec<(Vec<usize>, Abc)>, Vec<Diagnostic>) {
-        (self.parsed, self.diagnostics)
+        (self.parsed.into_owned(), self.diagnostics)
     }
 
     fn pack_view_of<'v>(&'v self, pr: &'v PackRecord, abc: &'v Abc, rec: &'v AbcRecord) -> PackView<'v> {
@@ -570,16 +667,23 @@ impl<'a> InputView<'a> {
                     // path later takes by value, so the address planning and the AST index
                     // see is final from here on.
                     let parsed_slot = parsed.map(|abc| {
-                        let slot = self.parsed.len();
-                        self.parsed.push((path.to_vec(), abc));
+                        let ParsedStore::Owned(vec) = &mut self.parsed else {
+                            unreachable!("InputView::collect only runs on Owned storage");
+                        };
+                        let slot = vec.len();
+                        vec.push((path.to_vec(), abc));
                         slot
                     });
                     let (packs, ref_damaged, enumeration_blocked) = match parsed_slot {
-                        Some(slot) => build_packs(&self.parsed[slot].1, &id, self.pass, &mut self.diagnostics),
+                        Some(slot) => {
+                            let ParsedStore::Owned(vec) = &self.parsed else {
+                                unreachable!("InputView::collect only runs on Owned storage");
+                            };
+                            build_packs(&vec[slot].1, &id, self.pass, &mut self.diagnostics)
+                        }
                         None => (Vec::new(), false, false),
                     };
-                    let record = AbcRecord { id, name, name_raw_range, parsed_slot, notes, parse_error, ref_damaged, enumeration_blocked, packs };
-                    record
+                    AbcRecord { id, name, name_raw_range, parsed_slot, notes, parse_error, ref_damaged, enumeration_blocked, packs }
                 }
             };
             self.push_record_diagnostics(&record);
@@ -599,6 +703,7 @@ impl<'a> InputView<'a> {
             // a body too small for the 4-byte id/frame-count header (Timeline::parse inside
             // `Swf::parse` leaves it None in both cases).
             if t.code == code::DEFINE_SPRITE {
+                self.untraversable_sprites.push((path.to_vec(), Sha256::digest(&t.body).into()));
                 let msg = if t.body.len() < 4 {
                     format!("sprite at {path:?} body is {} bytes, too small for its id/frame-count header", t.body.len())
                 } else {
@@ -737,6 +842,393 @@ fn build_packs(abc: &Abc, id: &AbcId, pass: PassToken, diags: &mut Vec<Diagnosti
         }
     }
     (out, damaged, false)
+}
+
+/// Cross-side deduplication mapping produced by [`InputView::collect_pair`].
+pub(crate) struct PairRawDedup {
+    pub unique_abcs: Vec<Option<Arc<Abc>>>,
+    pub old_unique_of_ordinal: Vec<Option<usize>>,
+    pub new_unique_of_ordinal: Vec<Option<usize>>,
+}
+
+struct ScannedAbcTag<'a> {
+    tag_path: Vec<usize>,
+    ordinal: u32,
+    name: Option<String>,
+    name_raw_range: Option<(usize, usize)>,
+    raw_abc: Option<&'a [u8]>,
+}
+
+struct SwfScan<'a> {
+    short_container: bool,
+    diagnostics: Vec<Diagnostic>,
+    untraversable_sprites: Vec<(Vec<usize>, [u8; 32])>,
+    tags: Vec<ScannedAbcTag<'a>>,
+}
+
+#[derive(Clone)]
+enum PendingLoc {
+    Abc,
+    Trait { script: usize, pack: usize, trait_idx: usize },
+}
+
+#[derive(Clone)]
+struct PendingDiag {
+    stage: Stage,
+    kind: DiagnosticKind,
+    loc: PendingLoc,
+    message: String,
+}
+
+struct UniqueAbcParsed {
+    abc: Option<Arc<Abc>>,
+    notes: ParseNotes,
+    parse_error: Option<String>,
+    ref_damaged: bool,
+    enumeration_blocked: bool,
+    packs: Vec<(usize, usize, Pack)>,
+    diags: Vec<PendingDiag>,
+}
+
+#[inline]
+fn hash_128_bytes(bytes: &[u8]) -> u128 {
+    use std::hash::Hasher;
+    #[inline]
+    fn splitmix64(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+    let mut h1 = rustc_hash::FxHasher::default();
+    let mut h2 = rustc_hash::FxHasher::default();
+    h1.write_u64(0x243f_6a88_85a3_08d3);
+    h2.write_u64(0x1319_8a2e_0370_7344);
+    h1.write_usize(bytes.len());
+    h1.write(bytes);
+    h2.write_usize(bytes.len());
+    h2.write(bytes);
+    let a = splitmix64(h1.finish());
+    let b = splitmix64(h2.finish() ^ a.rotate_left(31));
+    ((a as u128) << 64) | (b as u128)
+}
+
+fn intern_raw_abc<'s>(
+    data: &'s [u8],
+    unique_payloads: &mut Vec<&'s [u8]>,
+    by_hash: &mut FxHashMap<(u128, usize), Vec<usize>>,
+) -> usize {
+    let h = hash_128_bytes(data);
+    let bucket = by_hash.entry((h, data.len())).or_default();
+    for &idx in bucket.iter() {
+        if unique_payloads[idx] == data {
+            return idx;
+        }
+    }
+    let idx = unique_payloads.len();
+    unique_payloads.push(data);
+    bucket.push(idx);
+    idx
+}
+
+fn scan_swf_tags(id: InputId, swf: &Swf) -> SwfScan<'_> {
+    let short_container = swf.warnings.iter().any(|w| {
+        w.starts_with("zlib stream ended early")
+            || w.starts_with("LZMA stream ended early")
+            || w.starts_with("decompressed ")
+            || w.starts_with("file is ")
+    });
+    let mut diagnostics = Vec::new();
+    for w in &swf.warnings {
+        diagnostics.push(Diagnostic::new(Stage::Input, DiagnosticKind::SwfWarning, Location::input(id), w.clone()));
+    }
+    if !swf.timeline.trailer.is_empty() {
+        diagnostics.push(Diagnostic::new(
+            Stage::Input,
+            DiagnosticKind::TrailerBytes,
+            Location::input(id),
+            format!("{} trailing bytes after the root End tag", swf.timeline.trailer.len()),
+        ));
+    }
+    let mut untraversable_sprites = Vec::new();
+    let mut tags = Vec::new();
+    swf.walk(|path, t| {
+        if let Some(s) = &t.sprite {
+            if !s.has_end {
+                let msg = format!("sprite at {path:?} has no End tag");
+                diagnostics.push(Diagnostic::new(Stage::Tag, DiagnosticKind::SpriteUntraversable, Location::tag(id, path.to_vec()), msg));
+            }
+            if !s.trailer.is_empty() {
+                let msg = format!("sprite at {path:?} holds {} bytes after its End tag", s.trailer.len());
+                diagnostics.push(Diagnostic::new(Stage::Tag, DiagnosticKind::TrailerBytes, Location::tag(id, path.to_vec()), msg));
+            }
+        } else if t.code == code::DEFINE_SPRITE {
+            untraversable_sprites.push((path.to_vec(), Sha256::digest(&t.body).into()));
+            let msg = if t.body.len() < 4 {
+                format!("sprite at {path:?} body is {} bytes, too small for its id/frame-count header", t.body.len())
+            } else {
+                format!("sprite at {path:?} was not parsed (nesting depth limit)")
+            };
+            diagnostics.push(Diagnostic::new(Stage::Tag, DiagnosticKind::SpriteUntraversable, Location::tag(id, path.to_vec()), msg));
+        }
+        if t.error.is_some() {
+            let msg = format!("{} at 0x{:x}: {}", t.name(), t.offset, t.error.as_deref().unwrap_or_default());
+            diagnostics.push(Diagnostic::new(Stage::Tag, DiagnosticKind::TagTruncated, Location::tag(id, path.to_vec()), msg));
+        }
+        if t.code != code::DO_ABC && t.code != code::DO_ABC2 {
+            return;
+        }
+        let ordinal = tags.len() as u32;
+        let (name, name_raw_range, raw_abc) = match tag_abc(t) {
+            Some((data, name)) if t.code != code::DO_ABC2 || tag_name_range(t).is_some() => (name, tag_name_range(t), Some(data)),
+            _ => (None, None, None),
+        };
+        tags.push(ScannedAbcTag {
+            tag_path: path.to_vec(),
+            ordinal,
+            name,
+            name_raw_range,
+            raw_abc,
+        });
+    });
+    SwfScan { short_container, diagnostics, untraversable_sprites, tags }
+}
+
+fn parse_and_validate_abc(data: &[u8]) -> UniqueAbcParsed {
+    let (parsed, notes) = Abc::parse_with_notes(data);
+    let abc = match parsed {
+        Ok(a) => Arc::new(a),
+        Err(e) => {
+            return UniqueAbcParsed {
+                abc: None,
+                notes,
+                parse_error: Some(e.to_string()),
+                ref_damaged: false,
+                enumeration_blocked: false,
+                packs: Vec::new(),
+                diags: Vec::new(),
+            };
+        }
+    };
+    let mut diags = Vec::new();
+    let groups = abc.scripts.iter().enumerate().map(|(i, s)| ("script", i, &s.traits))
+        .chain(abc.instances.iter().enumerate().map(|(i, s)| ("instance", i, &s.traits)))
+        .chain(abc.classes.iter().enumerate().map(|(i, s)| ("class", i, &s.traits)))
+        .chain(abc.bodies.iter().enumerate().map(|(i, b)| ("body", i, &b.traits)));
+    for (owner, index, traits) in groups {
+        for (t, tr) in traits.iter().enumerate() {
+            if let TraitData::Class { class, .. } = tr.data {
+                if class >= abc.instances.len() || class >= abc.classes.len() {
+                    diags.push(PendingDiag {
+                        stage: Stage::Trait,
+                        kind: DiagnosticKind::ClassOutOfRange,
+                        loc: PendingLoc::Abc,
+                        message: format!("{owner} {index} trait {t} references class {class} of {} classes, {} instances", abc.classes.len(), abc.instances.len()),
+                    });
+                }
+            }
+        }
+    }
+    if !diags.is_empty() {
+        return UniqueAbcParsed {
+            abc: Some(abc),
+            notes,
+            parse_error: None,
+            ref_damaged: true,
+            enumeration_blocked: true,
+            packs: Vec::new(),
+            diags,
+        };
+    }
+
+    let mut damaged = false;
+    let mut packs = Vec::new();
+    for si in 0..abc.scripts.len() {
+        let Some(s) = abc.scripts.get(si) else { continue };
+        if s.init >= abc.methods.len() {
+            damaged = true;
+            diags.push(PendingDiag {
+                stage: Stage::Abc,
+                kind: DiagnosticKind::InitOutOfRange,
+                loc: PendingLoc::Abc,
+                message: format!("script {si} init method {} of {}", s.init, abc.methods.len()),
+            });
+        }
+        let mut owner: Vec<Option<usize>> = vec![None; s.traits.len()];
+        for (pi, p) in script::packs_for_abc(&abc, si).into_iter().enumerate() {
+            for &t in &p.traits {
+                if let Some(o) = owner.get_mut(t) {
+                    *o = Some(pi);
+                }
+            }
+            packs.push((si, pi, p));
+        }
+        for (t, tr) in s.traits.iter().enumerate() {
+            let loc = match owner[t] {
+                Some(pi) => PendingLoc::Trait { script: si, pack: pi, trait_idx: t },
+                None => PendingLoc::Abc,
+            };
+            if let Some(m) = tr.method() {
+                if m >= abc.methods.len() {
+                    damaged = true;
+                    diags.push(PendingDiag {
+                        stage: Stage::Trait,
+                        kind: DiagnosticKind::MethodOutOfRange,
+                        loc: loc.clone(),
+                        message: format!("script {si} trait {t} references method {m} of {}", abc.methods.len()),
+                    });
+                }
+            }
+            if let TraitData::Class { class, .. } = &tr.data {
+                if *class >= abc.classes.len() {
+                    damaged = true;
+                    diags.push(PendingDiag {
+                        stage: Stage::Trait,
+                        kind: DiagnosticKind::ClassOutOfRange,
+                        loc,
+                        message: format!("script {si} trait {t} references class {class} of {}", abc.classes.len()),
+                    });
+                }
+            }
+        }
+    }
+    for (ii, i) in abc.instances.iter().enumerate() {
+        if i.iinit >= abc.methods.len() {
+            damaged = true;
+            diags.push(PendingDiag {
+                stage: Stage::Abc,
+                kind: DiagnosticKind::InitOutOfRange,
+                loc: PendingLoc::Abc,
+                message: format!("instance {ii} iinit method {} of {}", i.iinit, abc.methods.len()),
+            });
+        }
+        for (t, tr) in i.traits.iter().enumerate() {
+            if let Some(m) = tr.method() {
+                if m >= abc.methods.len() {
+                    damaged = true;
+                    diags.push(PendingDiag {
+                        stage: Stage::Trait,
+                        kind: DiagnosticKind::MethodOutOfRange,
+                        loc: PendingLoc::Abc,
+                        message: format!("instance {ii} trait {t} references method {m} of {}", abc.methods.len()),
+                    });
+                }
+            }
+        }
+    }
+    for (ci, c) in abc.classes.iter().enumerate() {
+        if c.cinit >= abc.methods.len() {
+            damaged = true;
+            diags.push(PendingDiag {
+                stage: Stage::Abc,
+                kind: DiagnosticKind::InitOutOfRange,
+                loc: PendingLoc::Abc,
+                message: format!("class {ci} cinit method {} of {}", c.cinit, abc.methods.len()),
+            });
+        }
+        for (t, tr) in c.traits.iter().enumerate() {
+            if let Some(m) = tr.method() {
+                if m >= abc.methods.len() {
+                    damaged = true;
+                    diags.push(PendingDiag {
+                        stage: Stage::Trait,
+                        kind: DiagnosticKind::MethodOutOfRange,
+                        loc: PendingLoc::Abc,
+                        message: format!("class {ci} trait {t} references method {m} of {}", abc.methods.len()),
+                    });
+                }
+            }
+        }
+    }
+    UniqueAbcParsed {
+        abc: Some(abc),
+        notes,
+        parse_error: None,
+        ref_damaged: damaged,
+        enumeration_blocked: false,
+        packs,
+        diags,
+    }
+}
+
+fn materialize_view<'a>(
+    id: InputId,
+    swf: &'a Swf,
+    scan: SwfScan<'a>,
+    tag_unique: &[Option<usize>],
+    unique_parsed: &[UniqueAbcParsed],
+) -> InputView<'a> {
+    let pass = PassToken::next_pass();
+    let mut inv = InputView {
+        id,
+        key: String::new(),
+        swf,
+        pass,
+        abcs: Vec::with_capacity(scan.tags.len()),
+        parsed: ParsedStore::Shared(Vec::new()),
+        diagnostics: scan.diagnostics,
+        untraversable_sprites: scan.untraversable_sprites,
+        short_container: scan.short_container,
+    };
+    for (tag, &u_idx) in scan.tags.into_iter().zip(tag_unique) {
+        let abc_id = AbcId { input: id, tag_path: tag.tag_path.clone(), ordinal: tag.ordinal };
+        let record = match u_idx {
+            None => AbcRecord {
+                id: abc_id,
+                name: None,
+                name_raw_range: None,
+                parsed_slot: None,
+                notes: ParseNotes::default(),
+                parse_error: Some("DoABC2 flags/name header is not readable".into()),
+                ref_damaged: false,
+                enumeration_blocked: false,
+                packs: Vec::new(),
+            },
+            Some(uid) => {
+                let u = &unique_parsed[uid];
+                let parsed_slot = u.abc.as_ref().map(|abc| {
+                    let ParsedStore::Shared(vec) = &mut inv.parsed else {
+                        unreachable!();
+                    };
+                    let slot = vec.len();
+                    vec.push((tag.tag_path.clone(), Arc::clone(abc)));
+                    slot
+                });
+                for d in &u.diags {
+                    let loc = match d.loc {
+                        PendingLoc::Abc => Location::abc(abc_id.input, abc_id.tag_path.clone(), abc_id.ordinal),
+                        PendingLoc::Trait { script, pack, trait_idx } => {
+                            Location::trait_at(abc_id.input, abc_id.tag_path.clone(), abc_id.ordinal, script, pack, trait_idx, None)
+                        }
+                    };
+                    inv.diagnostics.push(Diagnostic::new(d.stage, d.kind, loc, d.message.clone()));
+                }
+                let packs = u
+                    .packs
+                    .iter()
+                    .map(|(si, pi, p)| PackRecord {
+                        id: PackId::new(&abc_id, *si, *pi, pass),
+                        pack: p.clone(),
+                        path: None,
+                    })
+                    .collect();
+                AbcRecord {
+                    id: abc_id,
+                    name: tag.name,
+                    name_raw_range: tag.name_raw_range,
+                    parsed_slot,
+                    notes: u.notes.clone(),
+                    parse_error: u.parse_error.clone(),
+                    ref_damaged: u.ref_damaged,
+                    enumeration_blocked: u.enumeration_blocked,
+                    packs,
+                }
+            }
+        };
+        inv.push_record_diagnostics(&record);
+        inv.abcs.push(record);
+    }
+    inv
 }
 
 /// The inspection preflight: scans every trait vector the `Ctx::new` traversal can reach for
@@ -996,7 +1488,7 @@ mod tests {
         let swf = swf_with(vec![do_abc(&abc)]);
         let inv = InputView::build("cut-body", &swf);
         let a = inv.abcs().next().unwrap();
-        assert_eq!(a.tag_truncated(), false, "the tag itself is intact");
+        assert!(!a.tag_truncated(), "the tag itself is intact");
         assert!(a.abc().is_some(), "the ABC still parses");
         assert_eq!(a.coverage(), Coverage::Partial);
         assert_eq!(inv.coverage(), Coverage::Partial);
@@ -1173,7 +1665,7 @@ mod tests {
         let inv = InputView::build("short", &swf);
         let a = inv.abcs().next().unwrap();
         assert!(a.abc().is_some(), "the tag itself parses cleanly");
-        assert_eq!(a.tag_truncated(), false);
+        assert!(!a.tag_truncated());
         assert_eq!(a.coverage(), Coverage::Partial, "the container is short: the manifest is not complete");
         assert!(!a.absence_trustworthy());
         assert_eq!(inv.coverage(), Coverage::Partial);

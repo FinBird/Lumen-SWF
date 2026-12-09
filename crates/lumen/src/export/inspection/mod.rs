@@ -48,6 +48,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
+use rayon::prelude::*;
+
 use super::batch::{abc_shard_safe, pack_weight};
 use super::{AstVisit, Exporter};
 use crate::abc::Abc;
@@ -1018,6 +1020,299 @@ impl Exporter<'_> {
         let stats = InspectionStats { rounds, conversions: outcome.counts };
         let matched_orders: BTreeSet<usize> = serial.packs.iter().filter(|p| matched.contains(&(p.abc, p.script, p.pack))).map(|p| p.order).collect();
         finalize_report(shell, serial.paths(), outcome.visits, &outcome.visit_coverage, &outcome.failed, &outcome.failed_coverage, &outcome.unknown, &matched_orders, run_ok, selection_incomplete, Some(stats), diags)
+    }
+
+    /// Diff-targeted AS3 inspection: skips `pack_rel_path`/`unique_pack_path`/`pack_weight` and
+    /// `colliding_multinames` for unselected ABCs, borrows `&Abc` without cloning, and shards
+    /// `abc_shard_safe` packs in parallel via `rayon` when `parallel` is `true`.
+    pub(crate) fn inspect_as3_diff<R, I>(
+        &self,
+        inv: &InputView<'_>,
+        selected: &BTreeSet<PackId>,
+        parallel: bool,
+        inspect: I,
+    ) -> (Vec<(PackId, R)>, Vec<DiagnosticT>)
+    where
+        I: for<'a> Fn(PackView<'a>, PackAst<'a>) -> R + Sync,
+        R: Send,
+    {
+        debug_assert!(std::ptr::eq(inv.swf(), self.swf()));
+        let mut diags = inv.diagnostics().to_vec();
+        if selected.is_empty() {
+            return (Vec::new(), diags);
+        }
+        let input_id = inv.identity().id;
+        let deobf = self.deobfuscate.get();
+
+        // Build type index across all non-blocked parsed ABCs without cloning any `Abc`.
+        let abcs: Vec<&Abc> = inv
+            .abcs()
+            .filter(|v| !v.enumeration_blocked())
+            .filter_map(|v| v.abc())
+            .collect();
+        let index = match catch_unwind(AssertUnwindSafe(|| crate::abc::decomp::index_for(&abcs))) {
+            Ok(index) => index,
+            Err(payload) => {
+                diags.push(
+                    DiagnosticT::new(
+                        Stage::Input,
+                        DiagnosticKind::PlanPreparation,
+                        Location::input(input_id),
+                        plan_panic_message(payload.as_ref()),
+                    )
+                    .with_phase(DiagnosticPhase::Plan),
+                );
+                return (Vec::new(), diags);
+            }
+        };
+
+        let first_blocked_abc = inv
+            .abcs()
+            .find(|v| v.enumeration_blocked())
+            .map(|v| v.id().ordinal);
+        let embeds = Arc::new(Exporter::new(self.swf()).as3_embeds(false));
+        let swf_ctx = SwfContext::of(self.swf());
+        let cfg = Config { file_writer: true, deobfuscate: deobf, ..Default::default() };
+
+        // Group selected packs by ABC ordinal.
+        let mut selected_by_abc: HashMap<u32, Vec<PackView<'_>>> = HashMap::new();
+        for pv in inv.packs() {
+            if selected.contains(&pv.id()) {
+                selected_by_abc.entry(pv.abc_id().ordinal).or_default().push(pv);
+            }
+        }
+        let mut ordinals: Vec<u32> = selected_by_abc.keys().copied().collect();
+        ordinals.sort_unstable();
+
+        struct SafeTask<'a> {
+            pv: PackView<'a>,
+            custom_ns: Arc<HashMap<String, crate::abc::decomp::names::Dotted>>,
+            display_ns: Arc<HashSet<usize>>,
+            absence_trust: bool,
+        }
+
+        let mut safe_tasks: Vec<SafeTask<'_>> = Vec::new();
+        let mut unsafe_abcs: Vec<u32> = Vec::new();
+
+        for ord in ordinals {
+            let Some(abc_view) = inv.abc_view(ord) else { continue };
+            let Some(abc) = abc_view.abc() else { continue };
+            let custom_ns = index.custom_namespaces(abc);
+            let safe = abc_shard_safe(abc, &custom_ns);
+            if safe && first_blocked_abc.is_none_or(|b| b >= ord) {
+                let custom_ns = Arc::new(custom_ns);
+                let display_ns = Arc::new(crate::abc::usages::colliding_multinames(abc));
+                let absence_trust = abc_view.absence_trustworthy();
+                for pv in selected_by_abc.remove(&ord).unwrap_or_default() {
+                    safe_tasks.push(SafeTask {
+                        pv,
+                        custom_ns: Arc::clone(&custom_ns),
+                        display_ns: Arc::clone(&display_ns),
+                        absence_trust,
+                    });
+                }
+            } else {
+                unsafe_abcs.push(ord);
+            }
+        }
+
+        let run_safe = |task: SafeTask<'_>| -> (Option<(PackId, R)>, Vec<DiagnosticT>) {
+            let pv = task.pv;
+            let abc = pv.abc();
+            let abc_id = pv.abc_id();
+            let id = pv.id();
+            let mut local_diags = Vec::new();
+            let mut visited: Option<R> = None;
+            let seen = with_big_stack(|| {
+                catch_unwind(AssertUnwindSafe(|| {
+                    let mut ctx = Ctx::with_parts(
+                        abc,
+                        cfg.clone(),
+                        (*task.custom_ns).clone(),
+                        (*task.display_ns).clone(),
+                        Some(index.clone()),
+                    );
+                    ctx.swf_version = swf_ctx.version;
+                    ctx.doc = swf_ctx.doc.clone();
+                    ctx.embeds = (*embeds).clone();
+                    ctx.fla = false;
+                    script::inspect_pack_with(&ctx, pv.pack(), task.absence_trust, |ast| {
+                        for d in ast.diagnostics() {
+                            let (kind, phase, message) = ast_diag_of(&d);
+                            local_diags.push(
+                                DiagnosticT::new(
+                                    Stage::Body,
+                                    kind,
+                                    Location::body(input_id, abc_id.tag_path.clone(), abc_id.ordinal, d.method, None, None),
+                                    message,
+                                )
+                                .with_phase(phase),
+                            );
+                        }
+                        if !ast_usable(&ast, task.absence_trust) {
+                            local_diags.push(
+                                DiagnosticT::new(
+                                    Stage::Pack,
+                                    DiagnosticKind::AstUnavailable,
+                                    Location::pack(input_id, abc_id.tag_path.clone(), abc_id.ordinal, pv.pack().script, id.pack()),
+                                    "<unknown>: the pass produced no usable AST",
+                                )
+                                .with_phase(DiagnosticPhase::Convert),
+                            );
+                            return;
+                        }
+                        let view_copy = pv.clone();
+                        if let Ok(val) = catch_unwind(AssertUnwindSafe(|| inspect(view_copy, ast))) {
+                            visited = Some(val);
+                        } else {
+                            local_diags.push(
+                                failed_diag(
+                                    input_id,
+                                    &abc_id.tag_path,
+                                    abc_id.ordinal,
+                                    pv.pack().script,
+                                    id.pack(),
+                                    "<unknown>",
+                                    PackExecKind::VisitorFailed,
+                                )
+                                .with_phase(DiagnosticPhase::Inspect),
+                            );
+                        }
+                    });
+                }))
+            });
+            if seen.is_err() {
+                local_diags.push(
+                    failed_diag(
+                        input_id,
+                        &abc_id.tag_path,
+                        abc_id.ordinal,
+                        pv.pack().script,
+                        id.pack(),
+                        "<unknown>",
+                        PackExecKind::ConversionFailed,
+                    )
+                    .with_phase(DiagnosticPhase::Convert),
+                );
+            }
+            (visited.map(|v| (id, v)), local_diags)
+        };
+
+        let safe_results: Vec<_> = if parallel && safe_tasks.len() > 1 {
+            safe_tasks.into_par_iter().map(run_safe).collect()
+        } else {
+            safe_tasks.into_iter().map(run_safe).collect()
+        };
+
+        let mut results = Vec::new();
+        for (res, d) in safe_results {
+            if let Some(item) = res {
+                results.push(item);
+            }
+            diags.extend(d);
+        }
+
+        // Fallback serial replay for any ABC whose identifier state is order-dependent.
+        for ord in unsafe_abcs {
+            let Some(abc_view) = inv.abc_view(ord) else { continue };
+            let Some(abc) = abc_view.abc() else { continue };
+            let abc_id = abc_view.id();
+            let absence_trust = abc_view.absence_trustworthy();
+            let all_packs: Vec<PackView<'_>> = inv
+                .packs()
+                .filter(|p| p.abc_id().ordinal == ord)
+                .collect();
+            let Some(last_selected) = all_packs.iter().rposition(|p| selected.contains(&p.id())) else {
+                continue;
+            };
+            with_big_stack(|| {
+                let mut ctx = Ctx::new(abc, cfg.clone()).with_index(index.clone());
+                ctx.swf_version = swf_ctx.version;
+                ctx.doc = swf_ctx.doc.clone();
+                ctx.embeds = (*embeds).clone();
+                ctx.fla = false;
+                let names = ctx.names();
+                let mut pool_lost = false;
+                for pv in &all_packs[..=last_selected] {
+                    if pool_lost {
+                        break;
+                    }
+                    let id = pv.id();
+                    let pack = pv.pack();
+                    let _ = super::pack_rel_path(abc, pack.script, &pack.traits, &names, &ctx.ids, ".as", false);
+                    if selected.contains(&id) {
+                        let seen = catch_unwind(AssertUnwindSafe(|| {
+                            script::inspect_pack_with(&ctx, pack, absence_trust, |ast| {
+                                for d in ast.diagnostics() {
+                                    let (kind, phase, message) = ast_diag_of(&d);
+                                    diags.push(
+                                        DiagnosticT::new(
+                                            Stage::Body,
+                                            kind,
+                                            Location::body(input_id, abc_id.tag_path.clone(), abc_id.ordinal, d.method, None, None),
+                                            message,
+                                        )
+                                        .with_phase(phase),
+                                    );
+                                }
+                                if !ast_usable(&ast, absence_trust) {
+                                    diags.push(
+                                        DiagnosticT::new(
+                                            Stage::Pack,
+                                            DiagnosticKind::AstUnavailable,
+                                            Location::pack(input_id, abc_id.tag_path.clone(), abc_id.ordinal, pack.script, id.pack()),
+                                            "<unknown>: the pass produced no usable AST",
+                                        )
+                                        .with_phase(DiagnosticPhase::Convert),
+                                    );
+                                    return;
+                                }
+                                if let Ok(val) = catch_unwind(AssertUnwindSafe(|| inspect(pv.clone(), ast))) {
+                                    results.push((id, val));
+                                } else {
+                                    diags.push(
+                                        failed_diag(
+                                            input_id,
+                                            &abc_id.tag_path,
+                                            abc_id.ordinal,
+                                            pack.script,
+                                            id.pack(),
+                                            "<unknown>",
+                                            PackExecKind::VisitorFailed,
+                                        )
+                                        .with_phase(DiagnosticPhase::Inspect),
+                                    );
+                                }
+                            });
+                        }));
+                        if seen.is_err() {
+                            diags.push(
+                                failed_diag(
+                                    input_id,
+                                    &abc_id.tag_path,
+                                    abc_id.ordinal,
+                                    pack.script,
+                                    id.pack(),
+                                    "<unknown>",
+                                    PackExecKind::ConversionFailed,
+                                )
+                                .with_phase(DiagnosticPhase::Convert),
+                            );
+                            pool_lost = true;
+                        }
+                    } else {
+                        let seen = catch_unwind(AssertUnwindSafe(|| {
+                            script::inspect_pack_with(&ctx, pack, false, |_| {});
+                        }));
+                        if seen.is_err() {
+                            pool_lost = true;
+                        }
+                    }
+                }
+            });
+        }
+
+        (results, diags)
     }
 }
 
