@@ -155,3 +155,158 @@ fn scripts() -> DiffOptions {
         ..Default::default()
     }
 }
+
+// -- PR3: top-level slot/const ownership and reorder stability -----------------------------
+
+#[test]
+fn top_level_consts_between_public_classes_are_seen_once() {
+    let old = multi_class_abc(&[0x47], 1, 2, false);
+    let new = multi_class_abc(&[0x47], 3, 2, false);
+    let report = diff_swfs(&old, &new, &scripts()).unwrap();
+    // The const's changed default surfaces exactly once, in the structure of the trailing
+    // pack entry (its key carries the "<script initializer>" pack name).
+    let between: Vec<_> = report
+        .scripts
+        .iter()
+        .flat_map(|s| match &s.change {
+            ScriptChange::Modified { structure, .. } => structure.iter().filter(|f| f.field.contains("Between")).collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect();
+    assert_eq!(between.len(), 1, "{report:#?}");
+    assert!(between[0].old.contains("Integer(1)") && between[0].new.contains("Integer(3)"), "{between:?}");
+    assert_eq!(report.summary.modified, 1, "{report:#?}");
+}
+
+#[test]
+fn shared_script_initializer_changes_are_attributed_once() {
+    let old = multi_class_abc(&[0x24, 7, 0x48], 1, 2, false);
+    let new = multi_class_abc(&[0x24, 8, 0x48], 1, 2, false);
+    let report = diff_swfs(&old, &new, &scripts()).unwrap();
+    // One script-level entry holds the changed initializer; no other entry repeats it.
+    let init_units: Vec<_> = report
+        .scripts
+        .iter()
+        .flat_map(|s| match &s.change {
+            ScriptChange::Modified { units, .. } => units.iter().filter(|u| u.name == "script initializer").collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect();
+    assert_eq!(init_units.len(), 1, "{report:#?}");
+    assert!(init_units[0].views.iter().any(|v| !v.hunks.is_empty()), "{init_units:#?}");
+}
+
+#[test]
+fn method_pool_and_const_ordering_changes_are_not_differences() {
+    let old = multi_class_abc(&[0x47], 1, 2, false);
+    // Same consts, same classes, only the method pool order moves (`first_method_early`).
+    let reordered = multi_class_abc(&[0x47], 1, 2, true);
+    let report = diff_swfs(&old, &reordered, &scripts()).unwrap();
+    assert!(!report.has_differences(), "{report:#?}");
+    assert!(report.scripts.is_empty(), "{report:#?}");
+
+    // A pure slot reordering (same consts, same values, different trait order) stays quiet.
+    let old = multi_class_abc(&[0x47], 1, 2, false);
+    let new = multi_class_abc(&[0x47], 2, 1, false);
+    let report = diff_swfs(&old, &new, &scripts()).unwrap();
+    // Changing the *values* must be seen; only ordering must not.
+    let fields: Vec<String> = report
+        .scripts
+        .iter()
+        .flat_map(|s| match &s.change {
+            ScriptChange::Modified { structure, .. } => structure.iter().map(|f| format!("{}: {} -> {}", f.field, f.old, f.new)).collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    assert_eq!(fields.len(), 2, "{report:#?}");
+    let (between, tail) = (&fields[0], &fields[1]);
+    assert!(between.contains("Between") && between.contains("= Integer(1)") && between.contains("= Integer(2)"), "{fields:?}");
+    assert!(tail.contains("Tail") && tail.contains("= Integer(2)") && tail.contains("= Integer(1)"), "{fields:?}");
+}
+
+// -- PR2: explicit incompleteness and raw-ABC fallback --------------------------------------
+
+/// A DoABC2 tag whose payload is not a parsable ABC.
+fn broken_abc(payload: &[u8]) -> Tag {
+    let mut bytes = vec![0; 5];
+    bytes.extend_from_slice(payload);
+    Tag::new(code::DO_ABC2, bytes)
+}
+
+#[test]
+fn unparsable_abcs_report_incomplete_and_compare_raw_bytes() {
+    let old = swf(vec![broken_abc(b"\xde\xad\xbe\xef")]);
+    let new = swf(vec![broken_abc(b"\x00\x01\x02\x03\x04")]);
+    let report = diff_swfs(&old, &new, &scripts()).unwrap();
+    assert_eq!(report.scripts.len(), 0, "nothing indexed from an unparsable ABC: {report:#?}");
+    assert_eq!(report.incomplete.len(), 1, "{report:#?}");
+    let entry = &report.incomplete[0];
+    assert_eq!(entry.side, "both", "{entry:?}");
+    assert_eq!(entry.location, "[0]", "{entry:?}");
+    assert!(entry.reason.contains("failed to parse"), "{entry:?}");
+    assert_eq!(entry.raw_bytes_differ, Some(true), "different payloads must count as a difference: {entry:?}");
+    assert!(report.has_differences(), "{report:#?}");
+    // The warnings carry the inventory's parse diagnostics ("unexpected end of data" at the
+    // Abc location).
+    assert!(report.warnings.iter().any(|w| w.contains("unexpected end of data")), "{report:#?}");
+
+    // The unified render names the section and the stat line counts the entry.
+    let mut text = Vec::new();
+    write_unified(&report, &mut text).unwrap();
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.contains("[incomplete]") && text.contains("raw ABC bytes differ"), "{text}");
+    let mut stat = Vec::new();
+    write_stat(&report, &mut stat).unwrap();
+    assert!(String::from_utf8(stat).unwrap().contains("# Incomplete: 1"));
+}
+
+#[test]
+fn identical_unparsable_abcs_remain_incomplete_without_byte_changes() {
+    let old = swf(vec![broken_abc(b"\xde\xad\xbe\xef")]);
+    let report = diff_swfs(&old, &old, &scripts()).unwrap();
+    assert_eq!(report.incomplete.len(), 1, "{report:#?}");
+    assert_eq!(report.incomplete[0].raw_bytes_differ, Some(false), "{report:#?}");
+    assert!(!report.has_differences(), "identical bytes are not a difference: {report:#?}");
+}
+
+#[test]
+fn one_sided_parse_failure_reports_the_failing_side() {
+    let old = multi_class_abc(&[0x47], 1, 2, false);
+    let new = swf(vec![broken_abc(b"\xde\xad\xbe\xef")]);
+    let report = diff_swfs(&old, &new, &scripts()).unwrap();
+    assert_eq!(report.incomplete.len(), 1, "{report:#?}");
+    assert_eq!(report.incomplete[0].side, "new", "{report:#?}");
+    assert_eq!(report.incomplete[0].raw_bytes_differ, None, "only one side carries bytes: {report:#?}");
+    assert!(report.has_differences(), "{report:#?}");
+    // The two classes, the shared initializer, and the three top-level consts (one pack
+    // entry each) are removed: nothing is silently dropped when the new side fails to parse.
+    assert_eq!(report.summary.removed, 3, "{report:#?}");
+    assert!(report.scripts.iter().any(|script| script.key == "demo.First"), "{report:#?}");
+    assert!(report.scripts.iter().any(|script| script.key == "demo.Second"), "{report:#?}");
+    assert!(report.scripts.iter().any(|script| script.key.contains("script initializer")), "{report:#?}");
+}
+
+#[test]
+fn non_script_runs_carry_no_incomplete_entries() {
+    let old = swf(vec![broken_abc(b"\xde\xad\xbe\xef")]);
+    let new = swf(vec![broken_abc(b"\x00\x01\x02\x03\x04")]);
+    let opts = DiffOptions {
+        kinds: [DiffKind::Export(Kind::BinaryData)].into(),
+        ..Default::default()
+    };
+    let report = diff_swfs(&old, &new, &opts).unwrap();
+    assert!(report.incomplete.is_empty(), "{report:#?}");
+    assert!(!report.has_differences(), "{report:#?}");
+}
+
+#[test]
+fn a_parseable_abc_with_untrusted_coverage_is_incomplete() {
+    let mut movie = multi_class_abc(&[0x47], 1, 2, false);
+    let tag = &mut movie.timeline.tags[0];
+    tag.declared_len = Some(tag.body.len() as u32 + 1);
+    let report = diff_swfs(&movie, &movie, &scripts()).unwrap();
+    assert!(!report.is_complete(), "{report:#?}");
+    assert!(!report.has_differences(), "{report:#?}");
+    assert_eq!(report.incomplete[0].raw_bytes_differ, Some(false));
+    assert!(report.incomplete[0].reason.contains("coverage"));
+}

@@ -6,13 +6,13 @@ use crate::abc::decomp::inspection::{Owner, TraitOwner};
 use crate::abc::opcodes::{self, Dialect, Operand};
 use crate::abc::{self, Abc, Trait, TraitData, ValueKind};
 use crate::action::scripts::{self, Kind, Source};
-use crate::export::inspection::{InputId, InputView, PackId, PackView};
+use crate::export::inspection::{AbcView, InputId, InputView, PackId, PackView};
 use crate::names::Names;
 use crate::{Swf, Tag};
 
 use crate::diff::match_::ScriptFingerprint;
 use crate::diff::pcode_norm::{as3_method_fingerprint, format_as3_method_pcode};
-use crate::diff::DiffOptions;
+use crate::diff::{DiffOptions, ScriptIncomplete};
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::diff) struct PackKey {
@@ -140,6 +140,65 @@ impl<'a> As3Index<'a> {
         self.deobfuscated
             .get(&ordinal)
             .or_else(|| self.inventory.abc_view(ordinal).and_then(|v| v.abc()))
+    }
+}
+
+/// One side's uncomparable ABC scripts: parse failures and blocked pack enumerations, keyed
+/// by tag path, with the SHA-256 of the exact ABC payload when the tag's raw bytes are
+/// readable. These are the scripts the pack comparison silently skips, so they are reported
+/// on their own instead of reading as "unchanged".
+pub(in crate::diff) fn incomplete_abc_scripts(inventory: &InputView<'_>) -> BTreeMap<String, (String, Option<[u8; 32]>)> {
+    let mut out = BTreeMap::new();
+    for view in inventory.abcs() {
+        let reason = parse_or_block_reason(&view);
+        if let Some(reason) = reason {
+            let hash = Some(Sha256::digest(view.raw_abc().unwrap_or_else(|| view.raw_tag())).into());
+            let location = format!("[{}]", view.tag_path().iter().map(usize::to_string).collect::<Vec<_>>().join("/"));
+            out.insert(location, (reason, hash));
+        }
+    }
+    out
+}
+
+/// Why this ABC's scripts cannot be compared, or `None` when its packs indexed normally.
+fn parse_or_block_reason(view: &AbcView<'_>) -> Option<String> {
+    if let Some(e) = view.parse_error() {
+        return Some(format!("ABC failed to parse: {e}"));
+    }
+    if view.enumeration_blocked() {
+        return Some("pack enumeration blocked: a class trait points outside its pool".into());
+    }
+    if view.abc().is_none() || !view.absence_trustworthy() {
+        return Some("ABC coverage is incomplete because the tag or its references are damaged".into());
+    }
+    None
+}
+
+/// Fills `report.incomplete` with the paired sides' uncomparable ABC scripts. Locations pair
+/// by ABC tag path; `raw_bytes_differ` compares the payload hashes when both sides carry
+/// readable bytes. Incomplete entries carry no FQN (their scripts never indexed), so the
+/// script filter does not suppress them.
+pub(in crate::diff) fn record_incomplete_scripts(
+    old: &As3Index<'_>,
+    new: &As3Index<'_>,
+    report: &mut super::DiffReport,
+) {
+    let old_side = incomplete_abc_scripts(&old.inventory);
+    let new_side = incomplete_abc_scripts(&new.inventory);
+    let locations: BTreeSet<_> = old_side.keys().chain(new_side.keys()).cloned().collect();
+    for location in locations {
+        let (a, b) = (old_side.get(&location), new_side.get(&location));
+        let (side, reason) = match (a, b) {
+            (Some((a, _)), Some((b, _))) => ("both".into(), if a == b { a.clone() } else { format!("{a} / {b}") }),
+            (Some((a, _)), None) => ("old".into(), a.clone()),
+            (None, Some((b, _))) => ("new".into(), b.clone()),
+            (None, None) => continue,
+        };
+        let raw_bytes_differ = match (a.and_then(|(_, h)| *h), b.and_then(|(_, h)| *h)) {
+            (Some(a), Some(b)) => Some(a != b),
+            _ => None,
+        };
+        report.incomplete.push(ScriptIncomplete { side, location, reason, raw_bytes_differ });
     }
 }
 
@@ -281,6 +340,18 @@ fn build_pack(abc: &Abc, view: &PackView<'_>, strict: bool, cache: &mut BTreeMap
             String::new(),
         );
     }
+    if pack.traits.is_empty() && !pack.is_simple {
+        // The trailing pack of a multi-definition script uniquely owns the script initializer
+        // (the branch above) and the top-level slot/const traits no other pack lists: between
+        // two public definitions `pack_traits` stops at the next public trait, and its final
+        // sweep keeps only file-private ones. Without this, such a slot's type or default
+        // value would be invisible to the diff.
+        for (ordinal, t) in script.traits.iter().enumerate() {
+            if matches!(t.data, TraitData::Slot { .. } | TraitData::Const { .. }) && orphaned_top_level(abc, pack.script, ordinal) {
+                b.trait_entry(t, None, false, ordinal);
+            }
+        }
+    }
     for (position, &ordinal) in pack.traits.iter().enumerate() {
         let Some(t) = script.traits.get(ordinal) else {
             continue;
@@ -296,6 +367,11 @@ fn build_pack(abc: &Abc, view: &PackView<'_>, strict: bool, cache: &mut BTreeMap
         }
     }
     b.entry
+}
+
+/// Whether a top-level slot/const trait is listed by none of the script's packs.
+fn orphaned_top_level(abc: &Abc, script: usize, ordinal: usize) -> bool {
+    !abc::decomp::script::packs_for_abc(abc, script).iter().any(|pack| pack.traits.contains(&ordinal))
 }
 
 impl PackBuilder<'_> {
