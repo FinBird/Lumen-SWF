@@ -1,6 +1,6 @@
 //! Method body decompilation.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -56,6 +56,52 @@ pub const TIMEOUT_SECS: u64 = 60;
 
 thread_local! {
     static DEADLINE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    static CANONICAL_RECURSIVE_REFS: Cell<bool> = const { Cell::new(false) };
+    static RECURSIVE_REF_ORDINALS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// RAII guard enabling canonical placeholders (`§§self` / `§§outer#<depth>` / `§§method#<ord>`)
+/// instead of raw `§§method(N)` ABC method indices when printing recursive closures.
+pub struct CanonicalRecursiveRefsGuard {
+    prev_enabled: bool,
+    prev_ordinals: Vec<usize>,
+}
+
+impl Drop for CanonicalRecursiveRefsGuard {
+    fn drop(&mut self) {
+        CANONICAL_RECURSIVE_REFS.set(self.prev_enabled);
+        RECURSIVE_REF_ORDINALS.with(|r| *r.borrow_mut() = std::mem::take(&mut self.prev_ordinals));
+    }
+}
+
+/// Enables canonical recursive closure placeholders for the lifetime of the returned guard.
+pub fn canonical_recursive_refs() -> CanonicalRecursiveRefsGuard {
+    let prev_enabled = CANONICAL_RECURSIVE_REFS.replace(true);
+    let prev_ordinals = RECURSIVE_REF_ORDINALS.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    CanonicalRecursiveRefsGuard { prev_enabled, prev_ordinals }
+}
+
+fn format_recursive_ref(method: usize, call_stack: &[usize]) -> String {
+    if !CANONICAL_RECURSIVE_REFS.get() {
+        return format!("\u{a7}\u{a7}method({method})");
+    }
+    if let Some(idx) = call_stack.iter().rposition(|&m| m == method) {
+        let depth = call_stack.len() - 1 - idx;
+        if depth == 0 {
+            return "\u{a7}\u{a7}self".into();
+        }
+        return format!("\u{a7}\u{a7}outer#{depth}");
+    }
+    RECURSIVE_REF_ORDINALS.with(|r| {
+        let mut seen = r.borrow_mut();
+        let ord = if let Some(pos) = seen.iter().position(|&m| m == method) {
+            pos
+        } else {
+            seen.push(method);
+            seen.len() - 1
+        };
+        format!("\u{a7}\u{a7}method#{ord}")
+    })
 }
 
 /// Panic payload for a method that ran past its time limit.
@@ -1466,7 +1512,7 @@ pub fn print_new_function(it: &It, w: &mut Writer, ld: &LocalData) {
         _ => return,
     };
     if ld.seen_methods.contains(&method) {
-        w.append(&format!("\u{a7}\u{a7}method({method})"));
+        w.append(&format_recursive_ref(method, &ld.call_stack));
         w.note_recursive_reference();
         return;
     }
@@ -1530,6 +1576,10 @@ pub fn param_str(ctx: &Ctx, method: usize, fqn: &[Dotted], w: &mut Writer) {
         }
     }
     let n = mi.param_types.len();
+    // Optionals attach to the trailing param_count..optional.len() parameters; a corrupt
+    // ABC can declare more optionals than parameters, so clamp the start and bound the
+    // index instead of relying on wrap-around arithmetic.
+    let optional_start = n.saturating_sub(mi.optional.len());
     for (i, &pt) in mi.param_types.iter().enumerate() {
         if i > 0 {
             w.append_no_hilight(", ");
@@ -1549,10 +1599,11 @@ pub fn param_str(ctx: &Ctx, method: usize, fqn: &[Dotted], w: &mut Writer) {
         } else {
             w.append(&names.name(pt, fqn, false, true));
         }
-        if mi.flags & method_flags::HAS_OPTIONAL != 0 && i + mi.optional.len() >= n {
-            let oi = i - (n - mi.optional.len());
-            w.append_no_hilight(" = ");
-            w.append(&value_kind_str(ctx, &mi.optional[oi]));
+        if i >= optional_start {
+            if let Some(default) = mi.optional.get(i - optional_start) {
+                w.append_no_hilight(" = ");
+                w.append(&value_kind_str(ctx, default));
+            }
         }
     }
     if mi.flags & method_flags::NEED_REST != 0 {
@@ -1637,5 +1688,19 @@ mod tests {
         };
         assert!(declaration.upgrade().is_none());
         assert!(assignment.upgrade().is_none());
+    }
+
+    #[test]
+    fn canonical_recursive_refs_replaces_raw_method_indices() {
+        assert_eq!(format_recursive_ref(42, &[42]), "\u{a7}\u{a7}method(42)");
+        {
+            let _guard = canonical_recursive_refs();
+            assert_eq!(format_recursive_ref(42, &[42]), "\u{a7}\u{a7}self");
+            assert_eq!(format_recursive_ref(42, &[42, 99]), "\u{a7}\u{a7}outer#1");
+            assert_eq!(format_recursive_ref(99, &[42, 99]), "\u{a7}\u{a7}self");
+            assert_eq!(format_recursive_ref(77, &[]), "\u{a7}\u{a7}method#0");
+            assert_eq!(format_recursive_ref(77, &[]), "\u{a7}\u{a7}method#0");
+        }
+        assert_eq!(format_recursive_ref(42, &[42]), "\u{a7}\u{a7}method(42)");
     }
 }

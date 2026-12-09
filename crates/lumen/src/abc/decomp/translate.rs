@@ -12,7 +12,7 @@ use super::ld::{CodeStats, InsStats, Ld};
 use super::names::Dotted;
 use super::props::*;
 use crate::abc::opcodes::Operand;
-use crate::abc::{MethodBody, Multiname, TraitData};
+use crate::abc::{MethodBody, Multiname, Trait, TraitData};
 
 /// Per-method translation context (the immutable parts of `AVM2GraphSource`/`AVM2LocalData`).
 pub struct Tr<'c, 'a> {
@@ -737,6 +737,78 @@ impl<'x, 'c, 'a> X<'x, 'c, 'a> {
         (None, None)
     }
 
+    fn resolve_disp_id(&self, disp_id: usize, receiver: &It) -> Option<String> {
+        if disp_id == 0 {
+            return None;
+        }
+        let mut obj = receiver.clone();
+        if let K::Comma { cmds } = &receiver.borrow().k {
+            if let Some(last) = cmds.borrow().last() {
+                obj = last.clone();
+            }
+        }
+        let find_in_traits = |traits: &[Trait]| -> Option<String> {
+            traits.iter().find_map(|t| match t.data {
+                TraitData::Method { disp_id: d, .. } | TraitData::Getter { disp_id: d, .. } | TraitData::Setter { disp_id: d, .. } if d == disp_id => {
+                    let n = self.mn_name(t.name);
+                    (!n.is_empty()).then_some(n)
+                }
+                _ => None,
+            })
+        };
+        let abc = self.ctx().abc;
+        let find_instance = |target: &Dotted| -> Option<usize> {
+            abc.instances.iter().position(|inst| self.ctx().names().name_with_ns(inst.name, true) == *target)
+        };
+        let mut start_instance: Option<usize> = None;
+        match &obj.borrow().k {
+            K::NewActivation => return find_in_traits(&self.tr.body.traits),
+            K::Global => {
+                let s = abc.scripts.get(self.tr.script_index.max(0) as usize)?;
+                return find_in_traits(&s.traits);
+            }
+            K::Class { mn, name } => {
+                let ci = if let Some(cn) = name {
+                    find_instance(cn)
+                } else if let Some(mn) = mn {
+                    let target = self.ctx().names().name_with_ns(*mn, true);
+                    find_instance(&target)
+                } else {
+                    usize::try_from(self.tr.class_index).ok()
+                };
+                if let Some(ci) = ci {
+                    if let Some(c) = abc.classes.get(ci) {
+                        if let Some(n) = find_in_traits(&c.traits) {
+                            return Some(n);
+                        }
+                    }
+                }
+            }
+            K::This { class_name, .. } => {
+                start_instance = usize::try_from(self.tr.class_index).ok().or_else(|| class_name.as_ref().and_then(find_instance));
+            }
+            _ => {
+                if let K::Type { full, .. } = &return_type(&obj).borrow().k {
+                    start_instance = find_instance(full);
+                }
+            }
+        }
+        let mut cur = start_instance;
+        for _ in 0..64 {
+            let Some(ci) = cur else { break };
+            let Some(inst) = abc.instances.get(ci) else { break };
+            if let Some(n) = find_in_traits(&inst.traits) {
+                return Some(n);
+            }
+            if inst.super_name == 0 {
+                break;
+            }
+            let sup = self.ctx().names().name_with_ns(inst.super_name, true);
+            cur = find_instance(&sup);
+        }
+        None
+    }
+
     fn activation_slot_type(&self, slot: i32) -> It {
         for t in &self.tr.body.traits {
             if let TraitData::Slot { slot_id, type_name, .. } | TraitData::Const { slot_id, type_name, .. } = t.data {
@@ -1206,12 +1278,16 @@ impl<'x, 'c, 'a> X<'x, 'c, 'a> {
                 self.push(self.mk(K::DecimalValue(v), prec::PRIMARY, None));
             }
             "pushfloat4" => self.push(self.mk(K::Float4Value([0.0; 4]), prec::PRIMARY, None)),
-            // String index 0 is the valid empty-string sentinel; abc.str maps both it and an
-            // out-of-range index to "", so a malformed operand degrades to the empty string
-            // instead of panicking.
+            // String index 0 represents `null` in AVM2 (§4.3 / §5 pushstring); non-zero
+            // out-of-range indices degrade to `""` via `abc.str` instead of panicking.
             "pushstring" => {
-                let s = self.ctx().abc.str(self.op(0) as usize).to_string();
-                self.push(string_item(Some(self.ip), self.ls(), s));
+                let idx = self.op(0) as usize;
+                if idx == 0 {
+                    self.push(null(Some(self.ip), self.ls()));
+                } else {
+                    let s = self.ctx().abc.str(idx).to_string();
+                    self.push(string_item(Some(self.ip), self.ls(), s));
+                }
             }
             "pushnamespace" => self.push(self.mk(K::NameSpace(self.op(0) as usize), prec::NOPRECEDENCE, None)),
             "pushnan" => self.push(self.mk(K::Nan, prec::NOPRECEDENCE, None)),
@@ -1418,14 +1494,20 @@ impl<'x, 'c, 'a> X<'x, 'c, 'a> {
                 self.handle_set_slot(slot, obj, value);
             }
             "call" => self.call(),
-            "callmethod" | "callstatic" => {
+            "callmethod" => {
+                let disp_id = self.op(0) as usize;
+                let args = self.args(self.op(1));
+                let receiver = self.pop();
+                let mname = self.resolve_disp_id(disp_id, &receiver).unwrap_or_else(|| format!("disp#{disp_id}"));
+                self.push(self.mk(K::CallMethod { receiver, name: mname, args: new_list(args) }, prec::PRIMARY, None));
+            }
+            "callstatic" => {
                 let mi = self.op(0) as usize;
                 let args = self.args(self.op(1));
                 let receiver = self.pop();
                 let abc = self.ctx().abc;
                 let mname = abc.methods.get(mi).map(|m| abc.str(m.name).to_string()).unwrap_or_default();
-                let k = if name == "callmethod" { K::CallMethod { receiver, name: mname, args: new_list(args) } } else { K::CallStatic { receiver, name: mname, args: new_list(args) } };
-                self.push(self.mk(k, prec::PRIMARY, None));
+                self.push(self.mk(K::CallStatic { receiver, name: mname, args: new_list(args) }, prec::PRIMARY, None));
             }
             "callproperty" | "callpropvoid" | "callproplex" => {
                 let mn = self.op(0) as usize;

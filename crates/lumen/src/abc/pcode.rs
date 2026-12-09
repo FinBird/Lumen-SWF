@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
-use super::names::{ecma_number, escape_as, escape_pcode, ns_kind_name};
+use super::names::{ecma_number, escape_as, escape_pcode};
 use super::opcodes::{disassemble, Dialect, Instruction, Operand};
 use super::{method_flags, Abc, MethodBody, Trait, TraitData, ValueKind};
 
@@ -45,10 +45,6 @@ fn quoted_or_null(abc: &Abc, i: usize, escape: fn(&str) -> String) -> String {
 
 pub fn value_pcode(abc: &Abc, v: &ValueKind) -> String {
     let c = &abc.constants;
-    let ns = |i: usize| {
-        let n = c.namespaces.get(i).copied().unwrap_or(super::Namespace { kind: 0, name: 0 });
-        format!("{}(\"{}\")", ns_kind_name(n.kind), abc.str(n.name))
-    };
     match v.kind {
         0x03 => format!("Integer({})", c.ints.get(v.index).copied().unwrap_or(0)),
         0x04 => format!("UInteger({})", c.uints.get(v.index).copied().unwrap_or(0)),
@@ -60,14 +56,14 @@ pub fn value_pcode(abc: &Abc, v: &ValueKind) -> String {
         0x0a => "False()".into(),
         0x0c => "Null()".into(),
         0x00 => "Undefined()".into(),
-        0x08 => format!("Namespace({})", ns(v.index)),
-        0x16 => format!("PackageNamespace({})", ns(v.index)),
-        0x17 => format!("PackageInternalNs({})", ns(v.index)),
-        0x18 => format!("ProtectedNamespace({})", ns(v.index)),
-        0x19 => format!("ExplicitNamespace({})", ns(v.index)),
-        0x1a => format!("StaticProtectedNs({})", ns(v.index)),
-        0x05 => format!("PrivateNamespace({})", ns(v.index)),
-        _ => "?".into(),
+        0x08 => format!("Namespace({})", abc.ns_pcode(v.index)),
+        0x16 => format!("PackageNamespace({})", abc.ns_pcode(v.index)),
+        0x17 => format!("PackageInternalNs({})", abc.ns_pcode(v.index)),
+        0x18 => format!("ProtectedNamespace({})", abc.ns_pcode(v.index)),
+        0x19 => format!("ExplicitNamespace({})", abc.ns_pcode(v.index)),
+        0x1a => format!("StaticProtectedNs({})", abc.ns_pcode(v.index)),
+        0x05 => format!("PrivateNamespace({})", abc.ns_pcode(v.index)),
+        _ => format!("unknown(0x{:02x}, {})", v.kind, v.index),
     }
 }
 
@@ -357,4 +353,42 @@ pub fn script_pcode(abc: &Abc, script: usize) -> String {
         s.push_str(&trait_pcode(abc, t));
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abc::{ns_kind, Constants, Namespace};
+
+    #[test]
+    fn value_pcode_formats_namespaces_and_unknown() {
+        let mut abc = Abc::empty();
+        abc.constants = Constants {
+            strings: vec![String::new(), "a\"b".into(), "a\"b".into()],
+            namespaces: vec![
+                Namespace { kind: 0, name: 0 },
+                Namespace { kind: ns_kind::PRIVATE, name: 1 },
+                Namespace { kind: ns_kind::PRIVATE, name: 2 },
+                Namespace { kind: ns_kind::PACKAGE, name: 1 },
+            ],
+            ..Constants::default()
+        };
+
+        assert_eq!(
+            value_pcode(&abc, &ValueKind { kind: ns_kind::PRIVATE, index: 2 }),
+            "PrivateNamespace(PrivateNamespace(\"a\\\"b\",\"1\"))"
+        );
+        assert_eq!(
+            value_pcode(&abc, &ValueKind { kind: ns_kind::PACKAGE, index: 3 }),
+            "PackageNamespace(PackageNamespace(\"a\\\"b\"))"
+        );
+        assert_eq!(
+            value_pcode(&abc, &ValueKind { kind: ns_kind::NAMESPACE, index: 0 }),
+            "Namespace(null)"
+        );
+        assert_eq!(
+            value_pcode(&abc, &ValueKind { kind: 0x7f, index: 42 }),
+            "unknown(0x7f, 42)"
+        );
+    }
 }

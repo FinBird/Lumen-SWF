@@ -215,3 +215,97 @@ fn as3_class_fixtures() {
     std::fs::write(&out, &report).unwrap();
     eprintln!("AS3 class fixtures: {pass}/{total} pass (report: {})", out.display());
 }
+
+/// A corrupt ABC may declare more optionals than parameters (option_count > param_count);
+/// the decompiler must clamp instead of relying on wrap-around arithmetic: no panic in any
+/// profile, and the defaults that do exist attach to the trailing parameters in order.
+#[test]
+fn corrupt_optional_count_clamps_instead_of_overflowing() {
+    use lumen::abc::decomp::ctx::Config as Cfg2;
+
+    // One package function `f(a:*, b:*)` with TWO parameters but THREE declared optionals.
+    let mut abc = Abc::parse(&Abc::empty().to_bytes()).unwrap();
+    let pkg = lumen::abc::pool::ns(&mut abc, lumen::abc::ns_kind::PACKAGE, "");
+    let fname = lumen::abc::pool::qname(&mut abc, pkg, "f");
+    let public = lumen::abc::pool::ns(&mut abc, lumen::abc::ns_kind::PACKAGE, "");
+    let int_t = lumen::abc::pool::qname(&mut abc, public, "int");
+    // Build pool entries first (they take &mut abc), then assemble the method.
+    let defaults = [3, 2, 1].map(|v| lumen::abc::pool::int_id(&mut abc, v));
+    let f = abc.methods.len();
+    abc.methods.push(lumen::abc::MethodInfo {
+        param_types: vec![0, 0],
+        return_type: int_t,
+        name: 0,
+        // Three optionals (3, 2, 1) against two parameters: the corrupt shape that used to
+        // underflow `n - optional.len()`.
+        flags: lumen::abc::method_flags::HAS_OPTIONAL,
+        optional: defaults.iter().map(|&index| lumen::abc::ValueKind { index, kind: 0x03 }).collect(),
+        param_names: vec![],
+    });
+    let body = lumen::abc::MethodBody {
+        method: f,
+        max_stack: 1,
+        max_regs: 1,
+        init_scope_depth: 0,
+        max_scope_depth: 1,
+        code: vec![0xD0, 0x30, 0x47], // getlocal0; pushscope; returnvoid
+        exceptions: vec![],
+        traits: vec![],
+    };
+    abc.bodies.push(body);
+    abc.body_of.push(Some(0));
+    let class_init = abc.methods.len();
+    abc.body_of.push(None);
+    abc.methods.push(lumen::abc::MethodInfo { param_types: vec![], return_type: 0, name: 0, flags: 0, optional: vec![], param_names: vec![] });
+    let holder = lumen::abc::pool::qname(&mut abc, pkg, "Holder");
+    abc.instances.push(lumen::abc::Instance {
+        name: holder,
+        super_name: 0,
+        flags: 0,
+        protected_ns: 0,
+        interfaces: vec![],
+        iinit: class_init,
+        traits: vec![lumen::abc::Trait { name: fname, attrs: 0, data: lumen::abc::TraitData::Method { disp_id: 0, method: f }, metadata: vec![] }],
+    });
+    abc.classes.push(lumen::abc::Class { cinit: class_init, traits: vec![] });
+    let script_init = abc.methods.len();
+    abc.methods.push(lumen::abc::MethodInfo { param_types: vec![], return_type: 0, name: 0, flags: 0, optional: vec![], param_names: vec![] });
+    abc.bodies.push(lumen::abc::MethodBody { method: script_init, max_stack: 1, max_regs: 1, init_scope_depth: 0, max_scope_depth: 1, code: vec![0xD0, 0x30, 0x47], exceptions: vec![], traits: vec![] });
+    abc.body_of.push(Some(1));
+    abc.scripts.push(lumen::abc::Script {
+        init: script_init,
+        traits: vec![lumen::abc::Trait {
+            name: holder,
+            attrs: 0,
+            data: lumen::abc::TraitData::Class { slot_id: 1, class: 0 },
+            metadata: vec![],
+        }],
+    });
+
+    let mut swf = lumen::Swf::new(
+        10,
+        lumen::types::Rect { x_min: 0, x_max: 0, y_min: 0, y_max: 0 },
+        24.0,
+        1,
+        vec![lumen::tags::Tag::new(lumen::tags::code::SHOW_FRAME, vec![]), lumen::tags::Tag::new(lumen::tags::code::END, vec![])],
+    );
+    let tag_body = [0u32.to_le_bytes().to_vec(), b"corrupt\0".to_vec(), abc.to_bytes()].concat();
+    let at = swf.timeline.tags.iter().position(|t| t.code == lumen::tags::code::END).unwrap();
+    swf.insert_tag(&[at], lumen::tags::Tag::new(lumen::tags::code::DO_ABC2, tag_body)).unwrap();
+    let bytes = swf.save(&lumen::SaveOptions { compression: lumen::Compression::None, encrypt: false }).unwrap();
+    let swf = lumen::Swf::parse(&bytes).unwrap();
+    let mut parsed = Vec::new();
+    swf.walk(|_, t| {
+        if let Some((d, _)) = lumen::abc::tag_abc(t) {
+            parsed.push(Abc::parse(d).unwrap());
+        }
+    });
+    let index = lumen::abc::decomp::index::AbcIndex::for_abcs(&parsed.iter().collect::<Vec<_>>());
+    let e = lumen::abc::scripts::entries(&parsed[0]).into_iter().find(|e| e.full_name() == "Holder").expect("class entry");
+    let source = lumen::abc::decomp::entry_source_with(&index, &parsed[0], &e, &lumen::abc::decomp::SwfContext::of(&swf), Cfg2::testing());
+    // With three optionals on two parameters the corrected start (0) puts the first two
+    // pool defaults on the parameters in order; the surplus third is dropped.
+    assert!(source.contains("param1:* = 3"), "first default missing: {source}");
+    assert!(source.contains("param2:* = 2"), "second default missing: {source}");
+    assert!(!source.contains("= 1,"), "surplus default leaked: {source}");
+}

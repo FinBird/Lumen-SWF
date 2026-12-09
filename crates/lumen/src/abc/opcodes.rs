@@ -1,5 +1,7 @@
 //! AVM2 instruction set and bytecode decoding.
 
+use std::sync::OnceLock;
+
 use crate::error::{Error, Result};
 use crate::io::Reader;
 
@@ -117,7 +119,7 @@ pub static OPS: &[(u8, &str, &[Operand], u8)] = &[
     (0x4a, "constructprop", &[Operand::MultinameIndex, Operand::ArgCount], 0),
     (0x4b, "callsuperid", &[], NO_FP | UNKNOWN_OPS),
     (0x4c, "callproplex", &[Operand::MultinameIndex, Operand::ArgCount], 0),
-    (0x4d, "callinterface", &[Operand::ClassIndex], NO_FP),
+    (0x4d, "callinterface", &[Operand::MultinameIndex, Operand::ArgCount], NO_FP),
     (0x4e, "callsupervoid", &[Operand::MultinameIndex, Operand::ArgCount], 0),
     (0x4f, "callpropvoid", &[Operand::MultinameIndex, Operand::ArgCount], 0),
     (0x50, "sxi1", &[], DOMAIN_MEMORY),
@@ -251,6 +253,7 @@ pub static OPS: &[(u8, &str, &[Operand], u8)] = &[
     (0xff, "decode", &[], NO_FP | UNKNOWN_OPS),
 ];
 
+#[derive(Debug, Clone, Copy)]
 pub struct OpDef {
     pub code: u8,
     pub name: &'static str,
@@ -281,6 +284,43 @@ const DECIMAL_OPS: &[(u8, &str, &[Operand], u8)] = &[
     (0x79, "convert_m", &[], NO_FP),
     (0x7a, "convert_m_p", &[Operand::NumberContext], NO_FP),
 ];
+
+static FLOAT_OP_DEFS: [OpDef; 3] = [
+    OpDef { code: 0x22, name: "pushfloat", operands: &[Operand::FloatIndex], flags: NO_FP },
+    OpDef { code: 0x79, name: "convert_f", operands: &[], flags: NO_FP },
+    OpDef { code: 0x7a, name: "unplus", operands: &[], flags: NO_FP },
+];
+
+static DECIMAL_OP_DEFS: [OpDef; 2] = [
+    OpDef { code: 0x79, name: "convert_m", operands: &[], flags: NO_FP },
+    OpDef { code: 0x7a, name: "convert_m_p", operands: &[Operand::NumberContext], flags: NO_FP },
+];
+
+static BASE_OP_DEFS: OnceLock<[Option<OpDef>; 256]> = OnceLock::new();
+
+fn base_op_defs() -> &'static [Option<OpDef>; 256] {
+    BASE_OP_DEFS.get_or_init(|| {
+        let mut table: [Option<OpDef>; 256] = [const { None }; 256];
+        for &(code, name, operands, flags) in OPS {
+            table[code as usize] = Some(OpDef { code, name, operands, flags });
+        }
+        table
+    })
+}
+
+fn def_ref_in(code: u8, dialect: Dialect) -> Option<&'static OpDef> {
+    if dialect.float {
+        if let Some(d) = FLOAT_OP_DEFS.iter().find(|o| o.code == code) {
+            return Some(d);
+        }
+    }
+    if dialect.decimal {
+        if let Some(d) = DECIMAL_OP_DEFS.iter().find(|o| o.code == code) {
+            return Some(d);
+        }
+    }
+    base_op_defs()[code as usize].as_ref()
+}
 
 pub fn def(code: u8) -> Option<OpDef> {
     def_in(code, Dialect::default())
@@ -331,6 +371,55 @@ fn s24(r: &mut Reader) -> Result<i64> {
     let b = r.bytes(3)?;
     let v = b[0] as i32 | (b[1] as i32) << 8 | (b[2] as i32) << 16;
     Ok(((v << 8) >> 8) as i64)
+}
+
+/// Signed jump/switch target address for `operand_index`, without wrapping negative targets.
+pub fn target_i64(ins: &Instruction, operand_index: usize) -> Option<i64> {
+    let v = *ins.operands.get(operand_index)?;
+    match ins.kinds.get(operand_index) {
+        Some(Operand::Offset) => (ins.offset as i64).checked_add(ins.len as i64)?.checked_add(v),
+        Some(Operand::CaseBaseoffset) => (ins.offset as i64).checked_add(v),
+        _ if operand_index >= 2 && ins.kinds.get(1) == Some(&Operand::OptCaseOffsets) => (ins.offset as i64).checked_add(v),
+        _ => None,
+    }
+}
+
+/// Zero-allocation decoder for a single instruction at `offset` using `Dialect::default()`.
+/// Populates `operands` (reusing caller capacity) and returns `(op_def, ins_len)`, or `None` on
+/// out-of-bounds, unknown opcode, or truncated operands.
+pub fn decode_instruction_at(code: &[u8], offset: usize, operands: &mut Vec<i64>) -> Option<(&'static OpDef, usize)> {
+    decode_instruction_at_in(code, offset, Dialect::default(), operands)
+}
+
+/// Zero-allocation decoder for a single instruction at `offset` under `dialect`.
+pub fn decode_instruction_at_in(code: &[u8], offset: usize, dialect: Dialect, operands: &mut Vec<i64>) -> Option<(&'static OpDef, usize)> {
+    operands.clear();
+    let op = *code.get(offset)?;
+    let d = def_ref_in(op, dialect)?;
+    let mut r = Reader::new(code);
+    r.skip(offset + 1).ok()?;
+    for o in d.operands {
+        match o {
+            Operand::Offset | Operand::CaseBaseoffset => operands.push(s24(&mut r).ok()?),
+            Operand::OptCaseOffsets => {
+                let count = read_u30(&mut r).ok()?;
+                let needed = count.checked_add(1)?.checked_mul(3)?;
+                if r.pos().checked_add(needed)? > code.len() {
+                    operands.clear();
+                    return None;
+                }
+                operands.push(count as i64);
+                for _ in 0..=count {
+                    operands.push(s24(&mut r).ok()?);
+                }
+            }
+            Operand::OptS8 => operands.push(r.i8().ok()? as i64),
+            Operand::OptS16 => operands.push(read_u30(&mut r).ok()? as u16 as i16 as i64),
+            Operand::DebugType | Operand::RegisterIndex => operands.push(r.u8().ok()? as i64),
+            _ => operands.push(read_u30(&mut r).ok()? as i64),
+        }
+    }
+    Some((d, r.pos() - offset))
 }
 
 /// Decodes a method body. An unknown opcode ends decoding with an error naming its offset.
@@ -384,14 +473,69 @@ fn is_branch(op: u8) -> bool {
 /// all (an unknown opcode, or one whose operands run past the end of the code). The internal
 /// decoder reports those failures separately. This function returns the instruction list
 /// alone.
+/// One entry of [`Disassembly`]: either a decoded instruction (including real `0x02 nop`)
+/// or a raw uncovered byte left over from failed/unreached decoding.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DisasmItem {
+    Decoded(Instruction),
+    RawByte { offset: usize, byte: u8 },
+}
+
+impl DisasmItem {
+    pub fn offset(&self) -> usize {
+        match self {
+            DisasmItem::Decoded(ins) => ins.offset,
+            DisasmItem::RawByte { offset, .. } => *offset,
+        }
+    }
+
+    pub fn as_instruction(&self) -> Option<&Instruction> {
+        match self {
+            DisasmItem::Decoded(ins) => Some(ins),
+            DisasmItem::RawByte { .. } => None,
+        }
+    }
+
+    pub fn is_raw(&self) -> bool {
+        matches!(self, DisasmItem::RawByte { .. })
+    }
+}
+
+/// Raw disassembly result preserving original unreachable branch/switch offsets and keeping
+/// uncovered bytes distinct from decoded `0x02 nop` instructions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Disassembly {
+    pub items: Vec<DisasmItem>,
+    pub has_failures: bool,
+}
+
 pub fn disassemble(code: &[u8], handlers: &[usize], dialect: Dialect) -> Vec<Instruction> {
-    disassemble_impl::<false>(code, handlers, dialect).0
+    disassemble_impl::<false>(code, handlers, dialect, true, false).0
 }
 
 /// [`disassemble`] plus whether any bytecode could not be decoded, without allocating a failure list.
 pub(crate) fn disassemble_checked(code: &[u8], handlers: &[usize], dialect: Dialect) -> (Vec<Instruction>, bool) {
-    let (out, _, has_failures) = disassemble_impl::<false>(code, handlers, dialect);
+    let (out, _, _, has_failures) = disassemble_impl::<false>(code, handlers, dialect, true, false);
     (out, has_failures)
+}
+
+/// Like [`disassemble_checked`], but preserves original relative offsets on unreachable
+/// branch/jump/lookupswitch instructions, marks mid-instruction branch collisions as failures,
+/// and distinguishes decoded `0x02 nop` instructions from uncovered raw bytes.
+pub fn disassemble_checked_raw(code: &[u8], handlers: &[usize], dialect: Dialect) -> Disassembly {
+    let (out, is_decoded, _, has_failures) = disassemble_impl::<false>(code, handlers, dialect, false, true);
+    let items = out
+        .into_iter()
+        .zip(is_decoded)
+        .map(|(ins, decoded)| {
+            if decoded {
+                DisasmItem::Decoded(ins)
+            } else {
+                DisasmItem::RawByte { offset: ins.offset, byte: code[ins.offset] }
+            }
+        })
+        .collect();
+    Disassembly { items, has_failures }
 }
 
 /// [`disassemble`] plus the decode-failure report: byte offsets where decoding gave up
@@ -399,11 +543,19 @@ pub(crate) fn disassemble_checked(code: &[u8], handlers: &[usize], dialect: Dial
 /// Crate-internal: the public entry is [`disassemble`].
 #[cfg(test)]
 pub(crate) fn disassemble_full(code: &[u8], handlers: &[usize], dialect: Dialect) -> (Vec<Instruction>, Vec<(usize, Option<u8>)>) {
-    let (out, failures, _) = disassemble_impl::<true>(code, handlers, dialect);
+    let (out, _, failures, _) = disassemble_impl::<true>(code, handlers, dialect, true, false);
     (out, failures)
 }
 
-fn disassemble_impl<const COLLECT_FAILURES: bool>(code: &[u8], handlers: &[usize], dialect: Dialect) -> (Vec<Instruction>, Vec<(usize, Option<u8>)>, bool) {
+type DisasmResult = (Vec<Instruction>, Vec<bool>, Vec<(usize, Option<u8>)>, bool);
+
+fn disassemble_impl<const COLLECT_FAILURES: bool>(
+    code: &[u8],
+    handlers: &[usize],
+    dialect: Dialect,
+    zero_unreachable: bool,
+    mark_overlap_failure: bool,
+) -> DisasmResult {
     let n = code.len();
     let mut owner: Vec<Option<usize>> = vec![None; n];
     let mut found: Vec<Instruction> = Vec::new();
@@ -425,7 +577,10 @@ fn disassemble_impl<const COLLECT_FAILURES: bool>(code: &[u8], handlers: &[usize
             break;
         };
         'path: while pos < n {
-            if owner[pos].is_some() {
+            if let Some(idx) = owner[pos] {
+                if mark_overlap_failure && found[idx].offset != pos {
+                    has_failures = true;
+                }
                 break;
             }
             let start = pos;
@@ -453,7 +608,8 @@ fn disassemble_impl<const COLLECT_FAILURES: bool>(code: &[u8], handlers: &[usize
                         Operand::Offset | Operand::CaseBaseoffset => operands.push(s24(&mut r)?),
                         Operand::OptCaseOffsets => {
                             let count = read_u30(&mut r)?;
-                            let end = r.pos() + 3 * (count + 1);
+                            let needed = count.checked_add(1).and_then(|c| c.checked_mul(3)).ok_or_else(|| Error::Other("invalid lookupswitch".into()))?;
+                            let end = r.pos().checked_add(needed).ok_or_else(|| Error::Other("invalid lookupswitch".into()))?;
                             if end > n || (start..end).any(|a| owner[a].is_some()) {
                                 return Err(Error::Other("invalid lookupswitch".into()));
                             }
@@ -481,22 +637,29 @@ fn disassemble_impl<const COLLECT_FAILURES: bool>(code: &[u8], handlers: &[usize
             }
             let end = r.pos();
             if (start..end).any(|a| owner[a].is_some()) {
+                if mark_overlap_failure {
+                    has_failures = true;
+                }
                 break;
             }
             let mut ins = Instruction { offset: start, len: end - start, code: op, name: d.name, kinds: d.operands, operands };
             let mut stop = false;
             if is_branch(op) {
                 if follow {
-                    addresses.push_back((end as i64 + ins.operands[0]) as usize);
-                } else {
+                    if let Ok(t) = usize::try_from(end as i64 + ins.operands[0]) {
+                        addresses.push_back(t);
+                    }
+                } else if zero_unreachable {
                     ins.operands[0] = 0;
                 }
             } else if op == JUMP {
                 if follow {
-                    addresses.push_back((end as i64 + ins.operands[0]) as usize);
+                    if let Ok(t) = usize::try_from(end as i64 + ins.operands[0]) {
+                        addresses.push_back(t);
+                    }
                     unreached.push_back(end);
                     stop = true;
-                } else {
+                } else if zero_unreachable {
                     ins.operands[0] = 0;
                 }
             } else if is_exit(op) && follow {
@@ -504,13 +667,17 @@ fn disassemble_impl<const COLLECT_FAILURES: bool>(code: &[u8], handlers: &[usize
                 stop = true;
             } else if op == LOOKUPSWITCH {
                 if follow {
-                    addresses.push_back((start as i64 + ins.operands[0]) as usize);
+                    if let Ok(t) = usize::try_from(start as i64 + ins.operands[0]) {
+                        addresses.push_back(t);
+                    }
                     for v in &ins.operands[2..] {
-                        addresses.push_back((start as i64 + v) as usize);
+                        if let Ok(t) = usize::try_from(start as i64 + v) {
+                            addresses.push_back(t);
+                        }
                     }
                     unreached.push_back(end);
                     stop = true;
-                } else {
+                } else if zero_unreachable {
                     let len = (end - start) as i64;
                     ins.operands[0] = len;
                     for v in ins.operands[2..].iter_mut() {
@@ -531,6 +698,7 @@ fn disassemble_impl<const COLLECT_FAILURES: bool>(code: &[u8], handlers: &[usize
     }
 
     let mut out = Vec::with_capacity(found.len());
+    let mut is_decoded = Vec::with_capacity(found.len());
     let mut i = 0;
     while i < n {
         match owner[i] {
@@ -538,14 +706,16 @@ fn disassemble_impl<const COLLECT_FAILURES: bool>(code: &[u8], handlers: &[usize
                 let ins = found[idx].clone();
                 i += ins.len;
                 out.push(ins);
+                is_decoded.push(true);
             }
             None => {
                 out.push(Instruction { offset: i, len: 1, code: NOP, name: "nop", kinds: &[], operands: Vec::new() });
+                is_decoded.push(false);
                 i += 1;
             }
         }
     }
-    (out, decode_failures, has_failures)
+    (out, is_decoded, decode_failures, has_failures)
 }
 
 #[cfg(test)]
@@ -595,5 +765,73 @@ mod tests {
         assert_eq!(ins.len(), 3, "the truncated tail is still byte-filled");
         let (_, failures) = disassemble_full(&[0x47, 0x26], &[], Dialect::default());
         assert!(failures.is_empty(), "unreachable-but-decodable code is not a decode failure");
+    }
+
+    #[test]
+    fn callinterface_has_multiname_and_argcount() {
+        let d = def(0x4d).unwrap();
+        assert_eq!(d.name, "callinterface");
+        assert_eq!(d.operands, &[Operand::MultinameIndex, Operand::ArgCount]);
+    }
+
+    #[test]
+    fn raw_disassembly_preserves_unreachable_offsets_and_distinguishes_raw_bytes() {
+        // returnvoid (0x47), unreachable jump +5 (0x10 05 00 00), decoded nop (0x02), invalid opcode (0x7c -> RawByte).
+        let code = [0x47, 0x10, 0x05, 0x00, 0x00, 0x02, 0x7c];
+        let raw = disassemble_checked_raw(&code, &[], Dialect::default());
+        assert!(raw.has_failures);
+        assert_eq!(raw.items.len(), 4);
+        assert_eq!(raw.items[0].as_instruction().unwrap().code, 0x47);
+        let jmp = raw.items[1].as_instruction().unwrap();
+        assert_eq!(jmp.code, JUMP);
+        assert_eq!(jmp.operands, vec![5]);
+        assert_eq!(target_i64(jmp, 0), Some(10));
+        assert_eq!(raw.items[2].as_instruction().unwrap().code, NOP);
+        assert_eq!(raw.items[3], DisasmItem::RawByte { offset: 6, byte: 0x7c });
+
+        // Branch into middle of a decoded instruction:
+        // 0: iftrue +1 (0x11, 0x01, 0x00, 0x00 -> target 5), 4: pushbyte 1 (0x24, 0x01)
+        // Fallthrough decodes pushbyte at 4..6; branch target 5 lands mid-instruction!
+        let collision = [0x11, 0x01, 0x00, 0x00, 0x24, 0x01];
+        let raw_col = disassemble_checked_raw(&collision, &[], Dialect::default());
+        assert!(raw_col.has_failures);
+
+        // Normal merge to instruction boundary is NOT a failure:
+        // 0: iftrue +0 (target 4), 4: returnvoid (0x47)
+        let normal_merge = [0x11, 0x00, 0x00, 0x00, 0x47];
+        let raw_ok = disassemble_checked_raw(&normal_merge, &[], Dialect::default());
+        assert!(!raw_ok.has_failures);
+    }
+
+    #[test]
+    fn target_i64_and_decode_instruction_at_handle_edge_cases() {
+        // Negative jump target: offset 0, len 4, offset operand -10 -> -6 (no usize wrap)
+        let neg_code = [0x10, 0xf6, 0xff, 0xff];
+        let mut ops = Vec::new();
+        let (d, len) = decode_instruction_at(&neg_code, 0, &mut ops).unwrap();
+        assert_eq!(d.code, JUMP);
+        assert_eq!(len, 4);
+        assert_eq!(ops, vec![-10]);
+        let ins = Instruction { offset: 0, len, code: d.code, name: d.name, kinds: d.operands, operands: ops.clone() };
+        assert_eq!(target_i64(&ins, 0), Some(-6));
+        assert_eq!(target_i64(&ins, 1), None);
+
+        // LookupSwitch parity & target_i64
+        let sw_code = [0x24, 0xff, 0x10, 0, 0, 0, 0x1b, 2, 0, 0, 1, 0xff, 0xff, 0xff, 0x03, 0x00, 0x00];
+        let (sw_def, sw_len) = decode_instruction_at(&sw_code, 6, &mut ops).unwrap();
+        assert_eq!(sw_def.code, LOOKUPSWITCH);
+        assert_eq!(sw_len, 11);
+        assert_eq!(ops, vec![2, 1, -1, 3]);
+        let sw_ins = Instruction { offset: 6, len: sw_len, code: sw_def.code, name: sw_def.name, kinds: sw_def.operands, operands: ops.clone() };
+        assert_eq!(target_i64(&sw_ins, 0), Some(8));
+        assert_eq!(target_i64(&sw_ins, 1), None);
+        assert_eq!(target_i64(&sw_ins, 2), Some(5));
+        assert_eq!(target_i64(&sw_ins, 3), Some(9));
+
+        // Truncated / invalid / OOB
+        assert!(decode_instruction_at(&[0x7c], 0, &mut ops).is_none());
+        assert!(decode_instruction_at(&[0x47], 1, &mut ops).is_none());
+        assert!(decode_instruction_at(&[0x2d, 0x80], 0, &mut ops).is_none());
+        assert!(decode_instruction_at(&[0x1b, 0, 0, 0, 5, 0, 0, 0], 0, &mut ops).is_none());
     }
 }

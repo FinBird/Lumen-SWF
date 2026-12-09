@@ -5,7 +5,12 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[features]
+diff-xxh3 = ["dep:xxhash-rust"]
+
 [dependencies]
+blake3 = { version = "1.8.9", features = ["pure"] }
+xxhash-rust = { version = "0.8.21", features = ["xxh3"], optional = true }
 thiserror = "2"
 flate2 = { version = "1", default-features = false, features = ["zlib"] }
 libz-sys = { version = "1", default-features = false, features = ["static", "libc"] }
