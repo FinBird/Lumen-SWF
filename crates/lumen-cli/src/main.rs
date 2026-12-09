@@ -906,7 +906,17 @@ fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
     // large input is not held in memory for the whole run just for the identity checks.
     let report = if let Some(threads) = args.threads {
         let pool = lumen::abc::decomp::BigStackPool::new(threads, 32 << 20)?;
-        diff::diff_swfs_with_pool(&pool, &old.parse()?, &new.parse()?, &opts)?
+        let (old_swf, new_swf) = if threads > 1 {
+            std::thread::scope(|s| {
+                let old_handle = s.spawn(|| old.parse());
+                let new_res = new.parse();
+                let old_res = old_handle.join().expect("parse thread panicked");
+                (old_res, new_res)
+            })
+        } else {
+            (old.parse(), new.parse())
+        };
+        diff::diff_swfs_with_pool(&pool, &old_swf?, &new_swf?, &opts)?
     } else {
         diff::diff_swfs(&old.parse()?, &new.parse()?, &opts)?
     };

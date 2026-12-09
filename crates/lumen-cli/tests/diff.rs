@@ -310,3 +310,224 @@ fn register_renumbering_exit_codes_agree_in_stat_and_unified() {
         );
     }
 }
+
+fn abc_op_movie(path: &Path, class_name: &str, flags: u32, code: &[u8]) {
+    use lumen::abc::{
+        ns_kind, pool, Abc, Class, Instance, MethodBody, MethodInfo, Script, Trait, TraitData,
+    };
+    let mut abc = Abc::empty();
+    let package = pool::ns(&mut abc, ns_kind::PACKAGE, "demo");
+    let class = pool::qname(&mut abc, package, class_name);
+    let run = pool::qname(&mut abc, package, "run");
+    for method in 0..4 {
+        abc.methods.push(MethodInfo {
+            name: 0,
+            return_type: 0,
+            param_types: if method == 3 { vec![0, 0] } else { vec![] },
+            flags: 0,
+            optional: vec![],
+            param_names: vec![],
+        });
+        abc.body_of.push(Some(abc.bodies.len()));
+        abc.bodies.push(MethodBody {
+            method,
+            max_stack: 3,
+            max_regs: 4,
+            init_scope_depth: 0,
+            max_scope_depth: 1,
+            code: if method == 3 { code.to_vec() } else { vec![0x47] },
+            exceptions: vec![],
+            traits: vec![],
+        });
+    }
+    abc.instances.push(Instance {
+        name: class,
+        super_name: 0,
+        flags: 0,
+        protected_ns: 0,
+        interfaces: vec![],
+        iinit: 2,
+        traits: vec![],
+    });
+    abc.classes.push(Class {
+        cinit: 1,
+        traits: vec![Trait {
+            name: run,
+            attrs: 0,
+            data: TraitData::Method {
+                disp_id: 0,
+                method: 3,
+            },
+            metadata: vec![],
+        }],
+    });
+    abc.scripts.push(Script {
+        init: 0,
+        traits: vec![Trait {
+            name: class,
+            attrs: 0,
+            data: TraitData::Class {
+                slot_id: 0,
+                class: 0,
+            },
+            metadata: vec![],
+        }],
+    });
+    let mut bytes = flags.to_le_bytes().to_vec();
+    bytes.extend_from_slice(b"main\0");
+    bytes.extend(abc.to_bytes());
+    let swf = Swf::new(
+        10,
+        Rect {
+            x_min: 0,
+            x_max: 400,
+            y_min: 0,
+            y_max: 300,
+        },
+        24.0,
+        1,
+        vec![
+            Tag::new(code::DO_ABC2, bytes),
+            Tag::new(code::SHOW_FRAME, vec![]),
+            Tag::new(code::END, vec![]),
+        ],
+    );
+    std::fs::write(
+        path,
+        swf.save(&SaveOptions {
+            compression: Compression::None,
+            encrypt: false,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn semantic_strict_flag_exits_1_and_emits_normalized_pcode() {
+    let root = TempDir::new("cli-diff-semantic-strict");
+    let root = root.path();
+    abc_op_movie(&root.join("old.swf"), "Example", 0, &[0xd1, 0xd2, 0xa0, 0x48]);
+    abc_op_movie(&root.join("new.swf"), "Example", 0, &[0xd1, 0xd2, 0xc5, 0x48]);
+
+    let default_run = diff(root, &["old.swf", "new.swf", "--exit-code", "--format", "stat"]);
+    assert_eq!(default_run.status.code(), Some(0), "{default_run:?}");
+    let default_stat = String::from_utf8(default_run.stdout).unwrap();
+    assert!(default_stat.contains("0 modified"), "{default_stat}");
+
+    let strict_run = diff(root, &["old.swf", "new.swf", "--semantic-strict", "--exit-code"]);
+    assert_eq!(strict_run.status.code(), Some(1), "{strict_run:?}");
+    let unified = String::from_utf8(strict_run.stdout).unwrap();
+    assert!(unified.contains("normalized p-code"), "{unified}");
+    assert!(unified.contains("-add") && unified.contains("+add_i"), "{unified}");
+}
+
+#[test]
+fn kinds_filters_swf_bindings_and_abc_sections() {
+    let root = TempDir::new("cli-diff-meta-kinds");
+    let root = root.path();
+
+    let write_meta_swf = |path: &Path, file_attrs: u32, main_cls: &str, abc_flags: u32, bin: &[u8]| {
+        let mut sym = 1u16.to_le_bytes().to_vec();
+        sym.extend(0u16.to_le_bytes());
+        sym.extend_from_slice(main_cls.as_bytes());
+        sym.push(0);
+
+        let mut bin_body = 10u16.to_le_bytes().to_vec();
+        bin_body.extend([0; 4]);
+        bin_body.extend_from_slice(bin);
+
+        let mut abc = lumen::abc::Abc::empty();
+        let pkg = lumen::abc::pool::ns(&mut abc, lumen::abc::ns_kind::PACKAGE, "");
+        let cls_q = lumen::abc::pool::qname(&mut abc, pkg, main_cls);
+        let init = 0;
+        let cinit = 1;
+        let iinit = 2;
+        for m in 0..3 {
+            abc.methods.push(lumen::abc::MethodInfo {
+                name: 0,
+                return_type: 0,
+                param_types: vec![],
+                flags: 0,
+                optional: vec![],
+                param_names: vec![],
+            });
+            abc.body_of.push(Some(abc.bodies.len()));
+            abc.bodies.push(lumen::abc::MethodBody {
+                method: m,
+                max_stack: 1,
+                max_regs: 1,
+                init_scope_depth: 0,
+                max_scope_depth: 1,
+                code: vec![0x47],
+                exceptions: vec![],
+                traits: vec![],
+            });
+        }
+        abc.instances.push(lumen::abc::Instance {
+            name: cls_q,
+            super_name: 0,
+            flags: 0,
+            protected_ns: 0,
+            interfaces: vec![],
+            iinit,
+            traits: vec![],
+        });
+        abc.classes.push(lumen::abc::Class { cinit, traits: vec![] });
+        abc.scripts.push(lumen::abc::Script {
+            init,
+            traits: vec![lumen::abc::Trait {
+                name: cls_q,
+                attrs: 0,
+                data: lumen::abc::TraitData::Class { slot_id: 0, class: 0 },
+                metadata: vec![],
+            }],
+        });
+        let mut abc_bytes = abc_flags.to_le_bytes().to_vec();
+        abc_bytes.extend_from_slice(b"main\0");
+        abc_bytes.extend(abc.to_bytes());
+
+        let swf = Swf::new(
+            10,
+            Rect { x_min: 0, x_max: 400, y_min: 0, y_max: 300 },
+            24.0,
+            1,
+            vec![
+                Tag::new(code::FILE_ATTRIBUTES, file_attrs.to_le_bytes().to_vec()),
+                Tag::new(code::DEFINE_BINARY_DATA, bin_body),
+                Tag::new(code::SYMBOL_CLASS, sym),
+                Tag::new(code::DO_ABC2, abc_bytes),
+                Tag::new(code::SHOW_FRAME, vec![]),
+                Tag::new(code::END, vec![]),
+            ],
+        );
+        std::fs::write(
+            path,
+            swf.save(&SaveOptions { compression: Compression::None, encrypt: false }).unwrap(),
+        )
+        .unwrap();
+    };
+
+    write_meta_swf(&root.join("old.swf"), 0x08, "MainA", 1, b"old");
+    write_meta_swf(&root.join("new.swf"), 0x09, "MainB", 0, b"new");
+
+    let combined = diff(root, &["old.swf", "new.swf", "--kinds", "swf,bindings,abc", "--exit-code"]);
+    assert_eq!(combined.status.code(), Some(1), "{combined:?}");
+    let out = String::from_utf8(combined.stdout).unwrap();
+    assert!(out.contains("[swf]"), "{out}");
+    assert!(out.contains("[bindings]"), "{out}");
+    assert!(out.contains("[abc]"), "{out}");
+    assert!(!out.contains("[assets]") && !out.contains("binaryData:10"), "{out}");
+
+    for (kind, section) in [("swf", "[swf]"), ("bindings", "[bindings]"), ("abc", "[abc]")] {
+        let single = diff(root, &["old.swf", "new.swf", "--kinds", kind, "--exit-code"]);
+        assert_eq!(single.status.code(), Some(1), "{kind}: {single:?}");
+        let s = String::from_utf8(single.stdout).unwrap();
+        assert!(s.contains(section), "{kind}: {s}");
+        for other in ["[swf]", "[bindings]", "[abc]"] {
+            if other != section {
+                assert!(!s.contains(other), "{kind} leaked {other}: {s}");
+            }
+        }
+    }
+}
