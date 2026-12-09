@@ -161,17 +161,47 @@ fn assets_only(kinds: &[DiffKind]) -> DiffOptions {
 /// change.
 #[test]
 fn font_name_edit_is_a_font_asset_change() {
-    let old = swf(10, vec![binary(7, b"font"), font_name(7, "Old Name"), export_name(7, "face")]);
-    let new = swf(10, vec![binary(7, b"font"), font_name(7, "New Name"), export_name(7, "face")]);
-    let report = diff_swfs(&old, &new, &assets_only(&[DiffKind::Export(Kind::BinaryData)])).unwrap();
+    let old = swf(
+        10,
+        vec![
+            binary(7, b"font"),
+            font_name(7, "Old Name"),
+            export_name(7, "face"),
+        ],
+    );
+    let new = swf(
+        10,
+        vec![
+            binary(7, b"font"),
+            font_name(7, "New Name"),
+            export_name(7, "face"),
+        ],
+    );
+    let report = diff_swfs(
+        &old,
+        &new,
+        &assets_only(&[DiffKind::Export(Kind::BinaryData)]),
+    )
+    .unwrap();
     let font = asset(&report, "face").expect("the rename surfaces on the font's asset");
     assert!(
-        matches!(font.change, AssetChange::Modified { old_id: Some(7), new_id: Some(7), .. }),
+        matches!(
+            font.change,
+            AssetChange::Modified {
+                old_id: Some(7),
+                new_id: Some(7),
+                ..
+            }
+        ),
         "{report:#?}"
     );
-    let AssetChange::Modified { details, .. } = &font.change else { unreachable!() };
+    let AssetChange::Modified { details, .. } = &font.change else {
+        unreachable!()
+    };
     assert!(
-        details.iter().any(|d| d.field.contains("Name") && d.new.contains("New Name")),
+        details
+            .iter()
+            .any(|d| d.field.contains("Name") && d.new.contains("New Name")),
         "the rename shows in metadata details: {details:?}"
     );
     // No duplicate: the only asset entry is the font's own.
@@ -184,12 +214,38 @@ fn font_name_edit_is_a_font_asset_change() {
 #[test]
 fn companion_and_id_shift_together_stay_id_shifted() {
     // Font id 3 -> 9, everything else (glyph payload + companion) byte-identical.
-    let old = swf(10, vec![binary(3, b"font"), font_name(3, "Same"), export_name(3, "face")]);
-    let new = swf(10, vec![binary(9, b"font"), font_name(9, "Same"), export_name(9, "face")]);
-    let report = diff_swfs(&old, &new, &assets_only(&[DiffKind::Export(Kind::BinaryData)])).unwrap();
+    let old = swf(
+        10,
+        vec![
+            binary(3, b"font"),
+            font_name(3, "Same"),
+            export_name(3, "face"),
+        ],
+    );
+    let new = swf(
+        10,
+        vec![
+            binary(9, b"font"),
+            font_name(9, "Same"),
+            export_name(9, "face"),
+        ],
+    );
+    let report = diff_swfs(
+        &old,
+        &new,
+        &assets_only(&[DiffKind::Export(Kind::BinaryData)]),
+    )
+    .unwrap();
     let face = asset(&report, "face").expect("paired by export name");
     assert!(
-        matches!(face.change, AssetChange::IdShifted { old_id: 3, new_id: 9, .. }),
+        matches!(
+            face.change,
+            AssetChange::IdShifted {
+                old_id: 3,
+                new_id: 9,
+                ..
+            }
+        ),
         "same stripped payload with companions: still cosmetic: {report:#?}"
     );
     // Without show_cosmetic the shift is suppressed, not misreported as Modified.
@@ -212,15 +268,24 @@ fn companion_without_character_is_a_warning() {
     let report = diff_swfs(&old, &new, &DiffOptions::default()).unwrap();
     assert!(report.assets.is_empty(), "{report:#?}");
     assert!(
-        report.warnings.iter().any(|w| w.contains("old") && w.contains("DefineFontName")),
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("old") && w.contains("DefineFontName")),
         "an unowned companion warns once per side: {report:#?}"
     );
     assert!(
-        report.warnings.iter().any(|w| w.contains("new") && w.contains("DefineFontName")),
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("new") && w.contains("DefineFontName")),
         "{report:#?}"
     );
     // Identical orphans on both sides still warn (they cannot be paired into any asset).
-    assert!(report.warnings.iter().any(|w| w.contains("new")), "{report:#?}");
+    assert!(
+        report.warnings.iter().any(|w| w.contains("new")),
+        "{report:#?}"
+    );
 }
 
 /// Two different companion kinds on one character both fold in, deterministically ordered.
@@ -237,8 +302,16 @@ fn multiple_companions_fold_into_one_asset() {
             ],
         )
     };
-    let report = diff_swfs(&same_font("A"), &same_font("A"), &assets_only(&[DiffKind::Export(Kind::BinaryData)])).unwrap();
-    assert!(report.assets.is_empty(), "identical companions hash equal: {report:#?}");
+    let report = diff_swfs(
+        &same_font("A"),
+        &same_font("A"),
+        &assets_only(&[DiffKind::Export(Kind::BinaryData)]),
+    )
+    .unwrap();
+    assert!(
+        report.assets.is_empty(),
+        "identical companions hash equal: {report:#?}"
+    );
     assert!(report.warnings.is_empty(), "{report:#?}");
 
     // Editing only the align-zones thickness shows as the font asset changing.
@@ -251,8 +324,19 @@ fn multiple_companions_fold_into_one_asset() {
             export_name(5, "face"),
         ],
     );
-    let report = diff_swfs(&same_font("A"), &other, &assets_only(&[DiffKind::Export(Kind::BinaryData)])).unwrap();
-    assert!(matches!(asset(&report, "face").map(|a| &a.change), Some(AssetChange::Modified { .. })), "{report:#?}");
+    let report = diff_swfs(
+        &same_font("A"),
+        &other,
+        &assets_only(&[DiffKind::Export(Kind::BinaryData)]),
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            asset(&report, "face").map(|a| &a.change),
+            Some(AssetChange::Modified { .. })
+        ),
+        "{report:#?}"
+    );
 }
 
 /// A scaling grid on a sprite follows the sprite id shift: same stripped payload, IdShifted.
@@ -262,10 +346,14 @@ fn scaling_grid_follows_sprite_id_shift() {
     let new = swf(10, vec![sprite(9, vec![]), scaling_grid(9)]);
     let report = diff_swfs(&old, &new, &assets_only(&[DiffKind::Export(Kind::Sprites)])).unwrap();
     assert!(
-        report
-            .assets
-            .iter()
-            .any(|a| matches!(a.change, AssetChange::IdShifted { old_id: 4, new_id: 9, .. })),
+        report.assets.iter().any(|a| matches!(
+            a.change,
+            AssetChange::IdShifted {
+                old_id: 4,
+                new_id: 9,
+                ..
+            }
+        )),
         "the sprite with its scaling grid shifts as one cosmetic pair: {report:#?}"
     );
     assert!(report.warnings.is_empty(), "{report:#?}");
@@ -312,8 +400,247 @@ fn synchronized_renumbering_keeps_the_frame_timeline_clean() {
         "a synchronized renumbering is not a timeline change: {report:#?}"
     );
     // With show_cosmetic the same run surfaces the renumbering as IdShifted pairs.
-    let report = diff_swfs(&old, &new, &assets_only(&[DiffKind::Export(Kind::BinaryData), DiffKind::Export(Kind::Frames)])).unwrap();
-    assert!(report.assets.iter().any(|a| matches!(a.change, AssetChange::IdShifted { old_id: 3, new_id: 13, .. })), "{report:#?}");
-    assert!(report.assets.iter().any(|a| matches!(a.change, AssetChange::IdShifted { old_id: 4, new_id: 14, .. })), "{report:#?}");
-    assert!(!report.assets.iter().any(|a| a.kind == Kind::Frames), "{report:#?}");
+    let report = diff_swfs(
+        &old,
+        &new,
+        &assets_only(&[
+            DiffKind::Export(Kind::BinaryData),
+            DiffKind::Export(Kind::Frames),
+        ]),
+    )
+    .unwrap();
+    assert!(
+        report.assets.iter().any(|a| matches!(
+            a.change,
+            AssetChange::IdShifted {
+                old_id: 3,
+                new_id: 13,
+                ..
+            }
+        )),
+        "{report:#?}"
+    );
+    assert!(
+        report.assets.iter().any(|a| matches!(
+            a.change,
+            AssetChange::IdShifted {
+                old_id: 4,
+                new_id: 14,
+                ..
+            }
+        )),
+        "{report:#?}"
+    );
+    assert!(
+        !report.assets.iter().any(|a| a.kind == Kind::Frames),
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn added_assets_keep_export_and_symbol_class_names() {
+    let old = swf(10, vec![]);
+    let mut symbol = export_name(11, "assets.Linked");
+    symbol.code = code::SYMBOL_CLASS;
+    let new = swf(
+        10,
+        vec![
+            binary(10, b"exported"),
+            export_name(10, "assets.Exported"),
+            binary(11, b"linked"),
+            symbol,
+        ],
+    );
+    let report = diff_swfs(&old, &new, &DiffOptions::default()).unwrap();
+    let keys: Vec<_> = report
+        .assets
+        .iter()
+        .map(|asset| asset.key.as_str())
+        .collect();
+    assert_eq!(keys, ["assets.Exported", "assets.Linked"], "{report:#?}");
+    assert_eq!(report.summary.added, 2);
+}
+
+#[test]
+fn duplicate_asset_names_get_ordinals_in_baseline_order() {
+    let old = swf(
+        10,
+        vec![
+            binary(20, b"old first"),
+            binary(10, b"old second"),
+            export_name(20, "duplicate"),
+            export_name(10, "duplicate"),
+        ],
+    );
+    let new = swf(
+        10,
+        vec![
+            binary(10, b"new second"),
+            binary(20, b"new first"),
+            binary(30, b"new third"),
+            export_name(10, "duplicate"),
+            export_name(20, "duplicate"),
+            export_name(30, "duplicate"),
+        ],
+    );
+    let report = diff_swfs(&old, &new, &DiffOptions::default()).unwrap();
+    let keys: Vec<_> = report
+        .assets
+        .iter()
+        .map(|asset| asset.key.as_str())
+        .collect();
+    assert_eq!(
+        keys,
+        ["duplicate", "duplicate #2", "duplicate #3"],
+        "{report:#?}"
+    );
+    assert!(matches!(
+        report.assets[1].change,
+        AssetChange::Modified {
+            old_id: Some(10),
+            ..
+        }
+    ));
+    assert!(matches!(
+        report.assets[2].change,
+        AssetChange::Added {
+            new_id: Some(30),
+            ..
+        }
+    ));
+
+    let fewer = swf(
+        10,
+        vec![binary(20, b"old first"), export_name(20, "duplicate")],
+    );
+    let report = diff_swfs(&old, &fewer, &DiffOptions::default()).unwrap();
+    assert_eq!(report.assets.len(), 1, "{report:#?}");
+    assert_eq!(report.assets[0].key, "duplicate #2");
+    assert!(matches!(
+        report.assets[0].change,
+        AssetChange::Removed {
+            old_id: Some(10),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn paired_order_cannot_alias_an_unpaired_character_id() {
+    // The baseline definition is first, so its canonical order is 1. The new
+    // frame deliberately uses an unrelated, unpaired definition with raw id 1.
+    let old = swf(
+        19,
+        vec![
+            binary(40, b"paired"),
+            place2(1, 40),
+            place3(2, "pkg.Class", 40),
+            place4(3, "pkg.Class", 40, &amf3_str("payload")),
+            remove_object(1, 40),
+        ],
+    );
+    let new = swf(
+        19,
+        vec![
+            binary(41, b"paired"),
+            binary(1, b"unpaired"),
+            place2(1, 1),
+            place3(2, "pkg.Class", 1),
+            place4(3, "pkg.Class", 1, &amf3_str("payload")),
+            remove_object(1, 1),
+        ],
+    );
+    let report = diff_swfs(&old, &new, &assets_only(&[DiffKind::Export(Kind::Frames)])).unwrap();
+    assert_eq!(report.assets.len(), 1, "{report:#?}");
+    assert_eq!(report.assets[0].key, "frames:root");
+    assert!(matches!(
+        &report.assets[0].change,
+        AssetChange::Modified { old_sha256, new_sha256, .. } if old_sha256 != new_sha256
+    ));
+}
+
+fn placed_sprite(id: u16, depth: u16, child: u16) -> Tag {
+    sprite(
+        id,
+        vec![
+            place2(depth, child),
+            Tag::new(code::SHOW_FRAME, vec![]),
+            Tag::new(code::END, vec![]),
+        ],
+    )
+}
+
+#[test]
+fn changed_sprite_is_reported_once() {
+    let old = swf(10, vec![binary(7, b"child"), placed_sprite(5, 1, 7)]);
+    let new = swf(10, vec![binary(7, b"child"), placed_sprite(5, 2, 7)]);
+    let report = diff_swfs(&old, &new, &DiffOptions::default()).unwrap();
+    assert_eq!(report.assets.len(), 1, "{report:#?}");
+    assert_eq!(report.assets[0].key, "sprites:5");
+    assert_eq!(report.summary.modified, 1);
+}
+
+fn named_sprite_swf(sprite_id: u16, child_id: u16, depth: u16) -> Swf {
+    swf(
+        10,
+        vec![
+            binary(child_id, b"child"),
+            placed_sprite(sprite_id, depth, child_id),
+            export_name(sprite_id, "assets.Sprite"),
+            place2(1, sprite_id),
+        ],
+    )
+}
+
+#[test]
+fn renumbered_sprite_and_child_keep_timelines_equal() {
+    let old = named_sprite_swf(5, 7, 1);
+    let new = named_sprite_swf(15, 17, 1);
+    let opts = DiffOptions {
+        kinds: [
+            DiffKind::Export(Kind::Sprites),
+            DiffKind::Export(Kind::Frames),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let report = diff_swfs(&old, &new, &opts).unwrap();
+    assert!(!report.has_differences(), "{report:#?}");
+    assert_eq!(report.summary.cosmetic_suppressed, 1);
+}
+
+#[test]
+fn edited_renumbered_sprite_keeps_its_symbol_name() {
+    let old = named_sprite_swf(5, 7, 1);
+    let new = named_sprite_swf(15, 17, 2);
+    let opts = DiffOptions {
+        filter: Some("assets.Sprite".into()),
+        ..Default::default()
+    };
+    let report = diff_swfs(&old, &new, &opts).unwrap();
+    assert_eq!(report.assets.len(), 1, "{report:#?}");
+    assert_eq!(report.assets[0].key, "assets.Sprite");
+    assert_eq!(report.summary.modified, 1);
+    assert!(matches!(
+        report.assets[0].change,
+        AssetChange::Modified {
+            old_id: Some(5),
+            new_id: Some(15),
+            ..
+        }
+    ));
+    assert_eq!(report.summary.cosmetic_suppressed, 0);
+
+    let same_ids = named_sprite_swf(5, 7, 2);
+    let same_ids_report = diff_swfs(&old, &same_ids, &opts).unwrap();
+    let AssetChange::Modified { new_sha256, .. } = &report.assets[0].change else {
+        unreachable!();
+    };
+    assert!(
+        matches!(
+            &same_ids_report.assets[0].change,
+            AssetChange::Modified { new_sha256: same_ids_sha256, .. } if new_sha256 == same_ids_sha256
+        ),
+        "the normalized hash of the edited timeline must ignore file ids"
+    );
 }

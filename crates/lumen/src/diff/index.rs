@@ -17,15 +17,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest, Sha256};
 
-use crate::io::Reader;
 use crate::export::Kind;
+use crate::io::Reader;
 use crate::names::Names;
 use crate::render::Renderer;
 use crate::tags::{code, Tag, Timeline};
 use crate::Swf;
 
 use super::line_diff::diff_lines;
-use super::{includes, matches_filter, AssetChange, AssetDiff, DiffKind, DiffOptions, DiffReport, FieldChange};
+use super::{
+    includes, matches_filter, AssetChange, AssetDiff, DiffKind, DiffOptions, DiffReport,
+    FieldChange,
+};
 
 /// Appends header and asset changes, then updates the summary and warnings.
 pub(super) fn diff_assets(old: &Swf, new: &Swf, opts: &DiffOptions, report: &mut DiffReport) {
@@ -43,8 +46,16 @@ pub(super) fn diff_assets(old: &Swf, new: &Swf, opts: &DiffOptions, report: &mut
     report.warnings.append(&mut old_index.warnings);
     report.warnings.append(&mut new_index.warnings);
     // Pair assets first: the id mapping feeds the timeline reference alignment below.
-    let id_map = pair_assets(&mut old_index, &mut new_index, opts, report);
-    align_timelines(old, new, opts, report, &id_map);
+    let (id_map, paired) = pair_assets(old_index, new_index);
+    emit_assets(
+        paired,
+        old.header.version,
+        new.header.version,
+        &id_map,
+        opts,
+        report,
+    );
+    emit_root_frames(old, new, &id_map, opts, report);
 }
 
 /// How a character id on one side maps to the other side.
@@ -98,7 +109,10 @@ fn header_fields(swf: &Swf) -> BTreeMap<&'static str, String> {
     let rect = &swf.frame_rect;
     fields.insert(
         "frame rect",
-        format!("({}, {}) to ({}, {}) twips", rect.x_min, rect.y_min, rect.x_max, rect.y_max),
+        format!(
+            "({}, {}) to ({}, {}) twips",
+            rect.x_min, rect.y_min, rect.x_max, rect.y_max
+        ),
     );
     fields
 }
@@ -106,7 +120,11 @@ fn header_fields(swf: &Swf) -> BTreeMap<&'static str, String> {
 fn diff_header(old: &Swf, new: &Swf, report: &mut DiffReport) {
     let old_fields = header_fields(old);
     let new_fields = header_fields(new);
-    let keys: BTreeSet<&'static str> = old_fields.keys().chain(new_fields.keys()).copied().collect();
+    let keys: BTreeSet<&'static str> = old_fields
+        .keys()
+        .chain(new_fields.keys())
+        .copied()
+        .collect();
     let mut changes = 0usize;
     for field in keys {
         let old_value = old_fields.get(field).cloned().unwrap_or_default();
@@ -127,36 +145,36 @@ fn diff_header(old: &Swf, new: &Swf, report: &mut DiffReport) {
 // ---------------------------------------------------------------------------
 // Index
 
-#[derive(Debug, Clone)]
-struct AssetEntry {
+struct AssetEntry<'a> {
     kind: Kind,
-    /// `None` for synthetic entries (root frame timeline, streamed sounds).
+    /// `None` for streamed sounds, which have no character id.
     id: Option<u16>,
     name: Option<String>,
     sha256: String,
     bytes: usize,
     metadata: BTreeMap<String, String>,
     text: Option<Vec<String>>,
+    sprite: Option<SpriteSource<'a>>,
     /// Walk order, a final deterministic tiebreaker.
     order: usize,
 }
 
+struct SpriteSource<'a> {
+    tag: &'a Tag,
+    companions: Vec<Tag>,
+}
+
 #[derive(Default)]
-struct SideIndex {
+struct SideIndex<'a> {
     /// Keyed by `(Kind, symbol name)`. Duplicate names keep a deterministic order.
-    named: BTreeMap<(Kind, String), Vec<AssetEntry>>,
+    named: BTreeMap<(Kind, String), Vec<AssetEntry<'a>>>,
     /// Assets without a symbol name, matched by payload hash or `(Kind, id)`.
-    unnamed: Vec<AssetEntry>,
+    unnamed: Vec<AssetEntry<'a>>,
     warnings: Vec<String>,
 }
 
-/// Every export kind except scripts is represented here. Scripts have their own index in
-/// `script.rs`; the frames kind is a synthetic root-timeline entry.
-fn compared_kind(kind: Kind) -> bool {
-    kind != Kind::Scripts
-}
-
-fn build_index(swf: &Swf, opts: &DiffOptions, side: &str) -> SideIndex {
+// Scripts and the root frame timeline have their own comparison paths.
+fn build_index<'a>(swf: &'a Swf, opts: &DiffOptions, side: &str) -> SideIndex<'a> {
     let names = Names::new(swf);
     let jpeg_tables = swf
         .timeline
@@ -170,7 +188,10 @@ fn build_index(swf: &Swf, opts: &DiffOptions, side: &str) -> SideIndex {
         if t.code == code::VIDEO_FRAME && t.body.len() >= 4 {
             let stream = u16::from_le_bytes([t.body[0], t.body[1]]);
             let frame = u16::from_le_bytes([t.body[2], t.body[3]]);
-            video_frames.entry(stream).or_default().push((frame, t.body[4..].to_vec()));
+            video_frames
+                .entry(stream)
+                .or_default()
+                .push((frame, t.body[4..].to_vec()));
         }
     });
 
@@ -184,12 +205,16 @@ fn build_index(swf: &Swf, opts: &DiffOptions, side: &str) -> SideIndex {
         let Some(kind) = Kind::of(tag.code) else {
             return;
         };
-        if !compared_kind(kind) {
+        if kind == Kind::Scripts {
             return;
         }
         let Some(id) = tag.character_id() else { return };
         if let Some(error) = &tag.error {
-            index.warnings.push(format!("{side} {} at 0x{:x}: {error}", tag.name(), tag.offset));
+            index.warnings.push(format!(
+                "{side} {} at 0x{:x}: {error}",
+                tag.name(),
+                tag.offset
+            ));
         }
         order += 1;
 
@@ -199,20 +224,36 @@ fn build_index(swf: &Swf, opts: &DiffOptions, side: &str) -> SideIndex {
         } else {
             None
         };
-        let (sha256, bytes) = asset_hash(swf, tag, kind, jpeg_tables, frames, &companions);
+        // Sprite hashes here are used for pairing. Reporting uses the resolved references.
+        let hash = match kind {
+            Kind::Sprites => sprite_hash(tag, swf.header.version, None),
+            Kind::Buttons => button_hash(tag),
+            _ => content_hash(tag, jpeg_tables, frames),
+        };
+        let (sha256, bytes) = hash_with_companions(hash, &companions);
         let name = asset_name(&names, id);
         let metadata = metadata_fields(tag, &companions);
-        let text = if matches!(tag.code, code::DEFINE_TEXT | code::DEFINE_TEXT2 | code::DEFINE_EDIT_TEXT) {
-            text_renderer.as_ref().and_then(|renderer| match text_lines(tag, renderer) {
-                Ok(lines) => Some(lines),
-                Err(error) => {
-                    let path = path.iter().map(usize::to_string).collect::<Vec<_>>().join(".");
-                    index
-                        .warnings
-                        .push(format!("{side} {path} {}: text unavailable: {error}", tag.name()));
-                    None
-                }
-            })
+        let text = if matches!(
+            tag.code,
+            code::DEFINE_TEXT | code::DEFINE_TEXT2 | code::DEFINE_EDIT_TEXT
+        ) {
+            text_renderer
+                .as_ref()
+                .and_then(|renderer| match text_lines(tag, renderer) {
+                    Ok(lines) => Some(lines),
+                    Err(error) => {
+                        let path = path
+                            .iter()
+                            .map(usize::to_string)
+                            .collect::<Vec<_>>()
+                            .join(".");
+                        index.warnings.push(format!(
+                            "{side} {path} {}: text unavailable: {error}",
+                            tag.name()
+                        ));
+                        None
+                    }
+                })
         } else {
             None
         };
@@ -224,6 +265,7 @@ fn build_index(swf: &Swf, opts: &DiffOptions, side: &str) -> SideIndex {
             bytes,
             metadata,
             text,
+            sprite: (kind == Kind::Sprites).then_some(SpriteSource { tag, companions }),
             order,
         };
         match entry.name.clone() {
@@ -242,9 +284,7 @@ fn build_index(swf: &Swf, opts: &DiffOptions, side: &str) -> SideIndex {
             ));
         }
     }
-    if includes(opts, DiffKind::Export(Kind::Sounds)) {
-        add_stream_sounds(swf, &mut index, &mut order);
-    }
+    add_stream_sounds(swf, &mut index, &mut order);
     index
 }
 
@@ -262,16 +302,17 @@ fn asset_name(names: &Names, id: u16) -> Option<String> {
         })
 }
 
-fn asset_hash(swf: &Swf, tag: &Tag, kind: Kind, jpeg_tables: Option<&[u8]>, frames: Option<&[(u16, Vec<u8>)]>, companions: &[Tag]) -> (String, usize) {
-    let (mut sha256, mut bytes) = match kind {
-        Kind::Sprites => sprite_hash(swf, tag),
-        Kind::Buttons => button_hash(tag),
-        _ => content_hash(tag, jpeg_tables, frames),
-    };
+fn hash_with_companions(
+    (mut sha256, mut bytes): (String, usize),
+    companions: &[Tag],
+) -> (String, usize) {
     if !companions.is_empty() {
         let mut hasher = Sha256::new();
         hasher.update(sha256.as_bytes());
-        let mut ordered: Vec<_> = companions.iter().map(|tag| (tag.code, &tag.body[2..])).collect();
+        let mut ordered: Vec<_> = companions
+            .iter()
+            .map(|tag| (tag.code, &tag.body[2..]))
+            .collect();
         ordered.sort_unstable();
         for (code, payload) in ordered {
             update_framed(&mut hasher, code, payload);
@@ -282,12 +323,15 @@ fn asset_hash(swf: &Swf, tag: &Tag, kind: Kind, jpeg_tables: Option<&[u8]>, fram
     (sha256, bytes)
 }
 
-
 /// Companion tags: display/layout data attached to a character by reference rather than by
 /// definition, keyed by the character they modify. Collected for every character regardless of
 /// the kind filter, because their content belongs to the referenced asset's identity wherever
 /// that asset is compared.
-fn collect_companions(swf: &Swf, companions: &mut BTreeMap<u16, Vec<Tag>>, orphans: &mut Vec<String>) {
+fn collect_companions(
+    swf: &Swf,
+    companions: &mut BTreeMap<u16, Vec<Tag>>,
+    orphans: &mut Vec<String>,
+) {
     fn companion(code: u16) -> bool {
         matches!(
             code,
@@ -306,7 +350,11 @@ fn collect_companions(swf: &Swf, companions: &mut BTreeMap<u16, Vec<Tag>>, orpha
             if companion(tag.code) {
                 match tag.character_id() {
                     Some(id) => companions.entry(id).or_default().push(tag.clone()),
-                    None => orphans.push(format!("{} at 0x{:x} has no character id", tag.name(), tag.offset)),
+                    None => orphans.push(format!(
+                        "{} at 0x{:x} has no character id",
+                        tag.name(),
+                        tag.offset
+                    )),
                 }
             }
             if let Some(sprite) = &tag.sprite {
@@ -328,7 +376,11 @@ fn update_framed(hasher: &mut Sha256, label: u16, data: &[u8]) {
 /// Hash of the tag's payload with its own character id zeroed: an id-only move keeps the
 /// same digest. Video stream payloads include the stream's `VideoFrame` data so frame payload
 /// edits are visible.
-fn content_hash(tag: &Tag, jpeg_tables: Option<&[u8]>, frames: Option<&[(u16, Vec<u8>)]>) -> (String, usize) {
+fn content_hash(
+    tag: &Tag,
+    jpeg_tables: Option<&[u8]>,
+    frames: Option<&[(u16, Vec<u8>)]>,
+) -> (String, usize) {
     let mut hasher = Sha256::new();
     let mut body = tag.body.clone();
     let id_offset = usize::from(tag.code == code::IGGY_EXTERNAL_IMAGE);
@@ -357,9 +409,13 @@ fn content_hash(tag: &Tag, jpeg_tables: Option<&[u8]>, frames: Option<&[(u16, Ve
 
 /// A sprite is a timeline. Its header plus display/frame/audio placement records are hashed;
 /// nested character definitions and action payloads are not.
-fn sprite_hash(swf: &Swf, tag: &Tag) -> (String, usize) {
+fn sprite_hash(tag: &Tag, version: u8, references: Option<(Side, &IdMap)>) -> (String, usize) {
     let mut hasher = Sha256::new();
-    let mut header = tag.body.get(..4).map(<[u8]>::to_vec).unwrap_or_else(|| tag.body.clone());
+    let mut header = tag
+        .body
+        .get(..4)
+        .map(<[u8]>::to_vec)
+        .unwrap_or_else(|| tag.body.clone());
     if header.len() >= 2 {
         header[0] = 0;
         header[1] = 0;
@@ -367,7 +423,9 @@ fn sprite_hash(swf: &Swf, tag: &Tag) -> (String, usize) {
     update_framed(&mut hasher, tag.code, &header);
     let mut bytes = header.len();
     match &tag.sprite {
-        Some(timeline) => bytes += hash_timeline(&mut hasher, timeline, swf.header.version),
+        Some(timeline) => {
+            bytes += hash_records(&mut hasher, timeline_records(timeline, version, references))
+        }
         None => {
             let rest = &tag.body[header.len().min(tag.body.len())..];
             hasher.update((rest.len() as u64).to_le_bytes());
@@ -411,7 +469,11 @@ fn button_hash(tag: &Tag) -> (String, usize) {
 }
 
 fn hex_digest(hasher: Sha256) -> String {
-    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// Durable, decoded metadata for details. Tag offsets, lengths, the character id and the raw
@@ -429,13 +491,24 @@ fn metadata_fields(tag: &Tag, companions: &[Tag]) -> BTreeMap<String, String> {
         metadata.insert(field.name, field.value);
     }
     for companion in companions {
-        if matches!(companion.code, code::DEFINE_FONT_INFO | code::DEFINE_FONT_INFO2) {
+        if matches!(
+            companion.code,
+            code::DEFINE_FONT_INFO | code::DEFINE_FONT_INFO2
+        ) {
             add_font_info_fields(companion, &mut metadata);
         }
         for field in crate::info::describe(companion) {
             if matches!(
                 field.name.as_str(),
-                "Tag" | "Offset" | "Length" | "Error" | "Parse error" | "Character ID" | "Button ID" | "Font ID" | "Text ID"
+                "Tag"
+                    | "Offset"
+                    | "Length"
+                    | "Error"
+                    | "Parse error"
+                    | "Character ID"
+                    | "Button ID"
+                    | "Font ID"
+                    | "Text ID"
             ) {
                 continue;
             }
@@ -446,23 +519,46 @@ fn metadata_fields(tag: &Tag, companions: &[Tag]) -> BTreeMap<String, String> {
 }
 
 fn add_font_info_fields(tag: &Tag, metadata: &mut BTreeMap<String, String>) {
-    let Some(&name_len) = tag.body.get(2) else { return };
-    let Some((&flags, mut table)) = tag.body.get(3 + usize::from(name_len)..).and_then(|rest| rest.split_first()) else { return };
+    let Some(&name_len) = tag.body.get(2) else {
+        return;
+    };
+    let Some((&flags, mut table)) = tag
+        .body
+        .get(3 + usize::from(name_len)..)
+        .and_then(|rest| rest.split_first())
+    else {
+        return;
+    };
     let label = tag.name();
     if tag.code == code::DEFINE_FONT_INFO2 {
-        let Some((&language, rest)) = table.split_first() else { return };
+        let Some((&language, rest)) = table.split_first() else {
+            return;
+        };
         metadata.insert(format!("{label} Language code"), language.to_string());
         table = rest;
     }
     let width = if flags & 1 == 0 { 1 } else { 2 };
-    let preview = table.chunks_exact(width).take(16).map(|bytes| {
-        let code = if width == 1 { u16::from(bytes[0]) } else { u16::from_le_bytes([bytes[0], bytes[1]]) };
-        format!("U+{code:04X}")
-    }).collect::<Vec<_>>().join(", ");
+    let preview = table
+        .chunks_exact(width)
+        .take(16)
+        .map(|bytes| {
+            let code = if width == 1 {
+                u16::from(bytes[0])
+            } else {
+                u16::from_le_bytes([bytes[0], bytes[1]])
+            };
+            format!("U+{code:04X}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     let value = if table.len() > width * 16 {
         let mut hash = Sha256::new();
         hash.update(table);
-        format!("{preview}, … ({} codes, SHA-256 {})", table.len() / width, hex_digest(hash))
+        format!(
+            "{preview}, … ({} codes, SHA-256 {})",
+            table.len() / width,
+            hex_digest(hash)
+        )
     } else {
         preview
     };
@@ -477,29 +573,15 @@ fn text_lines(tag: &Tag, renderer: &Renderer<'_>) -> crate::Result<Vec<String>> 
         .collect())
 }
 
-fn add_root_frames(swf: &Swf, index: &mut SideIndex, order: &mut usize) {
-    let mut hasher = Sha256::new();
-    hasher.update(b"frame timeline");
-    let bytes = hash_timeline(&mut hasher, &swf.timeline, swf.header.version);
-    let mut metadata = BTreeMap::new();
-    metadata.insert("frame count".to_string(), swf.timeline.frame_count().to_string());
-    *order += 1;
-    index.unnamed.push(AssetEntry {
-        kind: Kind::Frames,
-        id: None,
-        name: None,
-        sha256: hex_digest(hasher),
-        bytes,
-        metadata,
-        text: None,
-        order: *order,
-    });
-}
-
 /// Streamed sounds have no character id. Each stream head plus its same-timeline stream
 /// blocks is one synthetic, ordinal-keyed asset.
-fn add_stream_sounds(swf: &Swf, index: &mut SideIndex, order: &mut usize) {
-    fn visit(timeline: &Timeline, index: &mut SideIndex, order: &mut usize, counter: &mut usize) {
+fn add_stream_sounds(swf: &Swf, index: &mut SideIndex<'_>, order: &mut usize) {
+    fn visit(
+        timeline: &Timeline,
+        index: &mut SideIndex<'_>,
+        order: &mut usize,
+        counter: &mut usize,
+    ) {
         for (position, tag) in timeline.tags.iter().enumerate() {
             if let Some(sprite) = &tag.sprite {
                 visit(sprite, index, order, counter);
@@ -512,7 +594,10 @@ fn add_stream_sounds(swf: &Swf, index: &mut SideIndex, order: &mut usize) {
             update_framed(&mut hasher, tag.code, &tag.body);
             let mut bytes = tag.body.len();
             for block in timeline.tags[position + 1..].iter() {
-                if matches!(block.code, code::SOUND_STREAM_HEAD | code::SOUND_STREAM_HEAD2) {
+                if matches!(
+                    block.code,
+                    code::SOUND_STREAM_HEAD | code::SOUND_STREAM_HEAD2
+                ) {
                     break;
                 }
                 if block.code == code::SOUND_STREAM_BLOCK {
@@ -531,9 +616,14 @@ fn add_stream_sounds(swf: &Swf, index: &mut SideIndex, order: &mut usize) {
                 bytes,
                 metadata: metadata_fields(tag, &[]),
                 text: None,
+                sprite: None,
                 order: *order,
             };
-            index.named.entry((Kind::Sounds, name)).or_default().push(entry);
+            index
+                .named
+                .entry((Kind::Sounds, name))
+                .or_default()
+                .push(entry);
         }
     }
     visit(&swf.timeline, index, order, &mut 0);
@@ -545,13 +635,19 @@ fn add_stream_sounds(swf: &Swf, index: &mut SideIndex, order: &mut usize) {
 /// Reference-bearing, timeline-level tags, independent of every `Kind`: these ids have to be
 /// aligned through the asset pairing even when the referenced kind is filtered out of the
 /// report, or a synchronized renumbering reports every timeline as modified.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(PartialEq, Eq)]
+enum ReferenceId {
+    Paired(CanonicalId),
+    UnpairedOld(u16),
+    UnpairedNew(u16),
+}
+
+#[derive(PartialEq, Eq)]
 struct TimelineRecord {
     tag_code: u16,
     body: Vec<u8>,
-    rewrite: Option<(usize, usize, u32)>,
+    rewrite: Option<(usize, usize, ReferenceId)>,
 }
-
 
 fn timeline_reference(tag_code: u16) -> bool {
     matches!(
@@ -574,7 +670,11 @@ fn timeline_reference(tag_code: u16) -> bool {
 fn leading_reference(tag_code: u16) -> bool {
     matches!(
         tag_code,
-        code::PLACE_OBJECT | code::REMOVE_OBJECT | code::START_SOUND | code::VIDEO_FRAME | code::NAME_CHARACTER
+        code::PLACE_OBJECT
+            | code::REMOVE_OBJECT
+            | code::START_SOUND
+            | code::VIDEO_FRAME
+            | code::NAME_CHARACTER
     )
 }
 
@@ -582,7 +682,7 @@ fn leading_reference(tag_code: u16) -> bool {
 /// occupies. The id follows the optional ClassName string (PlaceObject3/4), so the placement
 /// is parsed rather than offset by a constant; a placement that fails to parse keeps its raw
 /// bytes and simply does not participate in alignment.
-fn place_reference(tag: &Tag, _version: u8) -> Option<(usize, usize, u16)> {
+fn place_reference(tag: &Tag) -> Option<(usize, usize, u16)> {
     let po3 = matches!(tag.code, code::PLACE_OBJECT3 | code::PLACE_OBJECT4);
     let mut r = Reader::new(&tag.body);
     let f1 = r.u8().ok()?;
@@ -599,138 +699,91 @@ fn place_reference(tag: &Tag, _version: u8) -> Option<(usize, usize, u16)> {
     Some((start, start + 2, id))
 }
 
-/// Rewrites one tag's character references to a framed, canonical form; `None` when the tag
-/// carries no alignable reference, in which case the raw display body is hashed as written.
-/// The canonical id is a full `u32` (pairings can exceed 65535 across both sides combined), so
-/// it is hashed as a length-framed field instead of being written back into the original
-/// two-byte slot: the tag body is never modified in place.
-fn rewrite_reference(tag: &Tag, version: u8, side: Side, id_map: &IdMap) -> Option<(usize, usize, u32)> {
+/// Resolves the id in a reference-bearing tag without changing its two-byte slot.
+fn rewrite_reference(tag: &Tag, side: Side, id_map: &IdMap) -> Option<(usize, usize, ReferenceId)> {
     if !timeline_reference(tag.code) {
         return None;
     }
-    if leading_reference(tag.code) {
-        if tag.body.len() >= 2 {
-            let id = u16::from_le_bytes([tag.body[0], tag.body[1]]);
-            return Some((0, 2, id_map.get(side, id).map_or(u32::from(id), |c| c.0)));
-        }
-        return None;
-    }
-    let (start, end, id) = place_reference(tag, version)?;
-    Some((start, end, id_map.get(side, id).map_or(u32::from(id), |c| c.0)))
+    let (start, end, id) = if leading_reference(tag.code) {
+        let id = u16::from_le_bytes(tag.body.get(..2)?.try_into().ok()?);
+        (0, 2, id)
+    } else {
+        place_reference(tag)?
+    };
+    let reference = match id_map.get(side, id) {
+        Some(canonical) => ReferenceId::Paired(canonical),
+        None => match side {
+            Side::Old => ReferenceId::UnpairedOld(id),
+            Side::New => ReferenceId::UnpairedNew(id),
+        },
+    };
+    Some((start, end, reference))
 }
 
-/// The reference-normalized records of one timeline, in tag order. Each reference is hashed as
-/// an explicit 6-byte field (2-byte slot offset, 4-byte canonical value) so canonical ids and
-/// raw ids can never alias by shifting across the boundary.
-fn timeline_records(timeline: &Timeline, version: u8, side: Side, id_map: &IdMap) -> Vec<TimelineRecord> {
-    let mut records = Vec::new();
-    for tag in &timeline.tags {
-        if !timeline_relevant(tag.code) {
-            continue;
-        }
-        let mut body = timeline_tag_body(tag, version);
-        let rewrite = rewrite_reference(tag, version, side, id_map);
-        if let Some((slot, slot_end, _)) = rewrite {
-            if let Some(field) = body.get_mut(slot..slot_end) {
-                field.fill(0);
+fn timeline_records<'a>(
+    timeline: &'a Timeline,
+    version: u8,
+    references: Option<(Side, &'a IdMap)>,
+) -> impl Iterator<Item = TimelineRecord> + 'a {
+    timeline
+        .tags
+        .iter()
+        .filter(|tag| timeline_relevant(tag.code))
+        .map(move |tag| {
+            let mut body = timeline_tag_body(tag, version);
+            let rewrite =
+                references.and_then(|(side, id_map)| rewrite_reference(tag, side, id_map));
+            if let Some((slot, slot_end, _)) = &rewrite {
+                if let Some(field) = body.get_mut(*slot..*slot_end) {
+                    field.fill(0);
+                }
             }
-        }
-        records.push(TimelineRecord {
-            tag_code: tag.code,
-            body,
-            rewrite,
-        });
-    }
-    records
+            TimelineRecord {
+                tag_code: tag.code,
+                body,
+                rewrite,
+            }
+        })
 }
 
-fn hash_records(hasher: &mut Sha256, records: &[TimelineRecord]) -> usize {
+fn hash_records(hasher: &mut Sha256, records: impl IntoIterator<Item = TimelineRecord>) -> usize {
     let mut bytes = 0usize;
     for record in records {
         update_framed(hasher, record.tag_code, &record.body);
-        match record.rewrite {
-            Some((slot, slot_end, canonical)) => {
-                // Frame the slot and the canonical value separately: a `u32` canonical id can
-                // never be confused with raw body bytes, and equal pairings on both sides hash
-                // equal regardless of their file ids.
-                hasher.update(b"ref");
-                hasher.update((slot as u64).to_le_bytes());
-                hasher.update((slot_end as u64).to_le_bytes());
-                hasher.update(canonical.to_le_bytes());
-            }
-            None => hasher.update(b"raw"),
+        if let Some((slot, slot_end, reference)) = record.rewrite {
+            let (domain, id) = match reference {
+                ReferenceId::Paired(CanonicalId(id)) => (1u8, id),
+                ReferenceId::UnpairedOld(id) => (2, u32::from(id)),
+                ReferenceId::UnpairedNew(id) => (3, u32::from(id)),
+            };
+            hasher.update([domain]);
+            hasher.update((slot as u64).to_le_bytes());
+            hasher.update((slot_end as u64).to_le_bytes());
+            hasher.update(id.to_le_bytes());
+        } else {
+            hasher.update([0]);
         }
         bytes += record.body.len();
     }
     bytes
 }
 
-/// Compares the two root frame timelines and every sprite pair's timeline after reference
-/// alignment. Sprite records are collected by walking each side once; a sprite pair whose
-/// timelines differ after normalization is a `Frames`-keyed timeline change attached to the
-/// sprite's own report key.
-fn align_timelines(old: &Swf, new: &Swf, opts: &DiffOptions, report: &mut DiffReport, id_map: &IdMap) {
-    if !includes(opts, DiffKind::Export(Kind::Frames)) && !includes(opts, DiffKind::Export(Kind::Sprites)) {
+fn emit_root_frames(
+    old: &Swf,
+    new: &Swf,
+    id_map: &IdMap,
+    opts: &DiffOptions,
+    report: &mut DiffReport,
+) {
+    let key = "frames:root";
+    if !includes(opts, DiffKind::Export(Kind::Frames)) || !matches_filter(opts, key) {
         return;
     }
-    let compare_frames = includes(opts, DiffKind::Export(Kind::Frames));
-    let compare_sprites = includes(opts, DiffKind::Export(Kind::Sprites));
-    let mut old_sprites: BTreeMap<u16, &Tag> = BTreeMap::new();
-    let mut new_sprites: BTreeMap<u16, &Tag> = BTreeMap::new();
-    old.walk(|_, t| {
-        if t.code == code::DEFINE_SPRITE && t.character_id().is_some() {
-            old_sprites.entry(t.character_id().unwrap()).or_insert(t);
-        }
-    });
-    new.walk(|_, t| {
-        if t.code == code::DEFINE_SPRITE && t.character_id().is_some() {
-            new_sprites.entry(t.character_id().unwrap()).or_insert(t);
-        }
-    });
-
-    // Root frame timeline, only when frames are compared.
-    if compare_frames {
-        let old_records = timeline_records(&old.timeline, old.header.version, Side::Old, id_map);
-        let new_records = timeline_records(&new.timeline, new.header.version, Side::New, id_map);
-        if old_records != new_records {
-            push_timeline_change(None, &old_records, &new_records, opts, report);
-        }
-    }
-
-    // Sprite timelines: pairs first (any pairing direction), then single-sided sprites,
-    // ordered deterministically by the canonical id map.
-    let mut keys: Vec<u16> = old_sprites.keys().chain(new_sprites.keys()).copied().collect();
-    keys.sort_by_key(|id| id_map.get(Side::Old, *id).or_else(|| id_map.get(Side::New, *id)).map_or(u32::MAX, |c| c.0));
-    for id in keys {
-        if !compare_sprites {
-            break;
-        }
-        let (Some(a), Some(b)) = (old_sprites.get(&id), new_sprites.get(&id)) else {
-            continue; // added/removed sprites are reported by the asset pass
-        };
-        let old_records = timeline_records(a.sprite.as_ref().unwrap_or(&a_fake_empty()), old.header.version, Side::Old, id_map);
-        let new_records = timeline_records(b.sprite.as_ref().unwrap_or(&a_fake_empty()), new.header.version, Side::New, id_map);
-        if old_records != new_records {
-            push_timeline_change(Some(id), &old_records, &new_records, opts, report);
-        }
-    }
-}
-
-/// Placeholder for a sprite tag without a parsed sub-timeline: the empty timeline.
-fn a_fake_empty() -> Timeline {
-    Timeline {
-        tags: Vec::new(),
-        trailer: Vec::new(),
-        has_end: true,
-    }
-}
-
-fn push_timeline_change(id: Option<u16>, old_records: &[TimelineRecord], new_records: &[TimelineRecord], opts: &DiffOptions, report: &mut DiffReport) {
-    let key = match id {
-        Some(id) => format!("sprites:{id}"),
-        None => "frames:root".to_string(),
-    };
-    if !matches_filter(opts, &key) {
+    let old_records: Vec<_> =
+        timeline_records(&old.timeline, old.header.version, Some((Side::Old, id_map))).collect();
+    let new_records: Vec<_> =
+        timeline_records(&new.timeline, new.header.version, Some((Side::New, id_map))).collect();
+    if old_records == new_records {
         return;
     }
     let mut old_hasher = Sha256::new();
@@ -740,11 +793,11 @@ fn push_timeline_change(id: Option<u16>, old_records: &[TimelineRecord], new_rec
     new_hasher.update(b"frame timeline");
     let new_bytes = hash_records(&mut new_hasher, new_records);
     report.assets.push(AssetDiff {
-        kind: id.map_or(Kind::Frames, |_| Kind::Sprites),
-        key,
+        kind: Kind::Frames,
+        key: key.to_string(),
         change: AssetChange::Modified {
-            old_id: id,
-            new_id: id,
+            old_id: None,
+            new_id: None,
             old_sha256: hex_digest(old_hasher),
             new_sha256: hex_digest(new_hasher),
             old_bytes,
@@ -779,19 +832,6 @@ fn timeline_relevant(tag_code: u16) -> bool {
     )
 }
 
-fn hash_timeline(hasher: &mut Sha256, timeline: &Timeline, version: u8) -> usize {
-    let mut bytes = 0usize;
-    for tag in &timeline.tags {
-        if !timeline_relevant(tag.code) {
-            continue;
-        }
-        let body = timeline_tag_body(tag, version);
-        update_framed(hasher, tag.code, &body);
-        bytes += body.len();
-    }
-    bytes
-}
-
 /// Placement clip actions are script records, not display fields; remove their whole region
 /// (including the 2-byte clip-actions reserved word) so an action edit or size change cannot
 /// change a sprite/frame hash. PlaceObject4's AMF tail is display data and is preserved.
@@ -799,9 +839,16 @@ fn timeline_tag_body(tag: &Tag, version: u8) -> Vec<u8> {
     // Video frame bytes are handled by the `Movies` asset; only the stream id and timing
     // fields belong to the timeline identity.
     if tag.code == code::VIDEO_FRAME {
-        return tag.body.get(..4).map(<[u8]>::to_vec).unwrap_or_else(|| tag.body.clone());
+        return tag
+            .body
+            .get(..4)
+            .map(<[u8]>::to_vec)
+            .unwrap_or_else(|| tag.body.clone());
     }
-    if !matches!(tag.code, code::PLACE_OBJECT2 | code::PLACE_OBJECT3 | code::PLACE_OBJECT4) {
+    if !matches!(
+        tag.code,
+        code::PLACE_OBJECT2 | code::PLACE_OBJECT3 | code::PLACE_OBJECT4
+    ) {
         return tag.body.clone();
     }
     let Some((_, _, _, all_at)) = crate::action::scripts::clip_actions(tag, version) else {
@@ -830,194 +877,90 @@ fn timeline_tag_body(tag: &Tag, version: u8) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 // Alignment
 
-fn align(old: SideIndex, new: SideIndex, opts: &DiffOptions, report: &mut DiffReport) {
-    let mut old = old;
-    let mut new = new;
-    let named_keys: BTreeSet<(Kind, String)> = old.named.keys().chain(new.named.keys()).cloned().collect();
+/// A pairing outcome with its report key, assigned before output filters run.
+struct Paired<'a> {
+    key: String,
+    outcome: Outcome<'a>,
+}
+
+enum Outcome<'a> {
+    Pair(Box<AssetEntry<'a>>, Box<AssetEntry<'a>>),
+    Removed(Box<AssetEntry<'a>>),
+    Added(Box<AssetEntry<'a>>),
+}
+
+impl<'a> Outcome<'a> {
+    fn order_key(&self) -> (Kind, usize, usize) {
+        match self {
+            Self::Pair(old, new) => (old.kind, old.order, new.order),
+            Self::Removed(old) => (old.kind, old.order, usize::MAX),
+            Self::Added(new) => (new.kind, usize::MAX, new.order),
+        }
+    }
+
+    fn report_entry(&self) -> &AssetEntry<'a> {
+        match self {
+            Self::Pair(_, new) | Self::Added(new) => new,
+            Self::Removed(old) => old,
+        }
+    }
+}
+
+/// Pair every indexed asset kind so references resolve even when the target is filtered out.
+fn pair_assets<'a>(mut old: SideIndex<'a>, mut new: SideIndex<'a>) -> (IdMap, Vec<Paired<'a>>) {
+    let mut id_map = IdMap::default();
+    let mut outcomes = Vec::new();
+    let named_keys: BTreeSet<_> = old.named.keys().chain(new.named.keys()).cloned().collect();
     for key in named_keys {
         let a = old.named.remove(&key).unwrap_or_default();
         let b = new.named.remove(&key).unwrap_or_default();
-        align_named(key, a, b, opts, report);
+        pair_named(a, b, &mut id_map, &mut outcomes);
     }
-    align_unnamed(old.unnamed, new.unnamed, opts, report);
+    pair_unnamed(old.unnamed, new.unnamed, &mut id_map, &mut outcomes);
+
+    // Reserve ordinals for unchanged and filtered entries as well. New-only entries
+    // follow the baseline entries, in new walk order.
+    outcomes.sort_unstable_by_key(Outcome::order_key);
+    let mut ordinals = BTreeMap::new();
+    let paired = outcomes
+        .into_iter()
+        .map(|outcome| {
+            let entry = outcome.report_entry();
+            let base = base_key(entry);
+            let ordinal = ordinals.entry((entry.kind, base.clone())).or_insert(0);
+            *ordinal += 1;
+            let key = if *ordinal == 1 {
+                base
+            } else {
+                format!("{base} #{}", *ordinal)
+            };
+            Paired { key, outcome }
+        })
+        .collect();
+    (id_map, paired)
 }
 
-fn align_named(
-    (kind, name): (Kind, String),
-    mut old: Vec<AssetEntry>,
-    mut new: Vec<AssetEntry>,
-    opts: &DiffOptions,
-    report: &mut DiffReport,
+fn record_pair<'a>(
+    id_map: &mut IdMap,
+    paired: &mut Vec<Outcome<'a>>,
+    old: AssetEntry<'a>,
+    new: AssetEntry<'a>,
 ) {
-    sort_entries(&mut old);
-    sort_entries(&mut new);
-    let mut ordinal = 0usize;
-
-    // Same id first: an edited asset keeps its identity even when its payload changed.
-    let mut old_left = Vec::new();
-    for entry in old.drain(..) {
-        if entry.id.is_some() {
-            if let Some(position) = new.iter().position(|candidate| candidate.id == entry.id) {
-                let other = new.remove(position);
-                compare_pair(&entry, &other, Some(&name), kind, opts, report, ordinal);
-                ordinal += 1;
-                continue;
-            }
-        }
-        old_left.push(entry);
-    }
-    // Then byte-identical payloads whose id moved: a cosmetic id shift.
-    let mut old_rest = Vec::new();
-    for entry in old_left {
-        if let Some(position) = new.iter().position(|candidate| candidate.sha256 == entry.sha256) {
-            let other = new.remove(position);
-            compare_pair(&entry, &other, Some(&name), kind, opts, report, ordinal);
-            ordinal += 1;
-        } else {
-            old_rest.push(entry);
-        }
-    }
-    // Duplicate names with neither the id nor the bytes lining up: pair by stable order.
-    for entry in old_rest {
-        if new.is_empty() {
-            record_removed(&entry, Some(&name), kind, opts, report, ordinal);
-        } else {
-            let other = new.remove(0);
-            compare_pair(&entry, &other, Some(&name), kind, opts, report, ordinal);
-            ordinal += 1;
-        }
-    }
-    for entry in new {
-        record_added(&entry, Some(&name), kind, opts, report, ordinal);
-    }
-}
-
-fn align_unnamed(mut old: Vec<AssetEntry>, mut new: Vec<AssetEntry>, opts: &DiffOptions, report: &mut DiffReport) {
-    let mut old_hash: BTreeMap<(Kind, String), Vec<AssetEntry>> = BTreeMap::new();
-    let mut new_hash: BTreeMap<(Kind, String), Vec<AssetEntry>> = BTreeMap::new();
-    for entry in old.drain(..) {
-        old_hash.entry((entry.kind, entry.sha256.clone())).or_default().push(entry);
-    }
-    for entry in new.drain(..) {
-        new_hash.entry((entry.kind, entry.sha256.clone())).or_default().push(entry);
-    }
-    let hash_keys: BTreeSet<(Kind, String)> = old_hash.keys().chain(new_hash.keys()).cloned().collect();
-    let (mut old_left, mut new_left) = (Vec::new(), Vec::new());
-
-    // Phase 1: identical character-id-stripped payloads, regardless of id.
-    for key in hash_keys {
-        let mut a = old_hash.remove(&key).unwrap_or_default();
-        let mut b = new_hash.remove(&key).unwrap_or_default();
-        sort_entries(&mut a);
-        sort_entries(&mut b);
-        let mut ordinal = 0usize;
-        let mut a_left = Vec::new();
-        for entry in a.drain(..) {
-            // Prefer staying on the same id before pairing a duplicate by walk order.
-            if entry.id.is_some() {
-                if let Some(position) = b.iter().position(|candidate| candidate.id == entry.id) {
-                    let other = b.remove(position);
-                    compare_pair(&entry, &other, None, key.0, opts, report, ordinal);
-                    ordinal += 1;
-                    continue;
-                }
-            }
-            a_left.push(entry);
-        }
-        for entry in a_left {
-            if b.is_empty() {
-                old_left.push(entry);
-            } else {
-                let other = b.remove(0);
-                compare_pair(&entry, &other, None, key.0, opts, report, ordinal);
-                ordinal += 1;
-            }
-        }
-        new_left.extend(b);
-    }
-
-    // Phase 2: remaining assets with the same (Kind, id) are edits with differing payloads.
-    let mut old_id: BTreeMap<(Kind, Option<u16>), Vec<AssetEntry>> = BTreeMap::new();
-    let mut new_id: BTreeMap<(Kind, Option<u16>), Vec<AssetEntry>> = BTreeMap::new();
-    for entry in old_left {
-        old_id.entry((entry.kind, entry.id)).or_default().push(entry);
-    }
-    for entry in new_left {
-        new_id.entry((entry.kind, entry.id)).or_default().push(entry);
-    }
-    let id_keys: BTreeSet<(Kind, Option<u16>)> = old_id.keys().chain(new_id.keys()).copied().collect();
-    for key in id_keys {
-        let mut a = old_id.remove(&key).unwrap_or_default();
-        let mut b = new_id.remove(&key).unwrap_or_default();
-        a.sort_by_key(|entry| entry.order);
-        b.sort_by_key(|entry| entry.order);
-        let mut ordinal = 0usize;
-        for entry in a.drain(..) {
-            if b.is_empty() {
-                record_removed(&entry, None, key.0, opts, report, ordinal);
-            } else {
-                let other = b.remove(0);
-                compare_pair(&entry, &other, None, key.0, opts, report, ordinal);
-            }
-            ordinal += 1;
-        }
-        for entry in b {
-            record_added(&entry, None, key.0, opts, report, ordinal);
-            ordinal += 1;
-        }
-    }
-}
-
-/// Outcome of pairing one logical asset across the two sides.
-struct Paired {
-    name: Option<String>,
-    outcome: Outcome,
-}
-
-enum Outcome {
-    /// Same asset on both sides, whether bytes, ids or both changed.
-    Pair(Box<AssetEntry>, Box<AssetEntry>),
-    Removed(Box<AssetEntry>),
-    Added(Box<AssetEntry>),
-}
-
-/// A pairing decision shared by the named and unnamed alignment passes. Successful pairs get
-/// one independently allocated `CanonicalId` each; the id mapping is what timeline reference
-/// alignment consumes, so it must cover every indexed asset kind and ignore the caller's kind
-/// filter (a filtered-out asset still renumbers).
-fn pair_assets(old: &mut SideIndex, new: &mut SideIndex, opts: &DiffOptions, report: &mut DiffReport) -> IdMap {
-    let mut id_map = IdMap::default();
-    let mut paired = BTreeMap::new();
-    let named_keys: BTreeSet<(Kind, String)> = old.named.keys().chain(new.named.keys()).cloned().collect();
-    for (kind, name) in named_keys {
-        let a = old.named.remove(&(kind, name.clone())).unwrap_or_default();
-        let b = new.named.remove(&(kind, name.clone())).unwrap_or_default();
-        let named = Some(name);
-        pair_named((kind, String::new()), a, b, &named, &mut id_map, &mut paired);
-    }
-    pair_unnamed(std::mem::take(&mut old.unnamed), std::mem::take(&mut new.unnamed), &mut id_map, &mut paired);
-    emit_assets(paired, opts, report);
-    id_map
-}
-
-/// Records a pair in the id map. Ids move together: an id paired on one side is spent on both
-/// sides even when its counterpart is synthetic (no id), so a cross-side reuse cannot alias.
-fn record_pair(id_map: &mut IdMap, old: &AssetEntry, new: &AssetEntry, canonical: CanonicalId) {
+    let canonical = CanonicalId(old.order as u32);
     if let Some(id) = old.id {
         id_map.record(Side::Old, id, canonical);
     }
     if let Some(id) = new.id {
         id_map.record(Side::New, id, canonical);
     }
+    paired.push(Outcome::Pair(Box::new(old), Box::new(new)));
 }
 
-fn pair_named(
-    (kind, _): (Kind, String),
-    mut old: Vec<AssetEntry>,
-    mut new: Vec<AssetEntry>,
-    named: &Option<String>,
+fn pair_named<'a>(
+    mut old: Vec<AssetEntry<'a>>,
+    mut new: Vec<AssetEntry<'a>>,
     id_map: &mut IdMap,
-    paired: &mut BTreeMap<(Kind, usize, usize), Paired>,
+    paired: &mut Vec<Outcome<'a>>,
 ) {
     sort_entries(&mut old);
     sort_entries(&mut new);
@@ -1028,8 +971,7 @@ fn pair_named(
         if entry.id.is_some() {
             if let Some(position) = new.iter().position(|candidate| candidate.id == entry.id) {
                 let other = new.remove(position);
-                record_pair(id_map, &entry, &other, CanonicalId(entry_id_key(&entry)));
-                push_pair(paired, kind, named, &entry, Some(other));
+                record_pair(id_map, paired, entry, other);
                 continue;
             }
         }
@@ -1038,10 +980,12 @@ fn pair_named(
     // Then byte-identical payloads whose id moved: a cosmetic id shift.
     let mut old_rest = Vec::new();
     for entry in old_left {
-        if let Some(position) = new.iter().position(|candidate| candidate.sha256 == entry.sha256) {
+        if let Some(position) = new
+            .iter()
+            .position(|candidate| candidate.sha256 == entry.sha256)
+        {
             let other = new.remove(position);
-            record_pair(id_map, &entry, &other, CanonicalId(entry_id_key(&entry)));
-            push_pair(paired, kind, named, &entry, Some(other));
+            record_pair(id_map, paired, entry, other);
         } else {
             old_rest.push(entry);
         }
@@ -1049,69 +993,39 @@ fn pair_named(
     // Duplicate names with neither the id nor the bytes lining up: pair by stable order.
     for entry in old_rest {
         if new.is_empty() {
-            push_side(paired, kind, named, One::Removed(Box::new(entry)));
+            paired.push(Outcome::Removed(Box::new(entry)));
         } else {
             let other = new.remove(0);
-            record_pair(id_map, &entry, &other, CanonicalId(entry_id_key(&entry)));
-            push_pair(paired, kind, named, &entry, Some(other));
+            record_pair(id_map, paired, entry, other);
         }
     }
     for entry in new {
-        push_side(paired, kind, &None, One::Added(Box::new(entry)));
+        paired.push(Outcome::Added(Box::new(entry)));
     }
 }
 
-/// A stable, deterministic pairing order key independent of file ids: kind ordinal, then the
-/// entry's walk order.
-fn entry_id_key(entry: &AssetEntry) -> u32 {
-    entry.order as u32
-}
-
-/// One-side asset with its role: a single-sided entry is either removed (old only) or added
-/// (new only). The walk order keys the report deterministically in both directions.
-enum One {
-    Removed(Box<AssetEntry>),
-    Added(Box<AssetEntry>),
-}
-
-fn push_side(paired: &mut BTreeMap<(Kind, usize, usize), Paired>, kind: Kind, name: &Option<String>, side: One) {
-    match side {
-        One::Removed(entry) => {
-            let entry = *entry;
-            paired.insert((kind, entry.order, usize::MAX), Paired { name: name.clone(), outcome: Outcome::Removed(Box::new(entry)) });
-        }
-        One::Added(entry) => {
-            let entry = *entry;
-            paired.insert((kind, usize::MAX, entry.order), Paired { name: name.clone(), outcome: Outcome::Added(Box::new(entry)) });
-        }
-    }
-}
-
-fn push_pair(paired: &mut BTreeMap<(Kind, usize, usize), Paired>, kind: Kind, name: &Option<String>, old: &AssetEntry, new: Option<AssetEntry>) {
-    match new {
-        Some(new) => {
-            let key = (kind, old.order, new.order);
-            paired.insert(key, Paired { name: name.clone(), outcome: Outcome::Pair(Box::new(old.clone()), Box::new(new)) });
-        }
-        None => push_side(paired, kind, name, One::Removed(Box::new(old.clone()))),
-    }
-}
-
-fn pair_unnamed(
-    old: Vec<AssetEntry>,
-    new: Vec<AssetEntry>,
+fn pair_unnamed<'a>(
+    old: Vec<AssetEntry<'a>>,
+    new: Vec<AssetEntry<'a>>,
     id_map: &mut IdMap,
-    paired: &mut BTreeMap<(Kind, usize, usize), Paired>,
+    paired: &mut Vec<Outcome<'a>>,
 ) {
-    let mut old_hash: BTreeMap<(Kind, String), Vec<AssetEntry>> = BTreeMap::new();
-    let mut new_hash: BTreeMap<(Kind, String), Vec<AssetEntry>> = BTreeMap::new();
+    let mut old_hash: BTreeMap<(Kind, String), Vec<_>> = BTreeMap::new();
+    let mut new_hash: BTreeMap<(Kind, String), Vec<_>> = BTreeMap::new();
     for entry in old {
-        old_hash.entry((entry.kind, entry.sha256.clone())).or_default().push(entry);
+        old_hash
+            .entry((entry.kind, entry.sha256.clone()))
+            .or_default()
+            .push(entry);
     }
     for entry in new {
-        new_hash.entry((entry.kind, entry.sha256.clone())).or_default().push(entry);
+        new_hash
+            .entry((entry.kind, entry.sha256.clone()))
+            .or_default()
+            .push(entry);
     }
-    let hash_keys: BTreeSet<(Kind, String)> = old_hash.keys().chain(new_hash.keys()).cloned().collect();
+    let hash_keys: BTreeSet<(Kind, String)> =
+        old_hash.keys().chain(new_hash.keys()).cloned().collect();
     let (mut old_left, mut new_left) = (Vec::new(), Vec::new());
 
     // Phase 1: identical character-id-stripped payloads, regardless of id.
@@ -1126,8 +1040,7 @@ fn pair_unnamed(
             if entry.id.is_some() {
                 if let Some(position) = b.iter().position(|candidate| candidate.id == entry.id) {
                     let other = b.remove(position);
-                    record_pair(id_map, &entry, &other, CanonicalId(entry_id_key(&entry)));
-                    push_pair(paired, key.0, &None, &entry, Some(other));
+                    record_pair(id_map, paired, entry, other);
                     continue;
                 }
             }
@@ -1138,23 +1051,29 @@ fn pair_unnamed(
                 old_left.push(entry);
             } else {
                 let other = b.remove(0);
-                record_pair(id_map, &entry, &other, CanonicalId(entry_id_key(&entry)));
-                push_pair(paired, key.0, &None, &entry, Some(other));
+                record_pair(id_map, paired, entry, other);
             }
         }
         new_left.extend(b);
     }
 
     // Phase 2: remaining assets with the same (Kind, id) are edits with differing payloads.
-    let mut old_id: BTreeMap<(Kind, Option<u16>), Vec<AssetEntry>> = BTreeMap::new();
-    let mut new_id: BTreeMap<(Kind, Option<u16>), Vec<AssetEntry>> = BTreeMap::new();
+    let mut old_id: BTreeMap<(Kind, Option<u16>), Vec<_>> = BTreeMap::new();
+    let mut new_id: BTreeMap<(Kind, Option<u16>), Vec<_>> = BTreeMap::new();
     for entry in old_left {
-        old_id.entry((entry.kind, entry.id)).or_default().push(entry);
+        old_id
+            .entry((entry.kind, entry.id))
+            .or_default()
+            .push(entry);
     }
     for entry in new_left {
-        new_id.entry((entry.kind, entry.id)).or_default().push(entry);
+        new_id
+            .entry((entry.kind, entry.id))
+            .or_default()
+            .push(entry);
     }
-    let id_keys: BTreeSet<(Kind, Option<u16>)> = old_id.keys().chain(new_id.keys()).copied().collect();
+    let id_keys: BTreeSet<(Kind, Option<u16>)> =
+        old_id.keys().chain(new_id.keys()).copied().collect();
     for key in id_keys {
         let mut a = old_id.remove(&key).unwrap_or_default();
         let mut b = new_id.remove(&key).unwrap_or_default();
@@ -1162,48 +1081,87 @@ fn pair_unnamed(
         b.sort_by_key(|entry| entry.order);
         for entry in a.drain(..) {
             if b.is_empty() {
-                push_side(paired, key.0, &None, One::Removed(Box::new(entry.clone())));
+                paired.push(Outcome::Removed(Box::new(entry)));
             } else {
                 let other = b.remove(0);
-                record_pair(id_map, &entry, &other, CanonicalId(entry_id_key(&entry)));
-                push_pair(paired, key.0, &None, &entry, Some(other));
+                record_pair(id_map, paired, entry, other);
             }
         }
         for entry in b {
-            push_side(paired, key.0, &None, One::Added(Box::new(entry.clone())));
+            paired.push(Outcome::Added(Box::new(entry)));
         }
     }
 }
 
-/// `Added` needs a deterministic key with no old side: use the new entry's walk order.
-fn emit_assets(paired: BTreeMap<(Kind, usize, usize), Paired>, opts: &DiffOptions, report: &mut DiffReport) {
-    for ((kind, _, _), pair) in paired {
+fn normalize_sprite(entry: &mut AssetEntry<'_>, version: u8, side: Side, id_map: &IdMap) {
+    let Some(source) = &entry.sprite else { return };
+    if source
+        .tag
+        .sprite
+        .as_ref()
+        .is_some_and(|timeline| timeline.tags.iter().any(|tag| timeline_reference(tag.code)))
+    {
+        (entry.sha256, entry.bytes) = hash_with_companions(
+            sprite_hash(source.tag, version, Some((side, id_map))),
+            &source.companions,
+        );
+    }
+}
+
+fn emit_assets(
+    paired: Vec<Paired<'_>>,
+    old_version: u8,
+    new_version: u8,
+    id_map: &IdMap,
+    opts: &DiffOptions,
+    report: &mut DiffReport,
+) {
+    for Paired { key, outcome } in paired {
+        let entry = outcome.report_entry();
+        let kind = entry.kind;
         if !includes(opts, DiffKind::Export(kind)) {
             continue;
         }
-        let ordinal_base = 0;
-        match pair.outcome {
-            Outcome::Pair(old, new) => compare_pair(&old, &new, pair.name.as_deref(), kind, opts, report, ordinal_base),
-            Outcome::Removed(entry) => record_removed(&entry, pair.name.as_deref(), kind, opts, report, ordinal_base),
-            Outcome::Added(entry) => record_added(&entry, pair.name.as_deref(), kind, opts, report, ordinal_base),
+        if opts.filter.is_some()
+            && !matches_filter(opts, &key)
+            && !matches_filter(opts, &base_key(entry))
+        {
+            match &outcome {
+                Outcome::Pair(old, _) if matches_filter(opts, &base_key(old)) => {}
+                _ => continue,
+            }
+        }
+        match outcome {
+            Outcome::Pair(mut old, mut new) => {
+                normalize_sprite(&mut old, old_version, Side::Old, id_map);
+                normalize_sprite(&mut new, new_version, Side::New, id_map);
+                compare_pair(&old, &new, key, opts, report);
+            }
+            Outcome::Removed(mut old) => {
+                normalize_sprite(&mut old, old_version, Side::Old, id_map);
+                record_removed(&old, key, report);
+            }
+            Outcome::Added(mut new) => {
+                normalize_sprite(&mut new, new_version, Side::New, id_map);
+                record_added(&new, key, report);
+            }
         }
     }
 }
 
-fn sort_entries(entries: &mut [AssetEntry]) {
-    entries.sort_by(|a, b| (a.id, a.order).cmp(&(b.id, b.order)));
+fn sort_entries(entries: &mut [AssetEntry<'_>]) {
+    entries.sort_by_key(|entry| (entry.id, entry.order));
 }
 
 /// Emits `Modified`, `IdShifted`, or nothing for a paired asset.
 fn compare_pair(
-    old: &AssetEntry,
-    new: &AssetEntry,
-    name: Option<&str>,
-    kind: Kind,
+    old: &AssetEntry<'_>,
+    new: &AssetEntry<'_>,
+    key: String,
     opts: &DiffOptions,
     report: &mut DiffReport,
-    ordinal: usize,
 ) {
+    let kind = old.kind;
     if old.sha256 == new.sha256 {
         if old.id == new.id {
             return;
@@ -1211,17 +1169,9 @@ fn compare_pair(
         let (Some(old_id), Some(new_id)) = (old.id, new.id) else {
             return;
         };
-        if !visible(opts, old, Some(new)) {
-            return;
-        }
-        let key = display_key(name, kind, new.id, ordinal);
         record_id_shifted(kind, old_id, new_id, &new.sha256, key, opts, report);
         return;
     }
-    if !visible(opts, old, Some(new)) {
-        return;
-    }
-    let key = display_key(name, kind, new.id, ordinal);
     let details = field_changes(&old.metadata, &new.metadata);
     let text_hunks = match (&old.text, &new.text) {
         (Some(a), Some(b)) if a != b => diff_lines(a, b, opts.context_lines, None),
@@ -1244,7 +1194,15 @@ fn compare_pair(
     report.summary.modified += 1;
 }
 
-fn record_id_shifted(kind: Kind, old_id: u16, new_id: u16, sha256: &str, key: String, opts: &DiffOptions, report: &mut DiffReport) {
+fn record_id_shifted(
+    kind: Kind,
+    old_id: u16,
+    new_id: u16,
+    sha256: &str,
+    key: String,
+    opts: &DiffOptions,
+    report: &mut DiffReport,
+) {
     if opts.show_cosmetic {
         report.assets.push(AssetDiff {
             kind,
@@ -1261,13 +1219,9 @@ fn record_id_shifted(kind: Kind, old_id: u16, new_id: u16, sha256: &str, key: St
     }
 }
 
-fn record_removed(entry: &AssetEntry, name: Option<&str>, kind: Kind, opts: &DiffOptions, report: &mut DiffReport, ordinal: usize) {
-    if !matches_filter(opts, &base_key(entry)) {
-        return;
-    }
-    let key = display_key(name, kind, entry.id, ordinal);
+fn record_removed(entry: &AssetEntry<'_>, key: String, report: &mut DiffReport) {
     report.assets.push(AssetDiff {
-        kind,
+        kind: entry.kind,
         key,
         change: AssetChange::Removed {
             old_id: entry.id,
@@ -1278,13 +1232,9 @@ fn record_removed(entry: &AssetEntry, name: Option<&str>, kind: Kind, opts: &Dif
     report.summary.removed += 1;
 }
 
-fn record_added(entry: &AssetEntry, name: Option<&str>, kind: Kind, opts: &DiffOptions, report: &mut DiffReport, ordinal: usize) {
-    if !matches_filter(opts, &base_key(entry)) {
-        return;
-    }
-    let key = display_key(name, kind, entry.id, ordinal);
+fn record_added(entry: &AssetEntry<'_>, key: String, report: &mut DiffReport) {
     report.assets.push(AssetDiff {
-        kind,
+        kind: entry.kind,
         key,
         change: AssetChange::Added {
             new_id: entry.id,
@@ -1295,34 +1245,17 @@ fn record_added(entry: &AssetEntry, name: Option<&str>, kind: Kind, opts: &DiffO
     report.summary.added += 1;
 }
 
-/// Whether either side of a pair passes the caller's asset-key filter.
-fn visible(opts: &DiffOptions, old: &AssetEntry, new: Option<&AssetEntry>) -> bool {
-    matches_filter(opts, &base_key(old)) || new.is_some_and(|new| matches_filter(opts, &base_key(new)))
-}
-
-fn base_key(entry: &AssetEntry) -> String {
+fn base_key(entry: &AssetEntry<'_>) -> String {
     entry.name.clone().unwrap_or_else(|| match entry.id {
         Some(id) => format!("{}:{}", entry.kind.dir(), id),
         None => format!("{}:root", entry.kind.dir()),
     })
 }
 
-fn display_key(name: Option<&str>, kind: Kind, id: Option<u16>, ordinal: usize) -> String {
-    let base = name.map_or_else(
-        || match id {
-            Some(id) => format!("{}:{}", kind.dir(), id),
-            None => format!("{}:root", kind.dir()),
-        },
-        str::to_owned,
-    );
-    if ordinal == 0 {
-        base
-    } else {
-        format!("{base} #{}", ordinal + 1)
-    }
-}
-
-fn field_changes(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -> Vec<FieldChange> {
+fn field_changes(
+    old: &BTreeMap<String, String>,
+    new: &BTreeMap<String, String>,
+) -> Vec<FieldChange> {
     let keys: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
     keys.into_iter()
         .filter_map(|field| {
@@ -1454,11 +1387,28 @@ mod tests {
 
     #[test]
     fn header_and_named_binary_asset_changes() {
-        let old = parsed(24.0, vec![binary(3, b"same"), binary(7, b"old bytes"), export_name(7, "payload")]);
-        let new = parsed(30.0, vec![binary(4, b"same"), binary(8, b"new bytes"), export_name(8, "payload")]);
+        let old = parsed(
+            24.0,
+            vec![
+                binary(3, b"same"),
+                binary(7, b"old bytes"),
+                export_name(7, "payload"),
+            ],
+        );
+        let new = parsed(
+            30.0,
+            vec![
+                binary(4, b"same"),
+                binary(8, b"new bytes"),
+                export_name(8, "payload"),
+            ],
+        );
         let report = run(&old, &new, &DiffOptions::default());
         assert_eq!(report.header.len(), 1, "{report:#?}");
-        assert_eq!((report.header[0].old.as_str(), report.header[0].new.as_str()), ("24", "30"));
+        assert_eq!(
+            (report.header[0].old.as_str(), report.header[0].new.as_str()),
+            ("24", "30")
+        );
         assert_eq!(report.summary.cosmetic_suppressed, 1);
         assert_eq!(report.assets.len(), 1, "{report:#?}");
         assert_eq!(report.assets[0].key, "payload");
@@ -1478,17 +1428,27 @@ mod tests {
         };
         let shown = run(&old, &new, &opts);
         assert!(shown.header.is_empty());
-        assert!(shown
-            .assets
-            .iter()
-            .any(|asset| matches!(&asset.change, AssetChange::IdShifted { old_id: 3, new_id: 4, .. })));
+        assert!(shown.assets.iter().any(|asset| matches!(
+            &asset.change,
+            AssetChange::IdShifted {
+                old_id: 3,
+                new_id: 4,
+                ..
+            }
+        )));
         assert_eq!(shown.summary.modified, 2);
     }
 
     #[test]
     fn single_symbol_class_name_is_a_fallback_identity() {
-        let old = parsed(24.0, vec![binary(3, b"old"), symbol_class(&[(3, "assets.Pic")])]);
-        let new = parsed(24.0, vec![binary(9, b"new"), symbol_class(&[(9, "assets.Pic")])]);
+        let old = parsed(
+            24.0,
+            vec![binary(3, b"old"), symbol_class(&[(3, "assets.Pic")])],
+        );
+        let new = parsed(
+            24.0,
+            vec![binary(9, b"new"), symbol_class(&[(9, "assets.Pic")])],
+        );
         let report = run(&old, &new, &DiffOptions::default());
         assert!(report.header.is_empty());
         assert_eq!(report.assets.len(), 1, "{report:#?}");
@@ -1526,7 +1486,13 @@ mod tests {
             )],
         );
         let report = run(&old, &new, &DiffOptions::default());
-        assert!(report.assets.iter().all(|asset| asset.kind != Kind::Sprites), "{report:#?}");
+        assert!(
+            report
+                .assets
+                .iter()
+                .all(|asset| asset.kind != Kind::Sprites),
+            "{report:#?}"
+        );
 
         let old = parsed(24.0, vec![sprite(5, vec![place(1)])]);
         let new = parsed(24.0, vec![sprite(5, vec![place(2)])]);
@@ -1550,7 +1516,13 @@ mod tests {
         let old = parsed(24.0, vec![button(b"a"), button2(b"a")]);
         let new = parsed(24.0, vec![button(b"much longer"), button2(b"much longer")]);
         let report = run(&old, &new, &DiffOptions::default());
-        assert!(report.assets.iter().all(|asset| asset.kind != Kind::Buttons), "{report:#?}");
+        assert!(
+            report
+                .assets
+                .iter()
+                .all(|asset| asset.kind != Kind::Buttons),
+            "{report:#?}"
+        );
     }
 
     #[test]
@@ -1575,8 +1547,17 @@ mod tests {
     #[test]
     fn stream_sound_blocks_are_a_sound_asset() {
         let head = || Tag::new(code::SOUND_STREAM_HEAD, vec![0, 0, 0, 0, 0, 0]);
-        let old = parsed(24.0, vec![head(), Tag::new(code::SOUND_STREAM_BLOCK, b"a".to_vec())]);
-        let new = parsed(24.0, vec![head(), Tag::new(code::SOUND_STREAM_BLOCK, b"longer".to_vec())]);
+        let old = parsed(
+            24.0,
+            vec![head(), Tag::new(code::SOUND_STREAM_BLOCK, b"a".to_vec())],
+        );
+        let new = parsed(
+            24.0,
+            vec![
+                head(),
+                Tag::new(code::SOUND_STREAM_BLOCK, b"longer".to_vec()),
+            ],
+        );
         let report = run(&old, &new, &DiffOptions::default());
         assert!(report.assets.iter().any(|asset| {
             asset.kind == Kind::Sounds
