@@ -1,5 +1,5 @@
 use lumen::abc::decomp::BigStackPool;
-use lumen::abc::{ns_kind, pool, Abc, Class, Instance, MethodBody, MethodInfo, Script, Trait, TraitData};
+use lumen::abc::{ns_kind, pool, Abc, Class, Instance, Exception, MethodBody, MethodInfo, Script, Trait, TraitData};
 use lumen::diff::{
     diff_swfs, diff_swfs_with_pool, write_stat, write_unified, AssetChange, CodeViewKind, DiffKind, DiffOptions, DiffReport,
     FallbackReason, ScriptChange, ScriptMode, SemanticVerdict, UnitDiff,
@@ -346,4 +346,568 @@ fn matches_avm1_frame_scripts_and_emits_both_views() {
         [CodeViewKind::As, CodeViewKind::NormalizedPcode]
     );
     assert!(unit.views.iter().all(|v| !v.hunks.is_empty()));
+}
+
+// ---------------------------------------------------------------------------
+// Real-SWF corpus determinism (`LUMEN_DIFF_CORPUS_DIR`).
+// ---------------------------------------------------------------------------
+
+/// Every `.swf` under `dir`, recursively, sorted by path so pairings are stable. Symlinks
+/// and Windows reparse points are skipped: they can loop and a corpus has no business
+/// pointing outside its own root.
+fn corpus_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let is_link = e.file_type().map(|t| t.is_symlink()).unwrap_or(true);
+            if is_link {
+                continue;
+            }
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("swf")) {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn unified_text(report: &DiffReport) -> String {
+    let mut text = Vec::new();
+    write_unified(report, &mut text).unwrap();
+    String::from_utf8(text).unwrap()
+}
+
+/// With `LUMEN_DIFF_CORPUS_DIR` set to a folder of real SWFs, every file diffed against
+/// itself reports no differences and no incomplete scripts, and every non-overlapping pair
+/// of files produces byte-identical text on repeated runs of the same direction — the report
+/// is a pure function of its inputs, independent of run order and worker count. Ignored by
+/// default: run with `cargo test -- --ignored` and the variable set.
+#[test]
+#[ignore = "requires LUMEN_DIFF_CORPUS_DIR"]
+fn real_swf_corpus_diffs_are_deterministic() {
+    let dir = std::env::var("LUMEN_DIFF_CORPUS_DIR").unwrap_or_else(|_| {
+        panic!("LUMEN_DIFF_CORPUS_DIR is not set: this run explicitly asked for the real-SWF corpus test (--ignored), so the missing variable is an error, not a skip")
+    });
+    let dir = std::path::PathBuf::from(dir);
+    let files = corpus_files(&dir);
+    assert!(!files.is_empty(), "no .swf files under {}", dir.display());
+    let swfs: Vec<_> = files
+        .iter()
+        .map(|f| {
+            let bytes = std::fs::read(f).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
+            (
+                f,
+                Swf::parse(&bytes).unwrap_or_else(|e| panic!("{}: {e}", f.display())),
+            )
+        })
+        .collect();
+
+    // Self-diff: the whole corpus, single-threaded.
+    let opts = DiffOptions::default();
+    for (path, swf) in &swfs {
+        let report = diff_swfs(swf, swf, &opts).unwrap();
+        assert!(report.is_complete(), "incomplete self-diff for {}: {:?}", path.display(), report.incomplete);
+        assert!(
+            !report.has_differences(),
+            "self-diff of {} has differences: {report:#?}",
+            path.display()
+        );
+    }
+
+    // Adjacent-pair diffs, same direction, run twice: the rendered text must be identical.
+    let pool = BigStackPool::new(4, 32 << 20).unwrap();
+    for pair in swfs.chunks(2) {
+        let [(ap, a), (bp, b)] = pair else { continue };
+        let opts = DiffOptions::default();
+        let one = diff_swfs(a, b, &opts).unwrap();
+        let two = diff_swfs(a, b, &opts).unwrap();
+        assert_eq!(
+            one,
+            two,
+            "{} vs {}: the repeated report differs",
+            ap.display(),
+            bp.display()
+        );
+        assert_eq!(
+            unified_text(&one),
+            unified_text(&two),
+            "{} vs {}",
+            ap.display(),
+            bp.display()
+        );
+        // Sampled: a multi-worker run of the same pair must agree with the single-thread run.
+        if unified_text(&one).len() < 200_000 {
+            let parallel = diff_swfs_with_pool(&pool, a, b, &opts).unwrap();
+            assert_eq!(
+                unified_text(&parallel),
+                unified_text(&one),
+                "{} vs {}: the parallel run differs from the serial run",
+                ap.display(),
+                bp.display()
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AS3 exception tables.
+// ---------------------------------------------------------------------------
+
+fn as3_with_exceptions(class: &str, body: &[u8], exceptions: Vec<Exception>) -> Swf {
+    let mut abc = Abc::empty();
+    let script_init = method(&mut abc, &[0x47]);
+    let cinit = method(&mut abc, &[0x47]);
+    let iinit = method(&mut abc, &[0x47]);
+    let run = method(&mut abc, body);
+    abc.bodies[run].exceptions = exceptions;
+    let package = pool::ns(&mut abc, ns_kind::PACKAGE, "demo");
+    let name = pool::qname(&mut abc, package, class);
+    let run_name = pool::qname(&mut abc, package, "run");
+    abc.instances.push(Instance {
+        name,
+        super_name: 0,
+        flags: 0,
+        protected_ns: 0,
+        interfaces: vec![],
+        iinit,
+        traits: vec![],
+    });
+    abc.classes.push(Class {
+        cinit,
+        traits: vec![Trait {
+            name: run_name,
+            attrs: 0,
+            data: TraitData::Method {
+                disp_id: 0,
+                method: run,
+            },
+            metadata: vec![],
+        }],
+    });
+    abc.scripts.push(Script {
+        init: script_init,
+        traits: vec![Trait {
+            name,
+            attrs: 0,
+            data: TraitData::Class {
+                slot_id: 0,
+                class: 0,
+            },
+            metadata: vec![],
+        }],
+    });
+    let mut bytes = vec![0; 5];
+    bytes.extend(abc.to_bytes());
+    swf(24.0, vec![Tag::new(code::DO_ABC2, bytes)])
+}
+
+/// Changing a catch handler's type, variable, bounds, or target is a body change, not a
+/// cosmetic one: the exception table is part of the method's semantics.
+#[test]
+fn exception_table_edits_are_semantic_changes() {
+    use lumen::abc::pool as p;
+    let plain = as3_with_exceptions("Test", &[0x47], vec![]);
+    let with_catch = |type_name: usize, var_name: usize, target: usize| {
+        as3_with_exceptions(
+            "Test",
+            // getlocal0; pushscope; throw; pushbyte 1; returnvalue; catch: pushbyte 2; returnvalue
+            &[0xd0, 0x30, 0x03, 0x24, 1, 0x48, 0x24, 2, 0x48],
+            vec![Exception {
+                start: 2,
+                end: 5,
+                target,
+                type_name,
+                var_name,
+            }],
+        )
+    };
+    let package = |abc: &mut Abc| p::ns(abc, ns_kind::PACKAGE, "demo");
+
+    let mut base = Abc::empty();
+    let _ = package(&mut base);
+    let typed = with_catch(0, 0, 5);
+    let opts = scripts();
+
+    // Same code, an exception row appearing: a body change.
+    let report = diff_swfs(&plain, &typed, &opts).unwrap();
+    let unit = only_unit(&report);
+    assert_eq!(
+        unit.verdict,
+        SemanticVerdict::Changed {
+            signature: false,
+            metadata: false,
+            body: true
+        },
+        "{report:#?}"
+    );
+    assert!(
+        unit.views.iter().flat_map(|v| &v.hunks).any(|h| h
+            .lines
+            .iter()
+            .any(|l| matches!(l, lumen::diff::DiffLine::Insert(t) if t.contains("catch")))),
+        "{report:#?}"
+    );
+
+    // Changing only the catch type name: still a body change, visible in the catch line.
+    let mut abc = Abc::empty();
+    let ns = package(&mut abc);
+    let error = p::qname(&mut abc, ns, "Error");
+    let typed_name = as3_with_exceptions(
+        "Test",
+        &[0xd0, 0x30, 0x03, 0x24, 1, 0x48, 0x24, 2, 0x48],
+        vec![Exception {
+            start: 2,
+            end: 5,
+            target: 5,
+            type_name: error,
+            var_name: 0,
+        }],
+    );
+    let report = diff_swfs(&typed, &typed_name, &opts).unwrap();
+    let unit = only_unit(&report);
+    assert_eq!(
+        unit.verdict,
+        SemanticVerdict::Changed {
+            signature: false,
+            metadata: false,
+            body: true
+        },
+        "{report:#?}"
+    );
+    assert!(unit.views.iter().flat_map(|v| &v.hunks).any(|h| h
+        .lines
+        .iter()
+        .any(|l| { matches!(l, lumen::diff::DiffLine::Insert(t) if t.contains("catch")) })));
+
+    // Moving only the handler target: still a body change.
+    let moved = as3_with_exceptions(
+        "Test",
+        &[0xd0, 0x30, 0x03, 0x24, 1, 0x48, 0x24, 2, 0x48],
+        vec![Exception {
+            start: 2,
+            end: 5,
+            target: 8,
+            type_name: 0,
+            var_name: 0,
+        }],
+    );
+    let report = diff_swfs(&typed, &moved, &opts).unwrap();
+    let unit = only_unit(&report);
+    assert_eq!(
+        unit.verdict,
+        SemanticVerdict::Changed {
+            signature: false,
+            metadata: false,
+            body: true
+        },
+        "{report:#?}"
+    );
+}
+
+/// Two bodies whose only difference is where the shared catch target lands (an inserted
+/// erased `nop` before the handler) normalize to the same text: the catch row's target label
+/// follows the handler, not the raw offset, so the pair reads as a suppressed cosmetic
+/// difference at most — the inserted nop never surfaces as an exception-table change.
+#[test]
+fn exception_catch_target_label_follows_handler_across_inserted_nops() {
+    // throw; returnvalue ; handler: returnvalue — target at 2.
+    let old = as3_with_exceptions(
+        "Test",
+        &[0x03, 0x48, 0x48],
+        vec![Exception {
+            start: 0,
+            end: 2,
+            target: 2,
+            type_name: 0,
+            var_name: 0,
+        }],
+    );
+    // The same, with a real `nop` inserted before the handler: the catch target moves to 3.
+    let new = as3_with_exceptions(
+        "Test",
+        &[0x03, 0x48, 0x02, 0x48],
+        vec![Exception {
+            start: 0,
+            end: 2,
+            target: 3,
+            type_name: 0,
+            var_name: 0,
+        }],
+    );
+    let opts = scripts();
+    let report = diff_swfs(&old, &new, &opts).unwrap();
+    // The catch row must name the same label on both sides (the handler's normalized
+    // position), so the inserted nop does not surface as an exception-table change: the
+    // whole pair normalizes equal and only the suppressed-cosmetic counter moves.
+    assert!(
+        !report.has_differences(),
+        "the moved handler surfaced as a difference: {report:#?}"
+    );
+    assert_eq!(report.summary.cosmetic_suppressed, 1, "{report:#?}");
+}
+
+// ---------------------------------------------------------------------------
+// AS1/2 illegal jumps.
+// ---------------------------------------------------------------------------
+
+fn avm1(actions: Vec<u8>) -> Swf {
+    swf(24.0, vec![Tag::new(code::DO_ACTION, actions)])
+}
+
+fn push_str(s: &str) -> Vec<u8> {
+    // Push (0x96) + u16 content length; content = type 0 (string) + the null-terminated text.
+    let content: Vec<u8> = [0].iter().copied().chain(s.bytes()).chain([0]).collect();
+    let mut v = vec![0x96];
+    v.extend((content.len() as u16).to_le_bytes());
+    v.extend(content);
+    v
+}
+
+/// An AVM1 `Jump` whose target lies outside the action list must stay visible in the diff
+/// output (damaged bytecode is kept visible, never silently normalized to a legal shape), and
+/// the two encodings of "legal target = next action" vs "illegal target past the end" must
+/// remain distinguishable in both normalized and strict views.
+#[test]
+fn avm1_illegal_jumps_stay_visible_and_distinguishable() {
+    // Push "a"; Jump +100 (past the end); Push "b"; End.
+    let mut illegal = push_str("a");
+    illegal.extend([0x99, 0x02, 0x00, 0x64, 0x00]); // Jump, offset +100
+    illegal.extend(push_str("b"));
+    illegal.push(0x00);
+    // Push "a"; Jump +0 (to the next action); Push "b"; End.
+    let mut legal = push_str("a");
+    legal.extend([0x99, 0x02, 0x00, 0x00, 0x00]); // Jump, offset 0
+    legal.extend(push_str("b"));
+    legal.push(0x00);
+
+    // The SWF pair must not read as identical, in either script mode, and the hunk text must
+    // carry the jump lines rather than dropping them.
+    for mode in [ScriptMode::Pcode, ScriptMode::Both] {
+        let opts = DiffOptions {
+            script_mode: mode,
+            ..scripts()
+        };
+        let (old, new) = (avm1(legal.clone()), avm1(illegal.clone()));
+        let report = diff_swfs(&old, &new, &opts).unwrap();
+        assert!(report.has_differences(), "mode={mode:?}: {report:#?}");
+        let text = unified_text(&report);
+        assert!(
+            text.lines()
+                .any(|l| l.trim_start_matches(['-', '+']).trim().starts_with("Jump")),
+            "mode={mode:?}: the jump lines vanished from the diff: {text}"
+        );
+    }
+    // The reverse direction and the self case stay clean: no panic, no bogus difference.
+    let (old, new) = (avm1(illegal.clone()), avm1(legal.clone()));
+    let report = diff_swfs(&old, &new, &scripts()).unwrap();
+    assert!(report.has_differences(), "{report:#?}");
+    let report = diff_swfs(&avm1(illegal.clone()), &avm1(illegal), &scripts()).unwrap();
+    assert!(
+        !report.has_differences(),
+        "an illegal jump is not stable under self-diff: {report:#?}"
+    );
+}
+
+#[test]
+fn avm1_distinguishes_bad_targets_in_nonzero_action_records() {
+    let movie = |offset: i16| {
+        let mut body = vec![1, 0, 0x99, 2, 0];
+        body.extend(offset.to_le_bytes());
+        body.extend(push_str("next"));
+        body.push(0);
+        swf(24.0, vec![Tag::new(code::DO_INIT_ACTION, body)])
+    };
+    for (old, new, expected) in [(256, 512, "invalid-ofs"), (-12, -13, "invalid-neg-"), (1, 2, "invalid-mid")] {
+        let mut opts = scripts();
+        opts.script_mode = ScriptMode::Pcode;
+        for strict in [false, true] {
+            opts.strict = strict;
+            let report = diff_swfs(&movie(old), &movie(new), &opts).unwrap();
+            assert!(report.has_differences(), "{old} vs {new} ({strict}): {report:#?}");
+            let output = unified_text(&report);
+            assert!(output.lines().any(|line| line.starts_with('-') && line.contains(expected)), "{output}");
+            assert!(output.lines().any(|line| line.starts_with('+') && line.contains(expected)), "{output}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Implicit `arguments`/`rest` slots.
+// ---------------------------------------------------------------------------
+
+fn as3_flags(class: &str, body: &[u8], flags: u8, params: usize) -> Swf {
+    let mut abc = Abc::empty();
+    let script_init = method(&mut abc, &[0x47]);
+    let cinit = method(&mut abc, &[0x47]);
+    let iinit = method(&mut abc, &[0x47]);
+    let run = method(&mut abc, body);
+    abc.methods[run].flags = flags;
+    abc.methods[run].param_types = vec![0; params];
+    let package = pool::ns(&mut abc, ns_kind::PACKAGE, "demo");
+    let name = pool::qname(&mut abc, package, class);
+    let run_name = pool::qname(&mut abc, package, "run");
+    abc.instances.push(Instance {
+        name,
+        super_name: 0,
+        flags: 0,
+        protected_ns: 0,
+        interfaces: vec![],
+        iinit,
+        traits: vec![],
+    });
+    abc.classes.push(Class {
+        cinit,
+        traits: vec![Trait {
+            name: run_name,
+            attrs: 0,
+            data: TraitData::Method {
+                disp_id: 0,
+                method: run,
+            },
+            metadata: vec![],
+        }],
+    });
+    abc.scripts.push(Script {
+        init: script_init,
+        traits: vec![Trait {
+            name,
+            attrs: 0,
+            data: TraitData::Class {
+                slot_id: 0,
+                class: 0,
+            },
+            metadata: vec![],
+        }],
+    });
+    let mut bytes = vec![0; 5];
+    bytes.extend(abc.to_bytes());
+    swf(24.0, vec![Tag::new(code::DO_ABC2, bytes)])
+}
+
+/// The register that carries `arguments` (NEED_ARGUMENTS) or `...rest` (NEED_REST) is part of
+/// the activation layout: normalized p-code must name it after the declared parameters, and
+/// two methods that differ only in that flag must not compare equal.
+#[test]
+fn implicit_arguments_and_rest_slots_are_named_and_distinguished() {
+    // getlocal2; returnvalue — the slot after one declared parameter.
+    let body = [0xd2, 0x48];
+    let (need_arguments, need_rest) = (0x01, 0x04);
+    let opts = scripts();
+
+    let plain = as3_flags("Test", &body, 0, 1);
+    let args = as3_flags("Test", &body, need_arguments, 1);
+    let rest = as3_flags("Test", &body, need_rest, 1);
+
+    // Same raw slot, different implicit flag: a real difference (signature flags change).
+    let report = diff_swfs(&plain, &args, &opts).unwrap();
+    let unit = only_unit(&report);
+    assert_eq!(
+        unit.verdict,
+        SemanticVerdict::Changed {
+            signature: true,
+            metadata: false,
+            body: false
+        },
+        "{report:#?}"
+    );
+
+    // arguments vs rest on the same slot: signatures differ.
+    let report = diff_swfs(&args, &rest, &opts).unwrap();
+    let unit = only_unit(&report);
+    assert_eq!(
+        unit.verdict,
+        SemanticVerdict::Changed {
+            signature: true,
+            metadata: false,
+            body: false
+        },
+        "{report:#?}"
+    );
+
+    // Sanity of the fixture itself: the implicit-slot bodies survive the SWF round-trip.
+    let read_slot = |swf: &Swf| {
+        let mut abcs = Vec::new();
+        swf.walk(|_, t| {
+            if let Some((data, _)) = lumen::abc::tag_abc(t) {
+                abcs.push(lumen::abc::Abc::parse(data).unwrap());
+            }
+        });
+        let abc = &abcs[0];
+        let body = abc
+            .body(abc.body_of.iter().flatten().copied().max().unwrap())
+            .unwrap();
+        body.code.to_vec()
+    };
+    assert_eq!(read_slot(&args), body);
+    assert_eq!(read_slot(&rest), body);
+
+    // The normalized p-code must name the implicit slot directly: plain-vs-arguments with
+    // the p-code view forced calls the slot `arguments` on the new side (the plain side
+    // keeps a plain temporary), and plain-vs-rest names it `rest`.
+    let report = diff_swfs(
+        &plain,
+        &args,
+        &DiffOptions {
+            script_mode: ScriptMode::Pcode,
+            ..scripts()
+        },
+    )
+    .unwrap();
+    let text = unified_text(&report);
+    assert!(
+        text.contains("arguments"),
+        "implicit slot not named in normalized p-code: {text}"
+    );
+    let report = diff_swfs(
+        &plain,
+        &rest,
+        &DiffOptions {
+            script_mode: ScriptMode::Pcode,
+            ..scripts()
+        },
+    )
+    .unwrap();
+    let text = unified_text(&report);
+    assert!(
+        text.contains("rest"),
+        "implicit rest slot not named in normalized p-code: {text}"
+    );
+}
+
+/// Register renumbering must not absorb an implicit-slot move: a body that reads the
+/// `arguments` slot (params + 1) is not interchangeable with one that reads the slot after
+/// `arguments` (params + 2), even though both are "a register after the parameters".
+#[test]
+fn implicit_slot_shift_is_not_absorbed_by_register_normalization() {
+    let need_arguments = 0x01;
+    // One parameter: getlocal2 reads the `arguments` slot.
+    let args_body = [0xd2, 0x48];
+    // Two parameters: the `arguments` slot is register 3, so getlocal 4 reads the slot
+    // after `arguments` — a different slot, so the texts must differ.
+    let after_args_body = [0x62, 0x04, 0x48];
+    let old = as3_flags("Test", &args_body, need_arguments, 1);
+    let new = as3_flags("Test", &after_args_body, need_arguments, 2);
+    let report = diff_swfs(&old, &new, &scripts()).unwrap();
+    let unit = only_unit(&report);
+    assert_eq!(
+        unit.verdict,
+        SemanticVerdict::Changed {
+            signature: true,
+            metadata: false,
+            body: true
+        },
+        "{report:#?}"
+    );
+    assert!(
+        unit.views.iter().all(|v| !v.hunks.is_empty()),
+        "the implicit-slot shift produced no hunks: {unit:#?}"
+    );
 }

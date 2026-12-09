@@ -723,11 +723,11 @@ mod tests {
             ),
             (0x00, Op::End),
         ]);
-        let lines = format_as2_pcode(&old, false);
+        let lines = format_as2_pcode(&old, false, None);
         assert!(lines.iter().any(|l| l == "Push \"hi\""), "{lines:?}");
         assert!(lines.iter().any(|l| l == "Jump L0"), "{lines:?}");
         // Strict keeps the raw address label of the jump target.
-        let strict = format_as2_pcode(&old, true);
+        let strict = format_as2_pcode(&old, true, None);
         assert!(strict.iter().any(|l| l.starts_with("loc00")), "{strict:?}");
     }
 
@@ -752,7 +752,7 @@ mod tests {
             ),
             (0x00, Op::End),
         ]);
-        let lines = format_as2_pcode(&list, false);
+        let lines = format_as2_pcode(&list, false, None);
         // The container action's own source line already ends with `{`; normalization
         // must not add a second bare brace.
         assert!(
@@ -789,7 +789,7 @@ mod tests {
         };
         let a = make(3);
         let b = make(8);
-        let lines = format_as2_pcode(&a, false);
+        let lines = format_as2_pcode(&a, false, None);
         assert_eq!(
             lines,
             [
@@ -806,8 +806,8 @@ mod tests {
                 "End"
             ]
         );
-        assert_eq!(lines, format_as2_pcode(&b, false));
-        assert_ne!(format_as2_pcode(&a, true), format_as2_pcode(&b, true));
+        assert_eq!(lines, format_as2_pcode(&b, false, None));
+        assert_ne!(format_as2_pcode(&a, true, None), format_as2_pcode(&b, true, None));
     }
 
     #[test]
