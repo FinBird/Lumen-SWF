@@ -274,3 +274,46 @@ fn scaling_grid_follows_sprite_id_shift() {
 // ---------------------------------------------------------------------------
 // PR5: timeline reference alignment through the id map.
 // ---------------------------------------------------------------------------
+
+/// A synchronized renumbering (root placements, StartSound, RemoveObject and their targets all
+/// moving together) must not report the frame timeline as modified — with `frames` the only
+/// compared kind, so the fix cannot depend on any other asset kind being visible.
+#[test]
+fn synchronized_renumbering_keeps_the_frame_timeline_clean() {
+    let old = swf(
+        10,
+        vec![
+            binary(3, b"sound data"),
+            binary(4, b"sprite data"),
+            place2(1, 3),
+            place2(2, 4),
+            start_sound(3),
+            remove_object(2, 4),
+            Tag::new(code::SHOW_FRAME, vec![]),
+        ],
+    );
+    let new = swf(
+        10,
+        vec![
+            binary(13, b"sound data"),
+            binary(14, b"sprite data"),
+            place2(1, 13),
+            place2(2, 14),
+            start_sound(13),
+            remove_object(2, 14),
+            Tag::new(code::SHOW_FRAME, vec![]),
+        ],
+    );
+    // frames only: the renumbered assets themselves are filtered out, but their pairing still
+    // feeds the id map.
+    let report = diff_swfs(&old, &new, &assets_only(&[DiffKind::Export(Kind::Frames)])).unwrap();
+    assert!(
+        !report.assets.iter().any(|a| a.kind == Kind::Frames),
+        "a synchronized renumbering is not a timeline change: {report:#?}"
+    );
+    // With show_cosmetic the same run surfaces the renumbering as IdShifted pairs.
+    let report = diff_swfs(&old, &new, &assets_only(&[DiffKind::Export(Kind::BinaryData), DiffKind::Export(Kind::Frames)])).unwrap();
+    assert!(report.assets.iter().any(|a| matches!(a.change, AssetChange::IdShifted { old_id: 3, new_id: 13, .. })), "{report:#?}");
+    assert!(report.assets.iter().any(|a| matches!(a.change, AssetChange::IdShifted { old_id: 4, new_id: 14, .. })), "{report:#?}");
+    assert!(!report.assets.iter().any(|a| a.kind == Kind::Frames), "{report:#?}");
+}
