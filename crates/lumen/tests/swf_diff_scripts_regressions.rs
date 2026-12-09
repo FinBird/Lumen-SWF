@@ -1,5 +1,8 @@
-use lumen::abc::{ns_kind, pool, Abc, Class, Instance, MethodBody, MethodInfo, Script, Trait, TraitData};
-use lumen::diff::{diff_swfs, write_stat, write_unified, DiffKind, DiffOptions, DiffReport, ScriptChange};
+use lumen::abc::{ns_kind, pool, Abc, Class, Exception, Instance, MethodBody, MethodInfo, Script, Trait, TraitData};
+use lumen::diff::{
+    diff_swfs, write_stat, write_unified, AbcMetaChange, CodeViewKind, DiffKind, DiffLine, DiffOptions,
+    DiffReport, ScriptChange, ScriptMode,
+};
 use lumen::export::Kind;
 use lumen::tags::code;
 use lumen::types::Rect;
@@ -409,4 +412,1055 @@ fn a_parseable_abc_with_untrusted_coverage_is_incomplete() {
     assert!(!report.has_differences(), "{report:#?}");
     assert_eq!(report.incomplete[0].raw_bytes_differ, Some(false));
     assert!(report.incomplete[0].reason.contains("coverage"));
+}
+
+fn single_class_abc(
+    class_name: &str,
+    param_count: usize,
+    code: &[u8],
+    init_scope_depth: usize,
+    max_scope_depth: usize,
+    exceptions: Vec<Exception>,
+    mutate_abc: impl FnOnce(&mut Abc),
+) -> Abc {
+    let mut abc = Abc::empty();
+    let package = pool::ns(&mut abc, ns_kind::PACKAGE, "demo");
+    let cls_qname = pool::qname(&mut abc, package, class_name);
+    let run_qname = pool::qname(&mut abc, package, "run");
+    let run_str = pool::str_id(&mut abc, "run");
+    for idx in 0..4 {
+        let is_run = idx == 3;
+        abc.methods.push(MethodInfo {
+            param_types: if is_run { vec![0; param_count] } else { vec![] },
+            return_type: 0,
+            name: if is_run { run_str } else { 0 },
+            flags: 0,
+            optional: vec![],
+            param_names: vec![],
+        });
+        abc.body_of.push(Some(abc.bodies.len()));
+        abc.bodies.push(MethodBody {
+            method: idx,
+            max_stack: 4,
+            max_regs: (param_count + 2).max(4),
+            init_scope_depth: if is_run { init_scope_depth } else { 0 },
+            max_scope_depth: if is_run { max_scope_depth } else { 2 },
+            code: if is_run { code.to_vec() } else { vec![0x47] },
+            exceptions: if is_run { exceptions.clone() } else { vec![] },
+            traits: vec![],
+        });
+    }
+    abc.instances.push(Instance {
+        name: cls_qname,
+        super_name: 0,
+        flags: 0,
+        protected_ns: 0,
+        interfaces: vec![],
+        iinit: 2,
+        traits: vec![],
+    });
+    abc.classes.push(Class {
+        cinit: 1,
+        traits: vec![Trait {
+            name: run_qname,
+            attrs: 0,
+            data: TraitData::Method { disp_id: 0, method: 3 },
+            metadata: vec![],
+        }],
+    });
+    abc.scripts.push(Script {
+        init: 0,
+        traits: vec![Trait {
+            name: cls_qname,
+            attrs: 0,
+            data: TraitData::Class { slot_id: 0, class: 0 },
+            metadata: vec![],
+        }],
+    });
+    mutate_abc(&mut abc);
+    abc
+}
+
+fn abc_swf(flags: u32, name: &str, abc: &Abc) -> Swf {
+    let mut bytes = flags.to_le_bytes().to_vec();
+    bytes.extend_from_slice(name.as_bytes());
+    bytes.push(0);
+    bytes.extend(abc.to_bytes());
+    swf(vec![Tag::new(code::DO_ABC2, bytes)])
+}
+
+#[test]
+fn semantic_strict_catches_bytecode_differences_suppressed_by_ast_first() {
+    let strict_opts = DiffOptions {
+        semantic_strict: true,
+        ..scripts()
+    };
+
+    // 1) add (0xa0) vs add_i (0xc5)
+    let old_add = abc_swf(
+        0,
+        "main",
+        &single_class_abc("Example", 2, &[0xd1, 0xd2, 0xa0, 0x48], 0, 2, vec![], |_| {}),
+    );
+    let new_add_i = abc_swf(
+        0,
+        "main",
+        &single_class_abc("Example", 2, &[0xd1, 0xd2, 0xc5, 0x48], 0, 2, vec![], |_| {}),
+    );
+    let default_report = diff_swfs(&old_add, &new_add_i, &scripts()).unwrap();
+    assert!(!default_report.has_differences(), "{default_report:#?}");
+    assert_eq!(default_report.summary.cosmetic_suppressed, 1, "{default_report:#?}");
+    let strict_report = diff_swfs(&old_add, &new_add_i, &strict_opts).unwrap();
+    assert_eq!(strict_report.summary.modified, 1, "{strict_report:#?}");
+    let ScriptChange::Modified { units, .. } = &strict_report.scripts[0].change else {
+        panic!("{strict_report:#?}");
+    };
+    assert_eq!(units[0].views[0].kind, CodeViewKind::NormalizedPcode, "{units:#?}");
+    assert!(!units[0].views[0].hunks.is_empty(), "{units:#?}");
+
+    // 2) +0.0 vs -0.0
+    let mut pos_zero_idx = 0usize;
+    let old_pos = single_class_abc("Example", 0, &[], 0, 2, vec![], |abc| {
+        pos_zero_idx = pool::double_id(abc, 0.0_f64);
+        abc.bodies[3].code = vec![0x2f, pos_zero_idx as u8, 0x48];
+    });
+    let new_neg = single_class_abc("Example", 0, &[], 0, 2, vec![], |abc| {
+        let neg_zero_idx = pool::double_id(abc, -0.0_f64);
+        abc.bodies[3].code = vec![0x2f, neg_zero_idx as u8, 0x48];
+    });
+    let old_pos_swf = abc_swf(0, "main", &old_pos);
+    let new_neg_swf = abc_swf(0, "main", &new_neg);
+    let default_zero = diff_swfs(&old_pos_swf, &new_neg_swf, &scripts()).unwrap();
+    assert!(!default_zero.has_differences(), "{default_zero:#?}");
+    let strict_zero = diff_swfs(&old_pos_swf, &new_neg_swf, &strict_opts).unwrap();
+    assert_eq!(strict_zero.summary.modified, 1, "{strict_zero:#?}");
+    let ScriptChange::Modified { units, .. } = &strict_zero.scripts[0].change else {
+        panic!("{strict_zero:#?}");
+    };
+    assert_eq!(units[0].views[0].kind, CodeViewKind::NormalizedPcode, "{units:#?}");
+
+    // 3) coerce_a (0x82) erased in AST
+    let old_no_coerce = abc_swf(
+        0,
+        "main",
+        &single_class_abc("Example", 0, &[0x24, 0x07, 0x48], 0, 2, vec![], |_| {}),
+    );
+    let new_coerce = abc_swf(
+        0,
+        "main",
+        &single_class_abc("Example", 0, &[0x24, 0x07, 0x82, 0x48], 0, 2, vec![], |_| {}),
+    );
+    let default_coerce = diff_swfs(&old_no_coerce, &new_coerce, &scripts()).unwrap();
+    assert!(!default_coerce.has_differences(), "{default_coerce:#?}");
+    let strict_coerce = diff_swfs(&old_no_coerce, &new_coerce, &strict_opts).unwrap();
+    assert_eq!(strict_coerce.summary.modified, 1, "{strict_coerce:#?}");
+    let ScriptChange::Modified { units, .. } = &strict_coerce.scripts[0].change else {
+        panic!("{strict_coerce:#?}");
+    };
+    assert_eq!(units[0].views[0].kind, CodeViewKind::NormalizedPcode, "{units:#?}");
+}
+
+#[test]
+fn orphaned_top_level_function_and_helper_class_traits_are_reported() {
+    let make_swf = |fn_val: u8, helper_val: u8| {
+        let mut abc = Abc::empty();
+        let script_init = method(&mut abc, &[0x47]);
+        let cinit = method(&mut abc, &[0x47]);
+        let iinit = method(&mut abc, &[0x47]);
+        let run = method(&mut abc, &[0x24, 7, 0x48]);
+        let helper_fn = method(&mut abc, &[0x24, fn_val, 0x48]);
+        let helper_cls_m = method(&mut abc, &[0x24, helper_val, 0x48]);
+        let pkg = pool::ns(&mut abc, ns_kind::PACKAGE, "demo");
+        let priv_ns = pool::ns(&mut abc, ns_kind::PRIVATE, "demo:internal");
+        let c1 = pool::qname(&mut abc, pkg, "First");
+        let c2 = pool::qname(&mut abc, pkg, "Second");
+        let helper_cls_name = pool::qname(&mut abc, priv_ns, "HelperClass");
+        let helper_fn_name = pool::qname(&mut abc, priv_ns, "helperFn");
+        let run_name = pool::qname(&mut abc, pkg, "run");
+        for (cname, m) in [(c1, run), (c2, run), (helper_cls_name, helper_cls_m)] {
+            abc.instances.push(Instance {
+                name: cname,
+                super_name: 0,
+                flags: 0,
+                protected_ns: 0,
+                interfaces: vec![],
+                iinit,
+                traits: vec![],
+            });
+            abc.classes.push(Class {
+                cinit,
+                traits: vec![Trait {
+                    name: run_name,
+                    attrs: 0,
+                    data: TraitData::Method { disp_id: 0, method: m },
+                    metadata: vec![],
+                }],
+            });
+        }
+        abc.scripts.push(Script {
+            init: script_init,
+            traits: vec![
+                Trait {
+                    name: c1,
+                    attrs: 0,
+                    data: TraitData::Class { slot_id: 0, class: 0 },
+                    metadata: vec![],
+                },
+                Trait {
+                    name: helper_fn_name,
+                    attrs: 0,
+                    data: TraitData::Function { slot_id: 0, method: helper_fn },
+                    metadata: vec![],
+                },
+                Trait {
+                    name: helper_cls_name,
+                    attrs: 0,
+                    data: TraitData::Class { slot_id: 0, class: 2 },
+                    metadata: vec![],
+                },
+                Trait {
+                    name: c2,
+                    attrs: 0,
+                    data: TraitData::Class { slot_id: 0, class: 1 },
+                    metadata: vec![],
+                },
+            ],
+        });
+        abc_swf(0, "multi", &abc)
+    };
+
+    let base = make_swf(1, 10);
+    let fn_changed = make_swf(2, 10);
+    let fn_report = diff_swfs(&base, &fn_changed, &scripts()).unwrap();
+    assert_eq!(fn_report.summary.modified, 1, "{fn_report:#?}");
+
+    let cls_changed = make_swf(1, 20);
+    let cls_report = diff_swfs(&base, &cls_changed, &scripts()).unwrap();
+    assert_eq!(cls_report.summary.modified, 1, "{cls_report:#?}");
+}
+
+#[test]
+fn scope_depth_changes_are_reported_in_default_mode() {
+    let old = abc_swf(
+        0,
+        "main",
+        &single_class_abc("Example", 0, &[0x24, 0x07, 0x48], 0, 2, vec![], |_| {}),
+    );
+    let new_init = abc_swf(
+        0,
+        "main",
+        &single_class_abc("Example", 0, &[0x24, 0x07, 0x48], 1, 2, vec![], |_| {}),
+    );
+    let new_max = abc_swf(
+        0,
+        "main",
+        &single_class_abc("Example", 0, &[0x24, 0x07, 0x48], 0, 4, vec![], |_| {}),
+    );
+    for (label, rhs) in [("init_scope_depth", &new_init), ("max_scope_depth", &new_max)] {
+        let report = diff_swfs(&old, rhs, &scripts()).unwrap();
+        assert_eq!(report.summary.modified, 1, "{label}: {report:#?}");
+        assert_eq!(report.scripts.len(), 1, "{label}: {report:#?}");
+    }
+}
+
+#[test]
+fn pushstring_zero_null_and_empty_string_are_distinct() {
+    let old = abc_swf(
+        0,
+        "main",
+        &single_class_abc("Example", 0, &[0x2c, 0x00, 0x48], 0, 2, vec![], |_| {}),
+    );
+    let new_abc = single_class_abc("Example", 0, &[], 0, 2, vec![], |abc| {
+        let empty = pool::str_id(abc, "");
+        abc.bodies[3].code = vec![0x2c, empty as u8, 0x48];
+    });
+    let new = abc_swf(0, "main", &new_abc);
+    // Default mode now catches pushstring 0 (null) vs pushstring "" in .as output too.
+    let report = diff_swfs(&old, &new, &scripts()).unwrap();
+    assert_eq!(report.summary.modified, 1, "{report:#?}");
+    let mut text = Vec::new();
+    write_unified(&report, &mut text).unwrap();
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.contains("-return null;") && text.contains("+return \"\";"), "{text}");
+
+    // P-code mode also distinguishes pushstring null from pushstring "".
+    let pcode_opts = DiffOptions {
+        script_mode: ScriptMode::Pcode,
+        ..scripts()
+    };
+    let report = diff_swfs(&old, &new, &pcode_opts).unwrap();
+    assert_eq!(report.summary.modified, 1, "{report:#?}");
+    let mut pcode_text = Vec::new();
+    write_unified(&report, &mut pcode_text).unwrap();
+    let pcode_text = String::from_utf8(pcode_text).unwrap();
+    assert!(pcode_text.contains("pushstring null") && pcode_text.contains("pushstring \"\""), "{pcode_text}");
+}
+
+#[test]
+fn d1_non_boundary_inclusive_exception_shift_is_suppressed() {
+    let code = &[0x24, 0x01, 0x24, 0x02, 0xa0, 0x48];
+    let old = abc_swf(
+        0,
+        "main",
+        &single_class_abc(
+            "Example",
+            0,
+            code,
+            0,
+            2,
+            vec![Exception {
+                start: 0,
+                end: 3, // inside 2-byte `pushbyte 2` at offset 2..4
+                target: 5,
+                type_name: 0,
+                var_name: 0,
+            }],
+            |_| {},
+        ),
+    );
+    let new = abc_swf(
+        0,
+        "main",
+        &single_class_abc(
+            "Example",
+            0,
+            code,
+            0,
+            2,
+            vec![Exception {
+                start: 0,
+                end: 4, // snaps to the same boundary
+                target: 5,
+                type_name: 0,
+                var_name: 0,
+            }],
+            |_| {},
+        ),
+    );
+    let report = diff_swfs(&old, &new, &scripts()).unwrap();
+    assert!(!report.has_differences(), "{report:#?}");
+}
+
+#[test]
+fn callstatic_helper_edit_does_not_dirty_caller() {
+    let make_swf = |helper_val: u8, insert_unused_before_helper: bool| {
+        let mut abc = Abc::empty();
+        let pkg = pool::ns(&mut abc, ns_kind::PACKAGE, "demo");
+        let cls = pool::qname(&mut abc, pkg, "Example");
+        let caller_name = pool::qname(&mut abc, pkg, "caller");
+        let helper_name = pool::qname(&mut abc, pkg, "helper");
+
+        let init = method(&mut abc, &[0x47]);
+        let cinit = method(&mut abc, &[0x47]);
+        let iinit = method(&mut abc, &[0x47]);
+        if insert_unused_before_helper {
+            let _ = method(&mut abc, &[0x47]);
+        }
+        let helper = method(&mut abc, &[0x24, helper_val, 0x48]);
+        abc.methods[helper].name = pool::str_id(&mut abc, "helper");
+        let caller = method(&mut abc, &[0xd0, 0x44, helper as u8, 0x00, 0x48]);
+        abc.methods[caller].name = pool::str_id(&mut abc, "caller");
+
+        abc.instances.push(Instance {
+            name: cls,
+            super_name: 0,
+            flags: 0,
+            protected_ns: 0,
+            interfaces: vec![],
+            iinit,
+            traits: vec![],
+        });
+        abc.classes.push(Class {
+            cinit,
+            traits: vec![
+                Trait {
+                    name: caller_name,
+                    attrs: 0,
+                    data: TraitData::Method { disp_id: 0, method: caller },
+                    metadata: vec![],
+                },
+                Trait {
+                    name: helper_name,
+                    attrs: 0,
+                    data: TraitData::Method { disp_id: 0, method: helper },
+                    metadata: vec![],
+                },
+            ],
+        });
+        abc.scripts.push(Script {
+            init,
+            traits: vec![Trait {
+                name: cls,
+                attrs: 0,
+                data: TraitData::Class { slot_id: 0, class: 0 },
+                metadata: vec![],
+            }],
+        });
+        abc_swf(0, "main", &abc)
+    };
+
+    let old = make_swf(1, false);
+    let new_edited = make_swf(2, false);
+    let report = diff_swfs(&old, &new_edited, &scripts()).unwrap();
+    let ScriptChange::Modified { units, .. } = &report.scripts[0].change else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(units.len(), 1, "only helper should be dirty, not caller: {units:#?}");
+    assert!(units[0].name.contains("helper"), "{units:#?}");
+
+    // Shifting method index without changing helper body keeps both clean.
+    let reindexed = make_swf(1, true);
+    let reindexed_report = diff_swfs(&old, &reindexed, &scripts()).unwrap();
+    assert!(!reindexed_report.has_differences(), "{reindexed_report:#?}");
+}
+
+#[test]
+fn abc_meta_reports_lazy_initialize_version_and_entry_point() {
+    let old_abc = single_class_abc("MainA", 0, &[0x47], 0, 2, vec![], |_| {});
+    let new_abc = single_class_abc("MainB", 0, &[0x47], 0, 2, vec![], |abc| {
+        abc.minor = 17;
+        abc.major = 47;
+    });
+    let old = abc_swf(1, "main", &old_abc);
+    let new = abc_swf(0, "main", &new_abc);
+
+    let opts = DiffOptions {
+        kinds: [DiffKind::Abc].into(),
+        ..Default::default()
+    };
+    let report = diff_swfs(&old, &new, &opts).unwrap();
+    assert_eq!(report.abc.len(), 1, "{report:#?}");
+    let AbcMetaChange::Modified { details } = &report.abc[0].change else {
+        panic!("{report:#?}");
+    };
+    assert!(
+        details
+            .iter()
+            .any(|d| d.field == "flags" && d.old == "LazyInitialize" && d.new == "none"),
+        "{details:?}"
+    );
+    assert!(
+        details
+            .iter()
+            .any(|d| d.field == "version" && d.old == "46.16" && d.new == "47.17"),
+        "{details:?}"
+    );
+    assert!(
+        details
+            .iter()
+            .any(|d| d.field == "entry_point" && d.old.contains("MainA") && d.new.contains("MainB")),
+        "{details:?}"
+    );
+}
+
+// -- AVM2 structural differences: auto slots, activation bindings, callstatic, scopes ------
+//
+// These cover the AVM2 interning model rather than any particular container: an automatic
+// slot id is a *positional* fact of a trait list, a callstatic target is identified by its
+// signature/name rather than its pool index, and bytecode-adjacent state (activation slots,
+// the local scope chain) is only trusted while it is provably valid.
+
+fn slot_trait(abc: &mut Abc, name: &str, slot_id: usize) -> Trait {
+    let ns = pool::ns(abc, ns_kind::PACKAGE, "");
+    Trait {
+        name: pool::qname(abc, ns, name),
+        attrs: 0,
+        data: TraitData::Slot {
+            slot_id,
+            type_name: 0,
+            value: None,
+        },
+        metadata: vec![],
+    }
+}
+
+fn function_trait(abc: &mut Abc, name: &str, method: usize, slot_id: usize) -> Trait {
+    let ns = pool::ns(abc, ns_kind::PACKAGE, "");
+    Trait {
+        name: pool::qname(abc, ns, name),
+        attrs: 0,
+        data: TraitData::Function { slot_id, method },
+        metadata: vec![],
+    }
+}
+
+fn named_method(abc: &mut Abc, name: &str, bytes: &[u8]) -> usize {
+    let idx = method(abc, bytes);
+    abc.methods[idx].name = pool::str_id(abc, name);
+    idx
+}
+
+fn abc_tag(flags: u32, name: &str, abc: &Abc) -> Tag {
+    let mut bytes = flags.to_le_bytes().to_vec();
+    bytes.extend_from_slice(name.as_bytes());
+    bytes.push(0);
+    bytes.extend(abc.to_bytes());
+    Tag::new(code::DO_ABC2, bytes)
+}
+
+/// Every emitted unit view must carry at least one hunk: a unit whose digest says "changed"
+/// while the rendered text says "identical" would otherwise render an empty header.
+fn assert_no_empty_hunks(report: &DiffReport) {
+    for script in &report.scripts {
+        let units = match &script.change {
+            ScriptChange::Modified { units, .. } | ScriptChange::Renamed { units, .. } => units,
+            _ => continue,
+        };
+        for unit in units {
+            for view in &unit.views {
+                assert!(
+                    !view.hunks.is_empty(),
+                    "unit {:?} emitted a {:?} view with no hunks: {report:#?}",
+                    unit.name,
+                    view.kind
+                );
+            }
+        }
+    }
+}
+
+/// Script text of every rendered hunk in the report, one line per hunk line, prefixed the
+/// way the unified format prefixes it (`- `/`+ `/`  ` for context), so assertions can tell
+/// the old side from the new one.
+fn hunk_text(report: &DiffReport) -> String {
+    let mut out = String::new();
+    for script in &report.scripts {
+        let units = match &script.change {
+            ScriptChange::Modified { units, .. } | ScriptChange::Renamed { units, .. } => units,
+            _ => continue,
+        };
+        for unit in units {
+            for view in &unit.views {
+                for hunk in &view.hunks {
+                    for line in &hunk.lines {
+                        let (sign, text) = match line {
+                            DiffLine::Context(s) => ("  ", s),
+                            DiffLine::Delete(s) => ("- ", s),
+                            DiffLine::Insert(s) => ("+ ", s),
+                        };
+                        out.push_str(sign);
+                        out.push_str(text);
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn activation_auto_slot_renumber_is_a_layout_difference() {
+    // An automatic slot id is a positional fact of the declaration list: reordering the
+    // traits and rewriting the `getslot` operand keeps the *named* member the same, but the
+    // declared ids move, so the layout change itself must be reported (and rendered).
+    let make = |first: &str, second: &str, slot: u8| {
+        single_class_abc("Example", 0, &[], 0, 2, vec![], |abc| {
+            abc.bodies[3].traits = vec![slot_trait(abc, first, 0), slot_trait(abc, second, 0)];
+            // newactivation; pushscope; getscopeobject 0; getslot <slot>; returnvalue
+            abc.bodies[3].code = vec![0x57, 0x30, 0x65, 0x00, 0x6c, slot, 0x48];
+        })
+    };
+    let old = abc_swf(0, "main", &make("Alpha", "Beta", 1));
+    let new = abc_swf(0, "main", &make("Beta", "Alpha", 2));
+
+    // Default Auto renders the `.as` view; the layout change must still count.
+    let auto = diff_swfs(&old, &new, &scripts()).unwrap();
+    assert!(auto.is_complete(), "{auto:#?}");
+    assert!(auto.has_differences(), "{auto:#?}");
+
+    let pcode = DiffOptions { script_mode: ScriptMode::Pcode, context_lines: 12, ..scripts() };
+    let report = diff_swfs(&old, &new, &pcode).unwrap();
+    assert!(report.is_complete(), "{report:#?}");
+    assert_eq!(report.summary.modified, 1, "{report:#?}");
+    assert_no_empty_hunks(&report);
+    let text = hunk_text(&report);
+    // The moved automatic ids are visible as layout, and the instruction itself resolves
+    // through the activation object to the same declared member on both sides.
+    assert!(
+        text.lines().any(|l| l.starts_with("- ") && l.contains("activation") && l.contains("[slot 1]")),
+        "old side must show the declared slot id: {text}"
+    );
+    assert!(
+        text.lines().any(|l| l.starts_with("+ ") && l.contains("activation") && l.contains("[slot 2]")),
+        "new side must show the declared slot id: {text}"
+    );
+    // Both getslot lines are identical, so the wider context is what brings them into the
+    // hunk; they must name Alpha rather than print the raw activation id.
+    let getslots: Vec<&str> = text.lines().filter(|l| l.contains("slot<")).collect();
+    assert!(!getslots.is_empty(), "the getslot must appear in context: {text}");
+    assert!(
+        getslots.iter().all(|l| l.contains("\"Alpha\"")),
+        "every getslot must resolve to Alpha: {text}"
+    );
+    assert!(
+        getslots.iter().all(|l| !l.contains("[slot 1]") && !l.contains("[slot 2]")),
+        "the getslot must not reprint the moved id: {text}"
+    );
+
+    let strict_report = diff_swfs(&old, &new, &DiffOptions { semantic_strict: true, ..scripts() }).unwrap();
+    assert_eq!(strict_report.summary.modified, 1, "{strict_report:#?}");
+    assert_no_empty_hunks(&strict_report);
+}
+
+#[test]
+fn activation_fixed_slot_operand_after_reorder_names_a_different_member() {
+    // The complementary case: the `getslot` operand stays 2 while the declaration order
+    // moves which member sits at slot 2, so the instruction really addresses another
+    // member. In the old order slot 2 is Beta; in the new order it is Alpha.
+    let make = |first: &str, second: &str| {
+        single_class_abc("Example", 0, &[], 0, 2, vec![], |abc| {
+            abc.bodies[3].traits = vec![slot_trait(abc, first, 0), slot_trait(abc, second, 0)];
+            abc.bodies[3].code = vec![0x57, 0x30, 0x65, 0x00, 0x6c, 0x02, 0x48];
+        })
+    };
+    let old = abc_swf(0, "main", &make("Alpha", "Beta"));
+    let new = abc_swf(0, "main", &make("Beta", "Alpha"));
+    let opts = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
+    let report = diff_swfs(&old, &new, &opts).unwrap();
+    assert_eq!(report.summary.modified, 1, "{report:#?}");
+    assert_no_empty_hunks(&report);
+    let text = hunk_text(&report);
+    assert!(
+        text.lines().any(|l| l.starts_with("- ") && l.contains("slot<") && l.contains("\"Beta\"")),
+        "old getslot 2 addressed Beta: {text}"
+    );
+    assert!(
+        text.lines().any(|l| l.starts_with("+ ") && l.contains("slot<") && l.contains("\"Alpha\"")),
+        "new getslot 2 addresses Alpha: {text}"
+    );
+}
+
+/// The old/new text of the `structure` field matching `needle`, for declarations whose
+/// layout moved but whose body text is identical on both sides.
+fn structure_field(report: &DiffReport, needle: &str) -> Option<(String, String)> {
+    for script in &report.scripts {
+        if let ScriptChange::Modified { structure, .. } | ScriptChange::Renamed { structure, .. } = &script.change {
+            for field in structure {
+                if field.field.contains(needle) {
+                    return Some((field.old.clone(), field.new.clone()));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn explicit_activation_slot_is_reserved_before_automatic_ones() {
+    // An explicit id is reserved first, so the automatic trait keeps id 1 in both
+    // declaration orders and `getslot 1` names the same member: no difference at all.
+    let make = |pinned_first: bool| {
+        single_class_abc("Example", 0, &[], 0, 2, vec![], |abc| {
+            let pinned = slot_trait(abc, "Pinned", 5);
+            let auto = slot_trait(abc, "Auto", 0);
+            abc.bodies[3].traits = if pinned_first { vec![pinned, auto] } else { vec![auto, pinned] };
+            abc.bodies[3].code = vec![0x57, 0x30, 0x65, 0x00, 0x6c, 0x01, 0x48];
+        })
+    };
+    let old = abc_swf(0, "main", &make(true));
+    let new = abc_swf(0, "main", &make(false));
+    for opts in [scripts(), DiffOptions { semantic_strict: true, ..scripts() }] {
+        let report = diff_swfs(&old, &new, &opts).unwrap();
+        assert!(!report.has_differences(), "{report:#?}");
+        assert_no_empty_hunks(&report);
+    }
+}
+
+#[test]
+fn class_static_auto_slot_renumber_is_a_layout_difference() {
+    // Same rule on the class-static side: `getlocal0` binds to the class trait list, whose
+    // automatic ids follow the static declaration order. The body is rewritten to keep
+    // naming the same member, so the difference is the declaration layout only.
+    let make = |first: &str, second: &str, slot: u8| {
+        single_class_abc("Example", 0, &[], 0, 2, vec![], |abc| {
+            let a = slot_trait(abc, first, 0);
+            let b = slot_trait(abc, second, 0);
+            abc.classes[0].traits.extend([a, b]);
+            // getlocal0; getslot <slot>; returnvalue
+            abc.bodies[1].code = vec![0xd0, 0x6c, slot, 0x48];
+        })
+    };
+    let old = abc_swf(0, "main", &make("Alpha", "Beta", 1));
+    let new = abc_swf(0, "main", &make("Beta", "Alpha", 2));
+    for opts in [scripts(), DiffOptions { semantic_strict: true, ..scripts() }] {
+        let report = diff_swfs(&old, &new, &opts).unwrap();
+        assert!(report.has_differences(), "{report:#?}");
+        // The class-static trait declarations carry their moved automatic ids.
+        let (old_decl, new_decl) = structure_field(&report, "Alpha").expect("Alpha declaration layout");
+        assert!(
+            old_decl.contains("declaration 0") || old_decl.contains("[slot 1]"),
+            "old declaration: {old_decl}"
+        );
+        assert!(
+            new_decl.contains("declaration 1") || new_decl.contains("[slot 2]"),
+            "new declaration: {new_decl}"
+        );
+        // A layout-only change need not produce a unit hunk; whatever it does produce must
+        // be real.
+        assert_no_empty_hunks(&report);
+    }
+}
+
+#[test]
+fn script_auto_slots_resolve_through_the_global_scope_chain() {
+    // `getglobalscope; pushscope; getscopeobject 0; getslot n` names the pushed global scope;
+    // script-level automatic ids follow the same declaration-order rule as the other owners.
+    let make = |first: &str, second: &str, slot: u8| {
+        single_class_abc("Example", 0, &[], 0, 2, vec![], |abc| {
+            let a = slot_trait(abc, first, 0);
+            let b = slot_trait(abc, second, 0);
+            abc.scripts[0].traits.extend([a, b]);
+            // getglobalscope; pushscope; getscopeobject 0; getslot <slot>; returnvalue
+            abc.bodies[0].code = vec![0x64, 0x30, 0x65, 0x00, 0x6c, slot, 0x48];
+        })
+    };
+    // The class trait itself takes automatic id 1 first: class=1, Alpha=2, Beta=3 (old);
+    // class=1, Beta=2, Alpha=3 (new), so Alpha moves 2 -> 3.
+    let old = abc_swf(0, "main", &make("Alpha", "Beta", 2));
+    let new = abc_swf(0, "main", &make("Beta", "Alpha", 3));
+    for opts in [scripts(), DiffOptions { semantic_strict: true, ..scripts() }] {
+        let report = diff_swfs(&old, &new, &opts).unwrap();
+        assert!(report.has_differences(), "{report:#?}");
+        let (old_decl, new_decl) = structure_field(&report, "Alpha").expect("Alpha declaration layout");
+        assert!(old_decl.contains("[slot 2]") || old_decl.contains("declaration 2"), "{old_decl}");
+        assert!(new_decl.contains("[slot 3]") || new_decl.contains("declaration 3"), "{new_decl}");
+        assert_no_empty_hunks(&report);
+    }
+
+    // The script body still resolves `getglobalscope` + `getscopeobject 0` to the pushed
+    // global scope: the instruction names the same declared member on both sides.
+    let pcode = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
+    let report = diff_swfs(&old, &new, &pcode).unwrap();
+    let text = hunk_text(&report);
+    if !text.is_empty() {
+        assert!(
+            text.lines().any(|l| l.contains("\"Alpha\"")),
+            "the global-scope getslot must resolve through the chain: {text}"
+        );
+    }
+}
+
+#[test]
+fn activation_function_binding_swap_is_reported() {
+    // Two activation `function` traits swap which body they bind to. The method graph is
+    // pinned by two `newfunction` instructions in fixed instruction order (their results
+    // are discarded), so only the binding swap can explain the difference; it must show up
+    // on the activation lines.
+    let make = |left_first: bool| {
+        single_class_abc("Example", 0, &[], 0, 2, vec![], |abc| {
+            let left = named_method(abc, "left", &[0x24, 0x01, 0x48]);
+            let right = named_method(abc, "right", &[0x24, 0x02, 0x48]);
+            // Fixed graph order: newfunction left; pop; newfunction right; pop; returnvoid.
+            abc.bodies[3].code = vec![0x40, left as u8, 0x29, 0x40, right as u8, 0x29, 0x47];
+            let (ping, pong) = if left_first { (left, right) } else { (right, left) };
+            abc.bodies[3].traits = vec![function_trait(abc, "ping", ping, 7), function_trait(abc, "pong", pong, 8)];
+        })
+    };
+    let old = abc_swf(0, "main", &make(true));
+    let new = abc_swf(0, "main", &make(false));
+    let opts = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
+    let report = diff_swfs(&old, &new, &opts).unwrap();
+    assert_eq!(report.summary.modified, 1, "{report:#?}");
+    assert_no_empty_hunks(&report);
+    let text = hunk_text(&report);
+    // The closure targets are pinned by the fixed `newfunction` order in the body
+    // (`left` is method#0, `right` is method#1), so the swap reads directly as ping/pong
+    // exchanging targets.
+    assert!(
+        text.lines().any(|l| l.starts_with("- ") && l.contains("\"ping\"") && l.contains("[target method#0]")),
+        "old ping must bind left (method#0): {text}"
+    );
+    assert!(
+        text.lines().any(|l| l.starts_with("+ ") && l.contains("\"ping\"") && l.contains("[target method#1]")),
+        "new ping must bind right (method#1): {text}"
+    );
+    assert!(
+        text.lines().any(|l| l.starts_with("- ") && l.contains("\"pong\"") && l.contains("[target method#1]")),
+        "old pong must bind right (method#1): {text}"
+    );
+    assert!(
+        text.lines().any(|l| l.starts_with("+ ") && l.contains("\"pong\"") && l.contains("[target method#0]")),
+        "new pong must bind left (method#0): {text}"
+    );
+}
+
+#[test]
+fn same_signature_callstatic_switch_is_reported() {
+    // Both callees carry the *same* method name and signature, so only their owning trait
+    // QNames (`left` / `right`) distinguish them. Switching the callstatic operand must
+    // therefore be resolved through the owner identity, never by signature alone.
+    let make = |call_left: bool| {
+        let mut abc = Abc::empty();
+        let pkg = pool::ns(&mut abc, ns_kind::PACKAGE, "demo");
+        let cls = pool::qname(&mut abc, pkg, "Example");
+        let caller_name = pool::qname(&mut abc, pkg, "caller");
+        let init = method(&mut abc, &[0x47]);
+        let cinit = method(&mut abc, &[0x47]);
+        let iinit = method(&mut abc, &[0x47]);
+        let left = named_method(&mut abc, "helper", &[0x24, 0x01, 0x48]);
+        let right = named_method(&mut abc, "helper", &[0x24, 0x02, 0x48]);
+        let target = if call_left { left } else { right };
+        let caller = method(&mut abc, &[0xd0, 0x44, target as u8, 0x00, 0x48]);
+        abc.methods[caller].name = pool::str_id(&mut abc, "caller");
+        abc.instances.push(Instance {
+            name: cls,
+            super_name: 0,
+            flags: 0,
+            protected_ns: 0,
+            interfaces: vec![],
+            iinit,
+            traits: vec![],
+        });
+        let left_name = pool::qname(&mut abc, pkg, "left");
+        let right_name = pool::qname(&mut abc, pkg, "right");
+        abc.classes.push(Class {
+            cinit,
+            traits: vec![
+                Trait {
+                    name: caller_name,
+                    attrs: 0,
+                    data: TraitData::Method { disp_id: 0, method: caller },
+                    metadata: vec![],
+                },
+                Trait {
+                    name: left_name,
+                    attrs: 0,
+                    data: TraitData::Method { disp_id: 0, method: left },
+                    metadata: vec![],
+                },
+                Trait {
+                    name: right_name,
+                    attrs: 0,
+                    data: TraitData::Method { disp_id: 0, method: right },
+                    metadata: vec![],
+                },
+            ],
+        });
+        abc.scripts.push(Script {
+            init,
+            traits: vec![Trait {
+                name: cls,
+                attrs: 0,
+                data: TraitData::Class { slot_id: 0, class: 0 },
+                metadata: vec![],
+            }],
+        });
+        abc_swf(0, "main", &abc)
+    };
+    let old = make(true);
+    let new = make(false);
+    for opts in [
+        DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() },
+        DiffOptions { semantic_strict: true, ..scripts() },
+    ] {
+        let report = diff_swfs(&old, &new, &opts).unwrap();
+        assert_eq!(report.summary.modified, 1, "{report:#?}");
+        assert_no_empty_hunks(&report);
+        let text = hunk_text(&report);
+        // The owner QNames are what tell the two same-signature callees apart.
+        assert!(
+            text.lines().any(|l| l.starts_with("- ") && l.contains("callstatic") && l.contains("\"left\"")),
+            "old callee must name its owning trait: {text}"
+        );
+        assert!(
+            text.lines().any(|l| l.starts_with("+ ") && l.contains("callstatic") && l.contains("\"right\"")),
+            "new callee must name its owning trait: {text}"
+        );
+    }
+}
+
+#[test]
+fn constant_pool_reordering_is_clean_and_changed_views_never_emit_empty_hunks() {
+    // Pool order is not program identity: only the resolved value is compared. A reorder
+    // alone must be silent in every mode, and a genuine value change must render hunks.
+    let make = |first: &str, second: &str, value: &str| {
+        single_class_abc("Example", 0, &[], 0, 2, vec![], |abc| {
+            let a = pool::str_id(abc, first);
+            let b = pool::str_id(abc, second);
+            let target = if value == first { a } else { b };
+            // pushstring <target>; pop; returnvalue
+            abc.bodies[3].code = vec![0x2c, target as u8, 0x29, 0x48];
+        })
+    };
+    let old = abc_swf(0, "main", &make("alpha", "beta", "beta"));
+    let reordered = abc_swf(0, "main", &make("beta", "alpha", "beta"));
+    for opts in [
+        scripts(),
+        DiffOptions { semantic_strict: true, ..scripts() },
+        DiffOptions { strict: true, ..scripts() },
+        DiffOptions { show_cosmetic: true, ..scripts() },
+    ] {
+        let report = diff_swfs(&old, &reordered, &opts).unwrap();
+        assert!(report.is_complete(), "{report:#?}");
+        assert!(!report.has_differences(), "{report:#?}");
+        assert_no_empty_hunks(&report);
+    }
+
+    // `gamma` replaces `beta` while both strings keep their reordered positions.
+    let changed = abc_swf(0, "main", &make("beta", "gamma", "gamma"));
+    for opts in [
+        scripts(),
+        DiffOptions { semantic_strict: true, ..scripts() },
+        DiffOptions { strict: true, ..scripts() },
+    ] {
+        let report = diff_swfs(&old, &changed, &opts).unwrap();
+        assert!(report.has_differences(), "{report:#?}");
+        assert_no_empty_hunks(&report);
+    }
+}
+
+#[test]
+fn jump_into_instruction_middle_keeps_the_method_graph_visible() {
+    // `iftrue` into the middle of `pushbyte` forces the recovery disassembler. Identical
+    // damaged bodies must stay stable (no duplicate/overlapping graph entries), and a
+    // boundary vs mid-instruction target must render as a real difference.
+    let make = |target: i32| {
+        let mut code = vec![0x11];
+        code.push((target & 0xff) as u8);
+        code.extend([((target >> 8) & 0xff) as u8, ((target >> 16) & 0xff) as u8]);
+        // 4: pushbyte 1 (two bytes); 6: returnvoid. Target 5 is inside the pushbyte.
+        code.extend([0x24, 0x01, 0x47]);
+        single_class_abc("Example", 0, &code, 0, 2, vec![], |_| {})
+    };
+    let mid = abc_swf(0, "main", &make(1));
+    let boundary = abc_swf(0, "main", &make(0));
+
+    // The damaged body diffs against itself without panicking or reporting a phantom change.
+    let same = diff_swfs(&mid, &mid, &scripts()).unwrap();
+    assert!(same.is_complete(), "{same:#?}");
+    assert!(!same.has_differences(), "{same:#?}");
+
+    let opts = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
+    let report = diff_swfs(&boundary, &mid, &opts).unwrap();
+    assert_eq!(report.summary.modified, 1, "{report:#?}");
+    let mut text = Vec::new();
+    write_unified(&report, &mut text).unwrap();
+    let text = String::from_utf8(text).unwrap();
+    assert!(
+        text.contains("invalid-ofs0005") || text.contains("undecoded bytecode"),
+        "mid-instruction target must stay visible: {text}"
+    );
+    assert_no_empty_hunks(&report);
+}
+
+#[test]
+fn out_of_bounds_string_operands_compare_by_index_and_value() {
+    // `pushstring <idx>` past the end of the string pool must keep its index visible: two
+    // identical dangling indices are the same program, distinct ones are different, and a
+    // valid operand vs an out-of-bounds one differs by value, not by "both unreadable".
+    //
+    // The operand is a u30, so the dangling ids stay below 0x80 to remain single-byte
+    // encodings; the fixture registers only a handful of strings, well under 40.
+    let make = |operand: Option<&str>, dangling: u8| {
+        single_class_abc("Example", 0, &[], 0, 2, vec![], |abc| {
+            let op = match operand {
+                Some(text) => pool::str_id(abc, text) as u8,
+                None => dangling,
+            };
+            // pushstring <op>; returnvalue
+            abc.bodies[3].code = vec![0x2c, op, 0x48];
+        })
+    };
+    let valid = abc_swf(0, "main", &make(Some("present"), 0));
+    let oob_40 = abc_swf(0, "main", &make(None, 40));
+    let oob_41 = abc_swf(0, "main", &make(None, 41));
+
+    // Sanity: the fixture string lands inside the pool and the dangling ids stay outside it.
+    let registered = {
+        let mut abc = Abc::empty();
+        for s in ["demo", "run", "Example", "present"] {
+            pool::str_id(&mut abc, s);
+        }
+        pool::str_id(&mut abc, "present")
+    };
+    assert!(registered > 0 && registered < 40, "fixture pool index {registered}");
+
+    let opts = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
+    let report = diff_swfs(&valid, &oob_40, &opts).unwrap();
+    assert_eq!(report.summary.modified, 1, "{report:#?}");
+    assert_no_empty_hunks(&report);
+    let text = hunk_text(&report);
+    assert!(text.contains("\"present\""), "{text}");
+    assert!(text.contains("UnknownString(40)"), "{text}");
+
+    // Two identical out-of-bounds operands are the same program, not a difference.
+    let same = diff_swfs(&oob_40, &oob_40, &opts).unwrap();
+    assert!(!same.has_differences(), "{same:#?}");
+
+    // And a different dangling index is a different program.
+    let moved = diff_swfs(&oob_40, &oob_41, &opts).unwrap();
+    assert_eq!(moved.summary.modified, 1, "{moved:#?}");
+    assert_no_empty_hunks(&moved);
+    let moved_text = hunk_text(&moved);
+    assert!(moved_text.contains("UnknownString(40)") && moved_text.contains("UnknownString(41)"), "{moved_text}");
+}
+
+#[test]
+fn activation_state_is_scoped_to_its_own_abc_tag() {
+    // A tag's activation object and scope chain must not leak into a sibling DoABC2 tag:
+    // changing only tag A leaves tag B's unresolved `getslot 1` untouched.
+    let make = |a_traits: bool| {
+        let tag_a = abc_tag(
+            0,
+            "a",
+            &single_class_abc("ExampleA", 0, &[0x47], 0, 2, vec![], |abc| {
+                if a_traits {
+                    abc.bodies[3].traits = vec![slot_trait(abc, "Alpha", 0)];
+                    abc.bodies[3].code = vec![0x57, 0x30, 0x65, 0x00, 0x6c, 0x01, 0x48];
+                }
+            }),
+        );
+        let tag_b = abc_tag(
+            0,
+            "b",
+            &single_class_abc("ExampleB", 0, &[], 0, 2, vec![], |abc| {
+                // getglobalscope; getslot 1; returnvalue: no script slot maps to 1.
+                abc.bodies[3].code = vec![0x64, 0x6c, 0x01, 0x48];
+            }),
+        );
+        swf(vec![tag_a, tag_b])
+    };
+    let old = make(true);
+    let new = make(false);
+    let opts = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
+    let report = diff_swfs(&old, &new, &opts).unwrap();
+    assert!(report.is_complete(), "{report:#?}");
+    assert_eq!(report.summary.modified, 1, "{report:#?}");
+    let keys: Vec<&str> = report.scripts.iter().map(|s| s.key.as_str()).collect();
+    assert!(keys.iter().any(|k| k.contains("ExampleA")), "{keys:?}");
+    assert!(!keys.iter().any(|k| k.contains("ExampleB")), "sibling tag must stay clean: {keys:?}");
+    assert_no_empty_hunks(&report);
+
+    // The pairwise diff is symmetric and still sees exactly one changed tag.
+    let reverse = diff_swfs(&new, &old, &opts).unwrap();
+    assert_eq!(reverse.summary.modified, 1, "{reverse:#?}");
+}
+
+#[test]
+fn deep_nested_define_sprite_reports_incomplete() {
+    let make_nested_sprite_swf = |depth: u16| {
+        let mut inner = Tag::new(code::SHOW_FRAME, vec![]);
+        for id in (1..=depth).rev() {
+            let mut body = id.to_le_bytes().to_vec();
+            body.extend(1u16.to_le_bytes());
+            let mut w = lumen::io::Writer::new();
+            inner.write(&mut w);
+            Tag::new(code::END, vec![]).write(&mut w);
+            body.extend(w.data);
+            inner = Tag::new(code::DEFINE_SPRITE, body);
+        }
+        swf(vec![inner])
+    };
+    let old = make_nested_sprite_swf(18);
+    let new = make_nested_sprite_swf(18);
+    let report = diff_swfs(&old, &new, &scripts()).unwrap();
+    assert!(!report.is_complete(), "{report:#?}");
+    assert!(
+        report
+            .incomplete
+            .iter()
+            .any(|i| i.reason.contains("DefineSprite")),
+        "{report:#?}"
+    );
 }

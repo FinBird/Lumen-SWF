@@ -2,7 +2,8 @@ use std::borrow::Cow;
 use std::io::{self, Write};
 
 use super::{
-    AssetChange, CodeViewKind, DiffLine, DiffReport, FallbackReason, FieldChange, ScriptChange, ScriptLanguage, SemanticVerdict, TextHunk,
+    AbcMetaChange, AssetChange, BindingChange, BindingKind, CodeViewKind, DiffLine, DiffReport, FallbackReason, FieldChange, ScriptChange,
+    ScriptLanguage, SemanticVerdict, TextHunk,
 };
 
 pub(super) fn format_stat(report: &DiffReport, out: &mut dyn Write) -> io::Result<()> {
@@ -23,6 +24,56 @@ pub(super) fn format_unified(report: &DiffReport, out: &mut dyn Write) -> io::Re
     if !report.header.is_empty() {
         writeln!(out, "\n[header]")?;
         write_fields(&report.header, out)?;
+    }
+    if !report.swf.is_empty() {
+        writeln!(out, "\n[swf]")?;
+        write_fields(&report.swf, out)?;
+    }
+    if !report.bindings.is_empty() {
+        writeln!(out, "\n[bindings]")?;
+    }
+    for binding in &report.bindings {
+        let kind = match binding.kind {
+            BindingKind::DocumentClass => "docclass",
+            BindingKind::SymbolClass => "symbol",
+            BindingKind::ExportAsset => "export",
+        };
+        let name = plain(&binding.name);
+        match &binding.change {
+            BindingChange::Added { target } => {
+                writeln!(out, "+ {kind} {name} -> {}", plain(target))?;
+            }
+            BindingChange::Removed { target } => {
+                writeln!(out, "- {kind} {name} -> {}", plain(target))?;
+            }
+            BindingChange::Modified { old_target, new_target } => {
+                writeln!(out, "~ {kind} {name}: {} -> {}", plain(old_target), plain(new_target))?;
+            }
+        }
+    }
+    if !report.abc.is_empty() {
+        writeln!(out, "\n[abc]")?;
+    }
+    for abc in &report.abc {
+        let loc = plain(&abc.location);
+        match &abc.change {
+            AbcMetaChange::Added { details } => {
+                writeln!(out, "+ abc {loc}")?;
+                for field in details {
+                    writeln!(out, "+ {}: {}", plain(&field.field), plain(&field.new))?;
+                }
+            }
+            AbcMetaChange::Removed { details } => {
+                writeln!(out, "- abc {loc}")?;
+                for field in details {
+                    writeln!(out, "- {}: {}", plain(&field.field), plain(&field.old))?;
+                }
+            }
+            AbcMetaChange::Modified { details } => {
+                writeln!(out, "~ abc {loc}")?;
+                write_fields(details, out)?;
+            }
+        }
     }
     if !report.assets.is_empty() {
         writeln!(out, "\n[assets]")?;

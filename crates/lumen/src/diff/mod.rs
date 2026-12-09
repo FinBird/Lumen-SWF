@@ -7,6 +7,7 @@ mod match_;
 mod pcode_norm;
 mod render;
 mod script;
+mod swf_meta;
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -22,6 +23,9 @@ use crate::{Result, Swf};
 #[serde(rename_all = "camelCase")]
 pub enum DiffKind {
     Header,
+    Swf,
+    Bindings,
+    Abc,
     Export(Kind),
 }
 
@@ -30,6 +34,12 @@ impl DiffKind {
         let s = s.trim();
         if s.eq_ignore_ascii_case("header") {
             Some(Self::Header)
+        } else if s.eq_ignore_ascii_case("swf") {
+            Some(Self::Swf)
+        } else if s.eq_ignore_ascii_case("bindings") {
+            Some(Self::Bindings)
+        } else if s.eq_ignore_ascii_case("abc") {
+            Some(Self::Abc)
         } else {
             Kind::parse(s).map(Self::Export)
         }
@@ -61,6 +71,8 @@ pub struct DiffOptions {
     pub deobfuscate: bool,
     /// Disable register, jump-offset, and debug-instruction normalization.
     pub strict: bool,
+    /// Disable heuristic AST equivalence pruning for script diffs.
+    pub semantic_strict: bool,
     /// Retain AST-equivalent cosmetic diffs and pure character-ID shifts.
     pub show_cosmetic: bool,
     /// Fuzzy rename threshold in basis points (`0..=10_000`, e.g. `7500` = 75.00%).
@@ -79,6 +91,7 @@ impl Default for DiffOptions {
             script_mode: ScriptMode::Auto,
             deobfuscate: false,
             strict: false,
+            semantic_strict: false,
             show_cosmetic: false,
             rename_threshold_bps: 7500,
             filter: None,
@@ -87,9 +100,9 @@ impl Default for DiffOptions {
     }
 }
 
-/// Primary entry point: compares two parsed SWFs using an internal big-stack scope.
+/// Primary entry point: compares two parsed SWFs.
 pub fn diff_swfs(old: &Swf, new: &Swf, opts: &DiffOptions) -> Result<DiffReport> {
-    crate::abc::decomp::with_big_stack(|| compare(old, new, opts, false))
+    compare(old, new, opts, false)
 }
 
 /// Pool-backed entry point for parallel multi-core inspection (reusable by CLI and desktop).
@@ -104,16 +117,33 @@ fn compare(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool) -> Result<D
     let mut report = DiffReport {
         summary: DiffSummary::default(),
         header: Vec::new(),
+        swf: Vec::new(),
+        bindings: Vec::new(),
+        abc: Vec::new(),
         assets: Vec::new(),
         scripts: Vec::new(),
         warnings: Vec::new(),
         incomplete: Vec::new(),
     };
-    index::diff_assets(old, new, opts, &mut report);
+    let id_map = index::diff_assets(old, new, opts, parallel, &mut report);
+    if includes(opts, DiffKind::Swf) {
+        swf_meta::diff_swf_meta(old, new, opts, &mut report);
+    }
+    if includes(opts, DiffKind::Bindings) {
+        swf_meta::diff_bindings(old, new, &id_map, opts, &mut report);
+    }
+    if includes(opts, DiffKind::Abc) {
+        swf_meta::diff_abc_meta(old, new, opts, &mut report);
+    }
     if includes(opts, DiffKind::Export(Kind::Scripts)) {
-        script::diff_scripts(old, new, opts, parallel, &mut report);
+        script::diff_scripts(old, new, &id_map, opts, parallel, &mut report);
     }
     report.header.sort_by(|a, b| a.field.cmp(&b.field));
+    report.swf.sort_by(|a, b| a.field.cmp(&b.field));
+    report
+        .bindings
+        .sort_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
+    report.abc.sort_by(|a, b| a.location.cmp(&b.location));
     report.assets.sort_by(|a, b| (a.kind, &a.key).cmp(&(b.kind, &b.key)));
     report
         .scripts
@@ -176,6 +206,9 @@ pub fn write_stat(report: &DiffReport, out: &mut dyn Write) -> std::io::Result<(
 pub struct DiffReport {
     pub summary: DiffSummary,
     pub header: Vec<FieldChange>,
+    pub swf: Vec<FieldChange>,
+    pub bindings: Vec<BindingDiff>,
+    pub abc: Vec<AbcMetaDiff>,
     pub assets: Vec<AssetDiff>,
     pub scripts: Vec<ScriptDiff>,
     pub warnings: Vec<String>,
@@ -189,6 +222,9 @@ pub struct DiffReport {
 impl DiffReport {
     pub fn has_differences(&self) -> bool {
         !self.header.is_empty()
+            || !self.swf.is_empty()
+            || !self.bindings.is_empty()
+            || !self.abc.is_empty()
             || !self.assets.is_empty()
             || !self.scripts.is_empty()
             || self.incomplete.iter().any(|i| i.raw_bytes_differ != Some(false))
@@ -219,6 +255,43 @@ pub struct FieldChange {
     pub field: String,
     pub old: String,
     pub new: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BindingKind {
+    DocumentClass,
+    SymbolClass,
+    ExportAsset,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BindingDiff {
+    pub kind: BindingKind,
+    pub name: String,
+    pub change: BindingChange,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub enum BindingChange {
+    Added { target: String },
+    Removed { target: String },
+    Modified { old_target: String, new_target: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AbcMetaDiff {
+    pub location: String,
+    pub change: AbcMetaChange,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub enum AbcMetaChange {
+    Added { details: Vec<FieldChange> },
+    Removed { details: Vec<FieldChange> },
+    Modified { details: Vec<FieldChange> },
 }
 
 /// Binary, media, font, shape, or text asset diff.

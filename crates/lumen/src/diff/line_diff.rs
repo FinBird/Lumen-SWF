@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use super::{DiffLine, TextHunk};
 
 #[derive(Clone, Copy)]
@@ -7,23 +9,61 @@ enum Edit {
     Insert,
 }
 
-// The trace stores one entry per reachable diagonal. Cap it at about 16 MiB on 64-bit hosts.
+// The trace stores one entry per reachable diagonal. Cap it at about 8.4 MiB (`u32` flat trace).
 const MAX_DISTANCE: usize = 2048;
 
-fn before(layer: &[usize], diagonal: usize) -> bool {
+#[inline]
+fn before(layer: &[u32], diagonal: usize) -> bool {
     diagonal == 0 || (diagonal < layer.len() && layer[diagonal - 1] < layer[diagonal])
 }
 
-fn myers(old: &[String], new: &[String]) -> Option<Vec<Edit>> {
-    let mut trace: Vec<Vec<usize>> = Vec::new();
-    for distance in 0..=old.len().saturating_add(new.len()).min(MAX_DISTANCE) {
-        let mut layer = Vec::with_capacity(distance + 1);
+#[inline]
+fn layer_offset(d: usize) -> usize {
+    d * (d + 1) / 2
+}
+
+fn intern_lines(old: &[String], new: &[String]) -> (Vec<u32>, Vec<u32>) {
+    let mut ids: HashMap<&str, u32> = HashMap::with_capacity(old.len() + new.len());
+    let mut next_id = 0u32;
+    let old_ids = intern_slice(old, &mut ids, &mut next_id);
+    let new_ids = intern_slice(new, &mut ids, &mut next_id);
+    (old_ids, new_ids)
+}
+
+fn intern_slice<'s>(
+    lines: &'s [String],
+    ids: &mut HashMap<&'s str, u32>,
+    next_id: &mut u32,
+) -> Vec<u32> {
+    lines
+        .iter()
+        .map(|s| {
+            let s = s.as_str();
+            if let Some(&id) = ids.get(s) {
+                id
+            } else {
+                let id = *next_id;
+                *next_id += 1;
+                ids.insert(s, id);
+                id
+            }
+        })
+        .collect()
+}
+
+fn myers(old: &[u32], new: &[u32]) -> Option<Vec<Edit>> {
+    let max_d = old.len().saturating_add(new.len()).min(MAX_DISTANCE);
+    let mut trace: Vec<u32> = Vec::with_capacity(layer_offset(max_d.min(64) + 1));
+    for distance in 0..=max_d {
+        let prev_start = if distance == 0 { 0 } else { layer_offset(distance - 1) };
+        let prev_len = distance;
         for diagonal in 0..=distance {
-            let mut x = if let Some(prev) = trace.last() {
+            let mut x = if distance > 0 {
+                let prev = &trace[prev_start..prev_start + prev_len];
                 if before(prev, diagonal) {
-                    prev[diagonal]
+                    prev[diagonal] as usize
                 } else {
-                    prev[diagonal - 1] + 1
+                    prev[diagonal - 1] as usize + 1
                 }
             } else {
                 0
@@ -36,10 +76,12 @@ fn myers(old: &[String], new: &[String]) -> Option<Vec<Edit>> {
             if x == old.len() && y == new.len() {
                 let mut edits = Vec::with_capacity(old.len() + new.len());
                 let mut diagonal = diagonal;
-                for (d, prev) in trace.iter().enumerate().rev() {
+                for d in (0..distance).rev() {
+                    let p_start = layer_offset(d);
+                    let prev = &trace[p_start..p_start + d + 1];
                     let insert = before(prev, diagonal);
                     let prev_diagonal = if insert { diagonal } else { diagonal - 1 };
-                    let prev_x = prev[prev_diagonal];
+                    let prev_x = prev[prev_diagonal] as usize;
                     let prev_y = prev_x + d - 2 * prev_diagonal;
                     while x > prev_x && y > prev_y {
                         edits.push(Edit::Equal);
@@ -53,9 +95,8 @@ fn myers(old: &[String], new: &[String]) -> Option<Vec<Edit>> {
                 edits.reverse();
                 return Some(edits);
             }
-            layer.push(x);
+            trace.push(x as u32);
         }
-        trace.push(layer);
     }
     None
 }
@@ -77,16 +118,19 @@ pub(super) fn diff_lines(old: &[String], new: &[String], context_lines: usize, h
         (vec![Edit::Insert; new_middle.len()], header_note)
     } else if new_middle.is_empty() {
         (vec![Edit::Delete; old_middle.len()], header_note)
-    } else if let Some(edits) = myers(old_middle, new_middle) {
-        (edits, header_note)
     } else {
-        let mut edits = vec![Edit::Delete; old_middle.len()];
-        edits.extend(std::iter::repeat_n(Edit::Insert, new_middle.len()));
-        let note = "edit distance limit reached";
-        (
-            edits,
-            Some(header_note.map_or_else(|| note.to_owned(), |header| format!("{header} ({note})"))),
-        )
+        let (old_ids, new_ids) = intern_lines(old_middle, new_middle);
+        if let Some(edits) = myers(&old_ids, &new_ids) {
+            (edits, header_note)
+        } else {
+            let mut edits = vec![Edit::Delete; old_middle.len()];
+            edits.extend(std::iter::repeat_n(Edit::Insert, new_middle.len()));
+            let note = "edit distance limit reached";
+            (
+                edits,
+                Some(header_note.map_or_else(|| note.to_owned(), |header| format!("{header} ({note})"))),
+            )
+        }
     };
 
     let before = prefix.min(context_lines);
@@ -199,7 +243,8 @@ mod tests {
                         lcs[i + 1][j + 1] = if x == y { lcs[i][j] + 1 } else { lcs[i][j + 1].max(lcs[i + 1][j]) };
                     }
                 }
-                let edits = myers(&old, &new).unwrap();
+                let (old_ids, new_ids) = intern_lines(&old, &new);
+                let edits = myers(&old_ids, &new_ids).unwrap();
                 let (mut i, mut j, mut equal) = (0, 0, 0);
                 for edit in edits {
                     match edit {

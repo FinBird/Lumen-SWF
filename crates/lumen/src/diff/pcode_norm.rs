@@ -7,520 +7,313 @@
 //! Damaged bytecode is kept visible instead of silently normalizing to `nop`.
 
 mod avm1;
+mod body;
+mod events;
+mod method_identity;
+mod slots;
+
+use std::borrow::Cow;
+use std::sync::OnceLock;
+use events::StringRef;
+pub(super) use body::{encode_body, render_body};
+pub(super) use events::CanonEncoder;
+
+pub(super) use slots::{declared_slot, effective_slots, SlotDispResolver};
 
 pub(super) use avm1::format_as2_pcode;
 
-use std::collections::{BTreeMap, BTreeSet};
 
-use crate::abc::names::ecma_number;
-use crate::abc::opcodes::{self, disassemble_checked, Dialect, Instruction, Operand};
+use rustc_hash::FxHashMap;
+
+use crate::abc::names::NameCache;
+use method_identity::MethodIdentities;
+use crate::abc::opcodes::{
+    decode_instruction_at_in, disassemble_checked_raw, target_i64, Dialect, DisasmItem, Disassembly,
+    Instruction, Operand,
+};
 use crate::abc::{Abc, MethodBody};
-use crate::action::{Action, ActionList, Op, Value};
+use crate::action::{ActionList, Op, Value};
 
-// ---------------------------------------------------------------------------
-// AS3
-// ---------------------------------------------------------------------------
+const CANON_NAN64: u64 = 0x7ff8_0000_0000_0000;
+const CANON_NAN32: u32 = 0x7fc0_0000;
 
-#[derive(Default)]
-struct Labels {
-    aliases: BTreeMap<usize, usize>,
-    by_offset: BTreeMap<usize, usize>,
+fn hash_tag_str(tag: u8, value: &str) -> u128 {
+    let mut bytes = Vec::with_capacity(value.len() + 10);
+    CanonEncoder::new(&mut bytes, tag).text(value);
+    crate::digest::short(&bytes)
 }
 
-impl Labels {
-    fn of(body: &MethodBody, code: &[Instruction], displayed: &[&Instruction]) -> Self {
-        let end = body.code.len();
-        let addresses: BTreeSet<_> = code.iter().map(|i| i.offset).chain([end]).collect();
-        let targets = code
-            .iter()
-            .flat_map(Instruction::targets)
-            .chain(body.exceptions.iter().flat_map(|e| [e.start, e.end, e.target]));
-        let aliases: BTreeMap<_, _> = targets
-            .filter(|addr| addresses.contains(addr))
-            .map(|addr| {
-                let i = displayed.partition_point(|ins| ins.offset < addr);
-                (addr, displayed.get(i).map_or(end, |ins| ins.offset))
-            })
-            .collect();
-        let distinct: BTreeSet<_> = aliases.values().copied().collect();
-        let by_offset = distinct.into_iter().enumerate().map(|(id, offset)| (offset, id)).collect();
-        Self { aliases, by_offset }
+fn hash_tag_i64(tag: u8, value: i64) -> u128 {
+    let mut bytes = [0; 10];
+    bytes[..2].copy_from_slice(&[1, tag]);
+    bytes[2..].copy_from_slice(&value.to_le_bytes());
+    crate::digest::short(&bytes)
+}
+
+fn hash_tag_u32(tag: u8, value: u32) -> u128 {
+    let mut bytes = [0; 6];
+    bytes[..2].copy_from_slice(&[1, tag]);
+    bytes[2..].copy_from_slice(&value.to_le_bytes());
+    crate::digest::short(&bytes)
+}
+
+fn hash_double_bits(tag: u8, n: f64, preserve_nan_bits: bool) -> u128 {
+    let bits = if n.is_nan() && !preserve_nan_bits { CANON_NAN64 } else { n.to_bits() };
+    hash_tag_i64(tag, bits as i64)
+}
+
+fn hash_float_bits(tag: u8, n: f32, preserve_nan_bits: bool) -> u128 {
+    let bits = if n.is_nan() && !preserve_nan_bits { CANON_NAN32 } else { n.to_bits() };
+    hash_tag_u32(tag, bits)
+}
+
+/// Shared name and member caches for the two AVM2 comparison modes.
+pub(super) struct AbcFastPools {
+    pub raw_names: NameCache,
+    pub norm_names: NameCache,
+    pub norm_resolver: SlotDispResolver,
+    multinames: [Vec<OnceLock<String>>; 2],
+    method_identities: OnceLock<MethodIdentities>,
+}
+
+impl AbcFastPools {
+    pub(super) fn new(abc: &Abc) -> Self {
+        let raw_names = abc.build_name_cache(false);
+        let norm_names = abc.build_name_cache(true);
+        let norm_resolver = SlotDispResolver::new(abc, &norm_names, true);
+        let multinames = std::array::from_fn(|_| (0..abc.constants.multinames.len()).map(|_| OnceLock::new()).collect());
+        Self { raw_names, norm_names, norm_resolver, multinames, method_identities: OnceLock::new() }
     }
 
-    fn target(&self, offset: usize) -> String {
-        self.aliases.get(&offset).map_or_else(
-            || format!("invalid-ofs{offset:04x}"),
-            |actual| format!("L{}", self.by_offset[actual]),
-        )
-    }
-}
-
-struct Norm {
-    labels: Labels,
-    temporaries: BTreeMap<i64, usize>,
-    methods: BTreeMap<usize, usize>,
-    parameters: i64,
-    implicit: Option<&'static str>,
-}
-
-impl Norm {
-    fn new(abc: &Abc, body: &MethodBody, labels: Labels) -> Self {
-        use crate::abc::method_flags::{NEED_ARGUMENTS, NEED_REST};
-        let method = abc.methods.get(body.method);
-        let parameters = method.map_or(0, |m| m.param_types.len()) as i64;
-        let implicit = method.and_then(|m| {
-            if m.flags & NEED_ARGUMENTS != 0 {
-                Some("arguments")
-            } else if m.flags & NEED_REST != 0 {
-                Some("rest")
-            } else {
-                None
-            }
-        });
-        Self {
-            labels,
-            temporaries: BTreeMap::new(),
-            methods: BTreeMap::new(),
-            parameters,
-            implicit,
+    fn multiname<'a>(&'a self, abc: &Abc, idx: usize, strict: bool) -> Cow<'a, str> {
+        let names = if strict { &self.raw_names } else { &self.norm_names };
+        if let Some(value) = self.multinames[usize::from(strict)].get(idx) {
+            Cow::Borrowed(value.get_or_init(|| names.multiname(abc, idx, !strict)))
+        } else {
+            Cow::Owned(names.multiname(abc, idx, !strict))
         }
     }
 
-    fn reg(&mut self, raw: i64) -> String {
-        if raw == 0 {
-            return "this".into();
-        }
-        if raw <= self.parameters {
-            return format!("p{raw}");
-        }
-        if let Some(name) = self.implicit.filter(|_| raw == self.parameters + 1) {
-            return name.into();
-        }
-        let next = self.temporaries.len();
-        format!("r{}", self.temporaries.entry(raw).or_insert(next))
+    fn static_method<'a>(&'a self, abc: &Abc, idx: usize) -> Cow<'a, str> {
+        let methods = self.method_identities.get_or_init(|| MethodIdentities::new(abc, &self.norm_names));
+        methods.get(idx).map_or_else(|| format!("missing-method#{idx}").into(), Cow::Borrowed)
     }
 }
 
-/// Whether the instruction is erased from normalized output: real `nop`s and the debug
-/// bookkeeping family (`debug`, `debugline`, `debugfile`, `bkptline`).
-fn erased_normalized(ins: &Instruction) -> bool {
-    matches!(ins.code, 0x02 | 0xef | 0xf0 | 0xf1 | 0xf2)
-}
-
-/// Name of a short local-register instruction in canonical (long) form, so that
-/// `getlocal1` and `getlocal 1` compare equal after normalization.
-fn canonical_name(ins: &Instruction) -> &'static str {
-    match ins.code {
-        0xd0..=0xd3 => "getlocal",
-        0xd4..=0xd7 => "setlocal",
-        _ => ins.name,
-    }
-}
-
-/// The implicit register operand of a short local instruction (`None` for others).
-fn short_local_reg(ins: &Instruction) -> Option<i64> {
-    match ins.code {
-        0xd0..=0xd3 => Some((ins.code - 0xd0) as i64),
-        0xd4..=0xd7 => Some((ins.code - 0xd4) as i64),
-        _ => None,
-    }
-}
-
-/// Exact text of a double constant: distinguishes -0.0 and keeps full precision via bits.
-fn double_text(n: &f64) -> String {
-    if *n == 0.0 && n.is_sign_negative() {
-        "-0.0".to_owned()
+pub(super) fn string_ref(abc: &Abc, idx: usize) -> StringRef<'_> {
+    if idx == 0 {
+        StringRef::Null
+    } else if let Some(s) = abc.constants.string(idx) {
+        StringRef::Value(s)
     } else {
-        ecma_number(*n)
+        StringRef::Missing(idx as u64)
     }
 }
 
-/// Exact text of a decimal128 constant, as raw hex bytes.
-fn decimal_text(bytes: &[u8; 16]) -> String {
-    format!("decimal({:02x?})", bytes)
+pub(super) fn string_text(abc: &Abc, idx: usize) -> String {
+    string_ref(abc, idx).to_string()
 }
 
-/// Normalized text of one AS3 instruction.
-fn instruction_norm(abc: &Abc, ins: &Instruction, norm: &mut Norm, strict: bool) -> String {
-    let c = &abc.constants;
-    let mut s = if strict { ins.name } else { canonical_name(ins) }.to_owned();
-    // Short local instructions carry their register implicitly; surface it as a normal
-    // operand so both encodings normalize to the same text.
-    let mut ops: Vec<(Operand, i64)> = ins.kinds.iter().copied().zip(ins.operands.iter().copied()).collect();
-    if !strict {
-        if let Some(reg) = short_local_reg(ins) {
-            ops = vec![(Operand::LocalRegIndex, reg)];
-        }
-    }
-    let mut i = 0;
-    while i < ops.len() {
-        let (kind, v) = ops[i];
-        if matches!(kind, Operand::OptCaseOffsets) {
-            // Case offsets follow the base offset operand; render them as a label list.
-            let cases = &ins.operands[i + 1..];
-            s.push_str(" [");
-            for (n, &v) in cases.iter().enumerate() {
-                if n > 0 {
-                    s.push_str(", ");
-                }
-                if strict {
-                    s.push_str(&format!("ofs{:04x}", (ins.offset as i64 + v) as usize));
-                } else {
-                    s.push_str(&norm.labels.target((ins.offset as i64 + v) as usize));
-                }
-            }
-            s.push(']');
-            break;
-        }
-        let idx = v as usize;
-        let text = match kind {
-            Operand::NamespaceIndex => {
-                if idx == 0 {
-                    "null".into()
-                } else {
-                    abc.ns_pcode(idx)
-                }
-            }
-            Operand::MultinameIndex => {
-                if idx == 0 {
-                    "null".into()
-                } else {
-                    abc.multiname_pcode(idx)
-                }
-            }
-            Operand::StringIndex => match c.strings.get(idx) {
-                Some(st) => format!("\"{}\"", crate::abc::names::escape_as(st)),
-                None => "null".into(),
-            },
-            Operand::IntIndex => {
-                if idx == 0 {
-                    "null".into()
-                } else {
-                    c.ints.get(idx).map_or_else(|| format!("Unknown({idx})"), |&n| n.to_string())
-                }
-            }
-            Operand::UintIndex => {
-                if idx == 0 {
-                    "null".into()
-                } else {
-                    c.uints.get(idx).map_or_else(|| format!("Unknown({idx})"), |&n| n.to_string())
-                }
-            }
-            Operand::DoubleIndex => {
-                if idx == 0 {
-                    "null".into()
-                } else {
-                    c.doubles.get(idx).map_or_else(|| format!("Unknown({idx})"), double_text)
-                }
-            }
-            Operand::FloatIndex => {
-                if idx == 0 {
-                    "null".into()
-                } else {
-                    c.floats.get(idx).map_or_else(
-                        || format!("Unknown({idx})"),
-                        |&n| {
-                            if n as f64 == 0.0 && (n as f64).is_sign_negative() {
-                                "-0.0f".to_owned()
-                            } else {
-                                format!("{}f", ecma_number(n as f64))
-                            }
-                        },
-                    )
-                }
-            }
-            Operand::DecimalIndex => c.decimals.get(idx).map_or_else(|| format!("Unknown({idx})"), decimal_text),
-            Operand::Float4Index => format!("float4({idx})"),
-            Operand::MethodIndex => {
-                if strict {
-                    format!("m{idx}")
-                } else if idx >= abc.methods.len() {
-                    format!("missing-method#{idx}")
-                } else {
-                    let next = norm.methods.len();
-                    format!("method#{}", norm.methods.entry(idx).or_insert(next))
-                }
-            }
-            Operand::ClassIndex => abc.instances.get(idx).map_or_else(
-                || format!("missing-class#{idx}"),
-                |class| {
-                    let name = abc.multiname_pcode(class.name);
-                    if strict {
-                        format!("c{idx} {name}")
-                    } else {
-                        name
-                    }
-                },
-            ),
-            Operand::ExceptionIndex => format!("exception({idx})"),
-            Operand::RegisterIndex | Operand::LocalRegIndex => {
-                if strict {
-                    format!("r{v}")
-                } else {
-                    norm.reg(v)
-                }
-            }
-            Operand::ScopeIndex => format!("scope{idx}"),
-            Operand::SlotIndex => format!("slot{idx}"),
-            Operand::Offset => {
-                // Branch targets: labels when normalized, raw byte offsets when strict.
-                let target = (ins.offset as i64 + ins.len as i64 + v) as usize;
-                if strict {
-                    format!("ofs{target:04x}")
-                } else {
-                    norm.labels.target(target)
-                }
-            }
-            Operand::CaseBaseoffset => {
-                let target = (ins.offset as i64 + v) as usize;
-                if strict {
-                    format!("ofs{target:04x}")
-                } else {
-                    norm.labels.target(target)
-                }
-            }
-            _ => v.to_string(),
-        };
-        s.push(' ');
-        s.push_str(&text);
-        i += 1;
-    }
-    s
-}
-
-/// Normalized p-code lines of one AS3 method body, or an empty list when the method has no
-/// body (`method_idx` out of range or trait-only method).
-pub(super) fn format_as3_method_pcode(abc: &Abc, method_idx: usize, strict: bool) -> Vec<String> {
-    let Some(body) = abc.body(method_idx) else {
-        return Vec::new();
-    };
+/// Use the linear decoder only if every in-body entry point hits an instruction boundary.
+/// All diff consumers use the same recovery path for ambiguous or damaged bytecode.
+pub(super) fn decode_body(abc: &Abc, body: &MethodBody) -> Disassembly {
     let dialect = Dialect::of(abc.major, abc.minor);
-    let handlers: Vec<usize> = body.exceptions.iter().map(|e| e.target).collect();
-    let (code, damaged) = disassemble_checked(&body.code, &handlers, dialect);
-    format_as3_body(abc, body, &code, damaged, strict)
+    let recover = || {
+        let handlers: Vec<_> = body.exceptions.iter().map(|e| e.target).collect();
+        disassemble_checked_raw(&body.code, &handlers, dialect)
+    };
+    let mut items = Vec::new();
+    let mut ops = Vec::new();
+    let mut offset = 0;
+    while offset < body.code.len() {
+        let Some((def, len)) = decode_instruction_at_in(&body.code, offset, dialect, &mut ops) else {
+            return recover();
+        };
+        items.push(DisasmItem::Decoded(Instruction {
+            offset, len, code: def.code, name: def.name, kinds: def.operands, operands: ops.clone(),
+        }));
+        offset += len;
+    }
+    let is_interior = |target: usize| {
+        target < body.code.len() && items.binary_search_by_key(&target, DisasmItem::offset).is_err()
+    };
+    let mut targets = items.iter().filter_map(DisasmItem::as_instruction).flat_map(|ins| {
+        (0..ins.operands.len()).filter_map(move |i| target_i64(ins, i).and_then(|t| usize::try_from(t).ok()))
+    });
+    if body.exceptions.iter().any(|e| is_interior(e.target)) || targets.any(is_interior) {
+        return recover();
+    }
+    Disassembly { items, has_failures: false }
 }
 
-/// Renders one method body from a pre-computed disassembly.
-fn format_as3_body(abc: &Abc, body: &MethodBody, code: &[Instruction], damaged: bool, strict: bool) -> Vec<String> {
-    let mut lines = Vec::new();
-    if strict {
-        lines.push(format!(
-            "body max_stack={} locals={} scope={}..{}",
-            body.max_stack, body.max_regs, body.init_scope_depth, body.max_scope_depth
-        ));
-    }
-    if damaged {
-        lines.push("; undecoded bytecode follows".to_owned());
-    }
-    // A decoded nop and a synthesized byte-fill from decoder recovery must remain distinct.
-    let undecoded = |ins: &Instruction| ins.code == opcodes::NOP && ins.len == 1 && body.code.get(ins.offset) != Some(&opcodes::NOP);
-    let displayed: Vec<_> = code
-        .iter()
-        .filter(|ins| strict || !erased_normalized(ins) || undecoded(ins))
-        .collect();
-    let labels = if strict {
-        Labels::default()
-    } else {
-        Labels::of(body, code, &displayed)
-    };
-    let mut norm = Norm::new(abc, body, labels);
-    for ins in displayed {
-        if let Some(id) = norm.labels.by_offset.get(&ins.offset) {
-            lines.push(format!("L{id}:"));
+pub(super) struct MethodIds {
+    root: usize,
+    closures: FxHashMap<usize, usize>,
+    next_id: usize,
+}
+
+impl MethodIds {
+    pub(super) fn new(root: usize) -> Self {
+        Self {
+            root,
+            closures: FxHashMap::default(),
+            next_id: 0,
         }
-        let text = if undecoded(ins) {
-            format!("Unknown(0x{:02x})", body.code.get(ins.offset).copied().unwrap_or_default())
+    }
+
+    pub(super) fn from_graph(iter: impl IntoIterator<Item = usize>) -> Self {
+        let mut iter = iter.into_iter();
+        let mut ids = Self::new(iter.next().unwrap_or(0));
+        for method in iter {
+            ids.closures.insert(method, ids.next_id);
+            ids.next_id += 1;
+        }
+        ids
+    }
+
+    pub(super) fn format_newfunction(&mut self, idx: usize, len: usize) -> String {
+        if idx >= len {
+            return format!("missing-method#{idx}");
+        }
+        if idx == self.root {
+            return "method#self".to_owned();
+        }
+        let id = if let Some(&existing) = self.closures.get(&idx) {
+            existing
         } else {
-            instruction_norm(abc, ins, &mut norm, strict)
+            let id = self.next_id;
+            self.next_id += 1;
+            self.closures.insert(idx, id);
+            id
         };
-        lines.push(if strict { format!("ofs{:04x} {text}", ins.offset) } else { text });
+        format!("method#{id}")
     }
-    if let Some(id) = norm.labels.by_offset.get(&body.code.len()) {
-        lines.push(format!("L{id}:"));
-    }
-    let target = |offset| {
-        if strict {
-            format!("ofs{offset:04x}")
-        } else {
-            norm.labels.target(offset)
-        }
-    };
-    let name = |index| {
-        if index == 0 {
-            "*".into()
-        } else {
-            abc.multiname_pcode(index)
-        }
-    };
-    for e in &body.exceptions {
-        lines.push(format!(
-            "catch {} {} from {} to {} in {}",
-            name(e.type_name),
-            name(e.var_name),
-            target(e.start),
-            target(e.end),
-            target(e.target)
-        ));
-    }
+}
+
+#[cfg(test)]
+fn format_as3_method_pcode(abc: &Abc, method_idx: usize, strict: bool) -> Vec<String> {
+    let Some(body) = abc.body(method_idx) else { return Vec::new(); };
+    let pools = AbcFastPools::new(abc);
+    let mut lines = Vec::new();
+    render_body(&mut lines, abc, &pools, body, &decode_body(abc, body), strict, &mut MethodIds::new(method_idx));
     lines
 }
-
-// ---------------------------------------------------------------------------
-// Fingerprints and similarity
-// ---------------------------------------------------------------------------
 
 /// Accumulates the opcode histogram and resolved constant set of exactly one AS3 method
 /// (no closure recursion: the caller's method graph drives traversal with a visited set),
 /// for fuzzy rename matching.
-pub(super) fn as3_method_fingerprint(
-    abc: &Abc,
-    method_idx: usize,
-    opcodes: &mut BTreeMap<String, usize>,
-    constants: &mut BTreeSet<String>,
-) {
-    let Some(body) = abc.body(method_idx) else {
-        return;
-    };
-    let dialect = Dialect::of(abc.major, abc.minor);
-    let handlers: Vec<usize> = body.exceptions.iter().map(|e| e.target).collect();
-    let (code, _) = disassemble_checked(&body.code, &handlers, dialect);
-    for ins in &code {
-        // Normalizable bookkeeping says nothing about program identity.
-        if erased_normalized(ins) {
-            continue;
-        }
-        *opcodes.entry(canonical_name(ins).to_owned()).or_insert(0) += 1;
-        for (kind, &v) in ins.kinds.iter().zip(&ins.operands) {
-            collect_constant(abc, *kind, v, constants);
-        }
+#[cfg(test)]
+fn as3_method_fingerprint(abc: &Abc, pools: &AbcFastPools, method_idx: usize, opcodes: &mut FxHashMap<u16, usize>, constants: &mut Vec<u128>) {
+    if let Some(body) = abc.body(method_idx) {
+        as3_body_fingerprint(abc, pools, &decode_body(abc, body), opcodes, constants, &mut Vec::new());
     }
 }
 
-/// Resolves one constant-pool operand into the fingerprint's constant set.
-fn collect_constant(abc: &Abc, kind: Operand, v: i64, constants: &mut BTreeSet<String>) {
-    let c = &abc.constants;
-    let idx = v as usize;
-    match kind {
-        Operand::StringIndex => {
-            if let Some(s) = c.strings.get(idx) {
-                constants.insert(format!("s:{s}"));
+pub(super) fn as3_body_fingerprint(abc: &Abc, pools: &AbcFastPools, disasm: &Disassembly, opcodes: &mut FxHashMap<u16, usize>, constants: &mut Vec<u128>, immediates: &mut Vec<u128>) {
+    for item in &disasm.items {
+        let DisasmItem::Decoded(ins) = item else {
+            continue;
+        };
+        if body::erased(ins.code) {
+            continue;
+        }
+        *opcodes.entry(u16::from(body::canonical_opcode(ins.code))).or_insert(0) += 1;
+        match ins.code {
+            0x24 | 0x25 => immediates.push(hash_tag_i64(b'i', ins.operands.first().copied().unwrap_or(0))),
+            0x28 => immediates.push(hash_double_bits(b'd', f64::NAN, false)),
+            _ => {}
+        }
+        for (kind, &v) in ins.kinds.iter().zip(&ins.operands) {
+            let idx = v as usize;
+            match *kind {
+                Operand::StringIndex => constants.push(hash_tag_str(b's', &string_text(abc, idx))),
+                Operand::IntIndex => {
+                    let h = abc.constants.ints.get(idx).map_or_else(
+                        || if idx == 0 { hash_tag_i64(b'i', 0) } else { hash_tag_i64(b'?', v) },
+                        |&n| hash_tag_i64(b'i', i64::from(n)),
+                    );
+                    constants.push(h);
+                    immediates.push(h);
+                }
+                Operand::UintIndex => constants.push(abc.constants.uints.get(idx).map_or_else(
+                    || if idx == 0 { hash_tag_u32(b'u', 0) } else { hash_tag_i64(b'?', v) },
+                    |&n| hash_tag_u32(b'u', n),
+                )),
+                Operand::DoubleIndex => {
+                    let h = abc.constants.doubles.get(idx).map_or_else(
+                        || if idx == 0 { hash_double_bits(b'd', f64::NAN, false) } else { hash_tag_i64(b'?', v) },
+                        |&n| hash_double_bits(b'd', n, false),
+                    );
+                    constants.push(h);
+                    immediates.push(h);
+                }
+                Operand::MultinameIndex if idx != 0 => constants.push(hash_tag_str(b'm', &pools.multiname(abc, idx, false))),
+                Operand::NamespaceIndex if idx != 0 => constants.push(hash_tag_str(b'n', pools.norm_names.ns(idx))),
+                _ => {}
             }
         }
-        Operand::IntIndex if idx != 0 => {
-            if let Some(&n) = c.ints.get(idx) {
-                constants.insert(format!("i:{n}"));
-            }
-        }
-        Operand::UintIndex if idx != 0 => {
-            if let Some(&n) = c.uints.get(idx) {
-                constants.insert(format!("u:{n}"));
-            }
-        }
-        Operand::DoubleIndex if idx != 0 => {
-            if let Some(&n) = c.doubles.get(idx) {
-                constants.insert(format!("d:{}", n.to_bits()));
-            }
-        }
-        Operand::MultinameIndex if idx != 0 => {
-            constants.insert(format!("m:{}", abc.multiname_pcode(idx)));
-        }
-        Operand::NamespaceIndex if idx != 0 => {
-            constants.insert(format!("n:{}", abc.ns_pcode(idx)));
-        }
-        _ => {}
     }
 }
 
 /// Accumulates the action histogram and resolved constant set of one AS1/2 action list,
-/// descending into nested function/with/try blocks (their actions are part of the list).
-pub(super) fn as2_fingerprint(actions: &ActionList, opcodes: &mut BTreeMap<String, usize>, constants: &mut BTreeSet<String>) {
-    let pool: Option<Vec<String>> = actions.actions.iter().find_map(|a| match &a.op {
-        Op::ConstantPool(c) => Some(c.clone()),
-        _ => None,
-    });
+/// tracking sequential `ConstantPool` blocks.
+pub(super) fn as2_fingerprint(actions: &ActionList, opcodes: &mut FxHashMap<u16, usize>, constants: &mut Vec<u128>) {
+    let mut current_pool: Option<&[String]> = None;
     for a in &actions.actions {
         if a.ignored {
             continue;
         }
-        let name = action_name(a);
-        *opcodes.entry(name).or_insert(0) += 1;
+        let op_key = match &a.op {
+            Op::Unknown(_) => 0x0100 | (a.code as u16),
+            _ => a.code as u16,
+        };
+        *opcodes.entry(op_key).or_insert(0) += 1;
         match &a.op {
-            Op::Push { values, .. } => {
-                let p = pool.as_deref();
+            Op::ConstantPool(c) => {
+                current_pool = Some(c.as_slice());
+            }
+            Op::Push { values, pool } => {
+                let p = pool.as_deref().map(Vec::as_slice).or(current_pool);
                 for v in values {
-                    if let Some(s) = constant_text(v, p) {
-                        constants.insert(s);
+                    if let Some(h) = constant_hash_as2(v, p) {
+                        constants.push(h);
                     }
                 }
             }
-            Op::GoToLabel(s) => {
-                constants.insert(format!("l:{s}"));
-            }
+            Op::GoToLabel(s) => constants.push(hash_tag_str(b'L', s)),
             Op::GetUrl { url, target } => {
-                constants.insert(format!("u:{url}"));
-                constants.insert(format!("t:{target}"));
+                constants.push(hash_tag_str(b'U', url));
+                constants.push(hash_tag_str(b'T', target));
             }
             _ => {}
         }
     }
 }
 
-/// Histogram key of one action: its p-code name without operands.
-fn action_name(a: &Action) -> String {
-    match &a.op {
-        Op::Simple => crate::action::simple_name(a.code).unwrap_or("Unknown").to_owned(),
-        Op::End => "End".to_owned(),
-        Op::GotoFrame(_) => "GotoFrame".to_owned(),
-        Op::GetUrl { .. } => "GetURL".to_owned(),
-        Op::WaitForFrame { .. } => "WaitForFrame".to_owned(),
-        Op::SetTarget(_) => "SetTarget".to_owned(),
-        Op::GoToLabel(_) => "GoToLabel".to_owned(),
-        Op::Push { .. } => "Push".to_owned(),
-        Op::Jump { .. } => "Jump".to_owned(),
-        Op::If { .. } => "If".to_owned(),
-        Op::GetUrl2 { .. } => "GetURL2".to_owned(),
-        Op::GotoFrame2 { .. } => "GotoFrame2".to_owned(),
-        Op::WaitForFrame2 { .. } => "WaitForFrame2".to_owned(),
-        Op::ConstantPool(_) => "ConstantPool".to_owned(),
-        Op::DefineFunction { .. } => "DefineFunction".to_owned(),
-        Op::With { .. } => "With".to_owned(),
-        Op::StoreRegister(_) => "StoreRegister".to_owned(),
-        Op::DefineFunction2(_) => "DefineFunction2".to_owned(),
-        Op::Try(_) => "Try".to_owned(),
-        Op::StrictMode(_) => "StrictMode".to_owned(),
-        Op::Unknown(_) => format!("Unknown_{:02x}", a.code),
-    }
-}
-
-/// Resolved constant text of a push value, or `None` for registers/implicit values.
-fn constant_text(v: &Value, pool: Option<&[String]>) -> Option<String> {
+fn constant_hash_as2(v: &Value, pool: Option<&[String]>) -> Option<u128> {
     match v {
-        Value::Str(s) => Some(format!("s:{s}")),
-        Value::Constant(i) => pool.and_then(|p| p.get(*i as usize)).map(|s| format!("s:{s}")),
-        Value::Int(i) => Some(format!("i:{i}")),
-        Value::Double(d) => Some(format!("d:{}", d.to_bits())),
-        Value::Float(f) => Some(format!("f:{}", f.to_bits())),
-        Value::Bool(b) => Some(format!("b:{b}")),
-        Value::Null => Some("null".to_owned()),
-        Value::Undefined => Some("undefined".to_owned()),
+        Value::Str(s) => Some(hash_tag_str(b's', s)),
+        Value::Constant(i) => pool.and_then(|p| p.get(*i as usize)).map(|s| hash_tag_str(b's', s)),
+        Value::Int(i) => Some(hash_tag_i64(b'i', *i)),
+        Value::Double(d) => Some(hash_double_bits(b'd', *d, true)),
+        Value::Float(f) => Some(hash_float_bits(b'f', *f, true)),
+        Value::Bool(b) => Some(hash_tag_u32(b'b', u32::from(*b))),
+        Value::Null => Some(hash_tag_u32(b'0', 0)),
+        Value::Undefined => Some(hash_tag_u32(b'0', 1)),
         Value::Register(_) => None,
     }
 }
 
 /// Line-set similarity of two normalized p-code listings, in basis points (`0..=10_000`).
-///
-/// Computed as a multiset (bag) Jaccard over lines: for each distinct line, the smaller of
-/// the two counts contributes to the intersection and the larger to the union. This keeps
-/// the score stable under line reordering, which label renumbering can produce.
 pub(super) fn pcode_similarity_bps(old_lines: &[String], new_lines: &[String]) -> u16 {
     if old_lines.is_empty() && new_lines.is_empty() {
         return 10_000;
     }
-    let mut old_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut old_counts = std::collections::HashMap::with_capacity(old_lines.len());
     for l in old_lines {
         *old_counts.entry(l.as_str()).or_insert(0) += 1;
     }
-    let mut new_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut new_counts = std::collections::HashMap::with_capacity(new_lines.len());
     for l in new_lines {
         *new_counts.entry(l.as_str()).or_insert(0) += 1;
     }
@@ -546,10 +339,8 @@ pub(super) fn pcode_similarity_bps(old_lines: &[String], new_lines: &[String]) -
 mod tests {
     use super::*;
     use crate::abc::{Exception, MethodInfo, Multiname};
-    use crate::action::Charset;
+    use crate::action::{Action, Charset};
 
-    /// A minimal ABC with one method body: getlocal1; returnvalue, plus one multiname `x`
-    /// in a public namespace and one string constant.
     fn test_abc(code: Vec<u8>) -> Abc {
         let mut abc = Abc::empty();
         abc.constants.strings = vec![String::new(), "x".to_owned()];
@@ -611,43 +402,33 @@ mod tests {
 
     #[test]
     fn short_and_long_local_forms_agree() {
-        // getlocal1; returnvalue  vs  getlocal 1; returnvalue
         let short = format_as3_method_pcode(&test_abc(vec![0xd1, 0x48]), 0, false);
         let long = format_as3_method_pcode(&test_abc(vec![0x62, 0x01, 0x48]), 0, false);
         assert_eq!(short, long);
-        assert_eq!(short, vec!["getlocal r0", "returnvalue"]);
+        assert_eq!(short, vec!["scope init=1 max=2", "getlocal r0", "returnvalue"]);
     }
 
     #[test]
     fn register_renumber_absorbs_slot_shift() {
-        // Regression: getlocal1/setlocal1 rewritten to getlocal2/setlocal2 (same live slot
-        // with an extra parameter) must normalize identically.
-        let mut old = test_abc(vec![0xd1, 0xd5, 0x48]); // getlocal1; setlocal1; returnvalue
-        let mut new = test_abc(vec![0xd2, 0xd6, 0x48]); // getlocal2; setlocal2; returnvalue
-                                                        // Give the new side one parameter so its raw slot 2 corresponds to the old slot 1.
+        let mut old = test_abc(vec![0xd1, 0xd5, 0x48]);
+        let mut new = test_abc(vec![0xd2, 0xd6, 0x48]);
         new.methods[0].param_types = vec![0];
         one_method(&mut old, vec![0xd1, 0xd5, 0x48]);
         one_method(&mut new, vec![0xd2, 0xd6, 0x48]);
         assert_eq!(format_as3_method_pcode(&old, 0, false), format_as3_method_pcode(&new, 0, false));
-        // Strict mode keeps raw register numbers, so the difference stays visible.
         assert_ne!(format_as3_method_pcode(&old, 0, true), format_as3_method_pcode(&new, 0, true));
     }
 
     #[test]
     fn inserted_nops_do_not_shift_labels() {
-        // jump +0; returnvalue  vs  jump +0; nop; returnvalue: the jump target and the
-        // returnvalue line must match after normalization.
         let old = test_abc(vec![0x10, 0x00, 0x00, 0x00, 0x48]);
         let new = test_abc(vec![0x10, 0x00, 0x00, 0x00, 0x02, 0x48]);
         assert_eq!(format_as3_method_pcode(&old, 0, false), format_as3_method_pcode(&new, 0, false));
-        // Strict: offsets differ.
         assert_ne!(format_as3_method_pcode(&old, 0, true), format_as3_method_pcode(&new, 0, true));
     }
 
     #[test]
     fn damaged_byte_shows_as_unknown_not_nop() {
-        // returnvoid; 0x7c (undefined opcode): the byte fill must surface as Unknown(0x7c),
-        // not silently normalize to nop.
         let abc = test_abc(vec![0x47, 0x7c]);
         let lines = format_as3_method_pcode(&abc, 0, false);
         assert!(
@@ -673,12 +454,61 @@ mod tests {
 
     #[test]
     fn negative_zero_double_is_exact() {
-        let neg = double_text(&-0.0);
+        let double_text = |n: &f64, strict| events::number_text(*n, n.to_bits(), 16, "", strict);
+        let neg = double_text(&-0.0, false);
         assert_eq!(neg, "-0.0");
-        assert_ne!(double_text(&0.0), neg);
+        assert_ne!(double_text(&0.0, false), neg);
+        assert_eq!(double_text(&f64::NAN, false), "NaN");
+        let nan1 = f64::from_bits(0x7ff8_0000_0000_0001);
+        let nan2 = f64::from_bits(0x7ff8_0000_0000_0002);
+        assert_eq!(double_text(&nan1, false), double_text(&nan2, false));
+        assert_ne!(double_text(&nan1, true), double_text(&nan2, true));
     }
 
-    // -- AS2 -----------------------------------------------------------------
+    #[test]
+    fn zero_pool_indices_and_push_canonicals_match_spec() {
+        // pushstring 0 -> "null"; pushint 0 -> pushint 0; pushbyte 0 -> pushint 0; pushnan -> pushdouble NaN
+        let abc_a = test_abc(vec![0x2c, 0x00, 0x2d, 0x00, 0x28, 0x47]);
+        let abc_b = test_abc(vec![0x2c, 0x00, 0x24, 0x00, 0x2f, 0x00, 0x47]);
+        let a = format_as3_method_pcode(&abc_a, 0, false);
+        let b = format_as3_method_pcode(&abc_b, 0, false);
+        assert_eq!(a, b);
+        assert_eq!(
+            a,
+            vec!["scope init=1 max=2", "pushstring null", "pushint 0", "pushdouble NaN", "returnvoid"]
+        );
+    }
+
+    #[test]
+    fn canonical_strings_keep_null_empty_and_bad_indices_distinct() {
+        let canonical = |idx| {
+            let mut abc = test_abc(vec![0x2c, idx, 0x48]);
+            abc.constants.strings.push(String::new());
+            let pools = AbcFastPools::new(&abc);
+            let body = &abc.bodies[0];
+            let mut bytes = Vec::new();
+            let mut encoder = CanonEncoder::new(&mut bytes, 2);
+            encode_body(&mut encoder, &abc, &pools, body, &decode_body(&abc, body), false, &mut MethodIds::new(0));
+            bytes
+        };
+        let encodings = [canonical(0), canonical(2), canonical(3), canonical(4)];
+        for (i, a) in encodings.iter().enumerate() {
+            assert!(encodings[i + 1..].iter().all(|b| a != b));
+        }
+    }
+
+    #[test]
+    fn graph_and_render_follow_the_same_recovered_instruction_boundaries() {
+        let mut abc = test_abc(vec![0x10, 1, 0, 0, 0x24, 0x40, 1, 0x47]);
+        abc.methods.push(abc.methods[0].clone());
+        abc.body_of.push(None);
+        let pools = AbcFastPools::new(&abc);
+        let graph = crate::diff::index::scripts::method_graph(&abc, &pools, 0);
+        assert_eq!(graph.iter().map(|item| item.0).collect::<Vec<_>>(), [0, 1]);
+        let (raw, norm) = crate::diff::index::scripts::as3_pcode_both(&abc, &pools, 0, true, true);
+        assert!(raw.iter().any(|line| line.contains("newfunction m1")), "{raw:?}");
+        assert!(norm.iter().any(|line| line == "newfunction method#0"), "{norm:?}");
+    }
 
     fn as2_list(items: Vec<(u8, Op)>) -> ActionList {
         let mut actions = Vec::new();
@@ -698,7 +528,6 @@ mod tests {
 
     #[test]
     fn as2_labels_and_push_normalize() {
-        // Push "hi"; Jump to the next action; Push "lo"
         let old = as2_list(vec![
             (
                 0x96,
@@ -726,14 +555,12 @@ mod tests {
         let lines = format_as2_pcode(&old, false, None);
         assert!(lines.iter().any(|l| l == "Push \"hi\""), "{lines:?}");
         assert!(lines.iter().any(|l| l == "Jump L0"), "{lines:?}");
-        // Strict keeps the raw address label of the jump target.
         let strict = format_as2_pcode(&old, true, None);
         assert!(strict.iter().any(|l| l.starts_with("loc00")), "{strict:?}");
     }
 
     #[test]
     fn as2_nested_function_block() {
-        // DefineFunction "f" (code_size covers one Push) then End.
         let list = as2_list(vec![
             (
                 0x9b,
@@ -753,8 +580,6 @@ mod tests {
             (0x00, Op::End),
         ]);
         let lines = format_as2_pcode(&list, false, None);
-        // The container action's own source line already ends with `{`; normalization
-        // must not add a second bare brace.
         assert!(
             lines.iter().any(|l| l.starts_with("DefineFunction") && l.ends_with('{')),
             "{lines:?}"
@@ -823,21 +648,18 @@ mod tests {
             ),
             (0x00, Op::End),
         ]);
-        let mut opcodes = BTreeMap::new();
-        let mut constants = BTreeSet::new();
+        let mut opcodes = FxHashMap::default();
+        let mut constants = Vec::new();
         as2_fingerprint(&list, &mut opcodes, &mut constants);
-        assert_eq!(opcodes.get("ConstantPool"), Some(&1));
-        assert_eq!(opcodes.get("Push"), Some(&1));
-        assert!(constants.contains("s:alpha"), "{constants:?}");
-        assert!(!constants.iter().any(|c| c.starts_with("r")), "registers are not constants");
+        assert_eq!(opcodes.get(&0x88), Some(&1));
+        assert_eq!(opcodes.get(&0x96), Some(&1));
+        assert!(constants.contains(&hash_tag_str(b's', "alpha")));
+        assert_eq!(constants.len(), 1, "registers are not constants");
     }
 
     #[test]
     fn as3_fingerprint_counts_one_method_canonically() {
-        // Method 0 uses the short getlocal1 form; method 1 uses the long form with the
-        // same slot. Both histograms count `getlocal` once (no recursion into other
-        // methods: the caller's graph traversal handles that).
-        let mut abc = test_abc(vec![0xd1, 0x48]); // getlocal1; returnvalue
+        let mut abc = test_abc(vec![0xd1, 0x48]);
         abc.methods.push(MethodInfo {
             param_types: vec![],
             return_type: 0,
@@ -857,14 +679,15 @@ mod tests {
             traits: vec![],
         });
         abc.body_of.push(Some(1));
-        let mut opcodes = BTreeMap::new();
-        let mut constants = BTreeSet::new();
-        as3_method_fingerprint(&abc, 0, &mut opcodes, &mut constants);
-        assert_eq!(opcodes.get("getlocal"), Some(&1));
-        assert_eq!(opcodes.get("returnvalue"), Some(&1));
-        let mut long = BTreeMap::new();
-        let mut long_constants = BTreeSet::new();
-        as3_method_fingerprint(&abc, 1, &mut long, &mut long_constants);
+        let pools = AbcFastPools::new(&abc);
+        let mut opcodes = FxHashMap::default();
+        let mut constants = Vec::new();
+        as3_method_fingerprint(&abc, &pools, 0, &mut opcodes, &mut constants);
+        assert_eq!(opcodes.get(&0x62), Some(&1));
+        assert_eq!(opcodes.get(&0x48), Some(&1));
+        let mut long = FxHashMap::default();
+        let mut long_constants = Vec::new();
+        as3_method_fingerprint(&abc, &pools, 1, &mut long, &mut long_constants);
         assert_eq!(long, opcodes);
     }
 

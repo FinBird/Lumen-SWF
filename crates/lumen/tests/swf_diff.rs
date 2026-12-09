@@ -291,6 +291,69 @@ fn fuzzy_renames_can_be_disabled_and_filters_follow_both_names() {
 }
 
 #[test]
+fn avm1_compares_all_reachable_pools_at_a_branch_merge() {
+    let action = |code: u8, payload: &[u8]| {
+        let mut record = vec![code];
+        record.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        record.extend_from_slice(payload);
+        record
+    };
+    let pool = |value: &str| {
+        let mut payload = vec![1, 0];
+        payload.extend_from_slice(value.as_bytes());
+        payload.push(0);
+        action(0x88, &payload)
+    };
+    let movie = |alternate: &str| {
+        let mut code = pool("first");
+        code.extend(action(0x96, b" chooseAlt "));
+        code.push(0x1c); // GetVariable
+        let mut merge = action(0x96, &[8, 0]); // Push constant0
+        merge.extend([0x26, 0x00]); // Trace; End
+        let alternate = pool(alternate);
+        code.extend(action(0x9d, &(merge.len() as i16).to_le_bytes()));
+        let back = -((merge.len() + alternate.len() + 5) as i16);
+        code.extend(merge);
+        code.extend(alternate);
+        code.extend(action(0x99, &back.to_le_bytes()));
+        swf(24.0, vec![Tag::new(code::DO_ACTION, code)])
+    };
+    let old = movie("alpha");
+    let new = movie("bravo");
+    for opts in [scripts(), DiffOptions { semantic_strict: true, ..scripts() }, DiffOptions { strict: true, show_cosmetic: true, ..scripts() }] {
+        let opts = DiffOptions { script_mode: ScriptMode::Pcode, ..opts };
+        let report = diff_swfs(&old, &new, &opts).unwrap();
+        let unit = only_unit(&report);
+        assert!(matches!(unit.verdict, SemanticVerdict::Changed { body: true, .. }), "{report:#?}");
+        let text = unified_text(&report);
+        assert!(text.contains("alpha") && text.contains("bravo"), "{text}");
+    }
+}
+
+#[test]
+fn exact_rename_matching_distinguishes_reversed_operands() {
+    let combined = |items: [(&str, u8, u8); 2]| {
+        let tags = items.into_iter().flat_map(|(name, left, right)| {
+            as3(name, &[0x24, left, 0x24, right, 0xa1, 0x48], false)
+                .timeline.tags.into_iter().filter(|tag| tag.code == code::DO_ABC2)
+        }).collect();
+        swf(24.0, tags)
+    };
+    let old = combined([("A", 7, 2), ("B", 2, 7)]);
+    let new = combined([("C", 2, 7), ("D", 7, 2)]);
+    let report = diff_swfs(&old, &new, &scripts()).unwrap();
+    let mut pairs: Vec<_> = report.scripts.iter().map(|script| match &script.change {
+        ScriptChange::Renamed { old_key, new_key, units, .. } => {
+            assert!(units.is_empty(), "{units:#?}");
+            (old_key.as_str(), new_key.as_str())
+        }
+        other => panic!("{other:#?}"),
+    }).collect();
+    pairs.sort_unstable();
+    assert_eq!(pairs, [("demo.A", "demo.D"), ("demo.B", "demo.C")]);
+}
+
+#[test]
 fn rename_matching_handles_recursive_method_references() {
     let old = as3("Before", &[0x40, 3, 0x48], false);
     let new = as3("After", &[0x40, 0, 0x48], true);

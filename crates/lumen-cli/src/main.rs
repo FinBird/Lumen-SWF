@@ -829,6 +829,9 @@ struct DiffArgs {
     /// Compare script registers, offsets, and debug instructions verbatim
     #[arg(long)]
     strict: bool,
+    /// Disable heuristic AST equivalence pruning for script diffs
+    #[arg(long)]
+    semantic_strict: bool,
     /// Context lines around each changed hunk
     #[arg(short = 'U', long, default_value_t = 3)]
     context: usize,
@@ -891,6 +894,7 @@ fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
         },
         deobfuscate,
         strict: args.strict,
+        semantic_strict: args.semantic_strict,
         show_cosmetic: args.show_cosmetic,
         rename_threshold_bps: (args.rename_threshold * 100.0).round() as u16,
         filter: args.filter,

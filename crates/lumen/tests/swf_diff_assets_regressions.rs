@@ -4,7 +4,7 @@
 //! Written against the library's public API only; the coordinator moves this file into the
 //! test tree and runs it against the final `index.rs`.
 
-use lumen::diff::{diff_swfs, AssetChange, DiffKind, DiffOptions};
+use lumen::diff::{diff_swfs, AssetChange, BindingChange, BindingKind, DiffKind, DiffOptions};
 use lumen::export::Kind;
 use lumen::tags::code;
 use lumen::types::Rect;
@@ -458,7 +458,30 @@ fn added_assets_keep_export_and_symbol_class_names() {
         .map(|asset| asset.key.as_str())
         .collect();
     assert_eq!(keys, ["assets.Exported", "assets.Linked"], "{report:#?}");
-    assert_eq!(report.summary.added, 2);
+    assert_eq!(report.bindings.len(), 2, "{report:#?}");
+    assert!(report.bindings.iter().any(|b| {
+        b.kind == BindingKind::ExportAsset
+            && b.name == "assets.Exported"
+            && matches!(b.change, BindingChange::Added { .. })
+    }));
+    assert!(report.bindings.iter().any(|b| {
+        b.kind == BindingKind::SymbolClass
+            && b.name == "assets.Linked"
+            && matches!(b.change, BindingChange::Added { .. })
+    }));
+    assert_eq!(report.summary.added, 4);
+
+    let asset_only = diff_swfs(
+        &old,
+        &new,
+        &DiffOptions {
+            kinds: [DiffKind::Export(Kind::BinaryData)].into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(asset_only.bindings.is_empty(), "{asset_only:#?}");
+    assert_eq!(asset_only.summary.added, 2);
 }
 
 #[test]
@@ -752,5 +775,587 @@ fn companion_edits_and_id_shifts_are_mirror_symmetric() {
             new_id: 20,
             sha256: sha256.clone()
         }
+    );
+}
+
+fn symbol_class(entries: &[(u16, &str)]) -> Tag {
+    let mut body = (entries.len() as u16).to_le_bytes().to_vec();
+    for (id, name) in entries {
+        body.extend(id.to_le_bytes());
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+    }
+    Tag::new(code::SYMBOL_CLASS, body)
+}
+
+fn lossless_bitmap(id: u16) -> Tag {
+    let mut body = id.to_le_bytes().to_vec();
+    body.push(5); // 24/32-bit RGB
+    body.extend(1u16.to_le_bytes());
+    body.extend(1u16.to_le_bytes());
+    // zlib compressed 4-byte pixel row [0, 0, 0, 0]
+    body.extend([0x78, 0x9c, 0x63, 0x60, 0x60, 0x60, 0x00, 0x00, 0x00, 0x05, 0x00, 0x01]);
+    Tag::new(code::DEFINE_BITS_LOSSLESS, body)
+}
+
+fn font2(id: u16, name: &str) -> Tag {
+    let mut body = id.to_le_bytes().to_vec();
+    body.push(0); // flags
+    body.push(0); // language code
+    body.push(name.len() as u8);
+    body.extend_from_slice(name.as_bytes());
+    body.extend(0u16.to_le_bytes()); // num_glyphs = 0
+    Tag::new(code::DEFINE_FONT2, body)
+}
+
+fn solid_shape(id: u16) -> Tag {
+    let mut w = lumen::io::Writer::new();
+    w.u16(id);
+    Rect { x_min: 0, x_max: 0, y_min: 0, y_max: 0 }.write(&mut w);
+    w.u8(1); // FillStyleCount
+    w.u8(0x00); // solid fill
+    w.u8(0);
+    w.u8(0);
+    w.u8(0);
+    w.u8(0); // LineStyleCount
+    w.u8(0x10); // NumFillBits=1, NumLineBits=0
+    w.u8(0x00); // EndShapeRecord
+    Tag::new(code::DEFINE_SHAPE, w.data)
+}
+
+fn bitmap_shape(id: u16, bitmap_id: u16) -> Tag {
+    let mut w = lumen::io::Writer::new();
+    w.u16(id);
+    Rect { x_min: 0, x_max: 0, y_min: 0, y_max: 0 }.write(&mut w);
+    w.u8(1); // FillStyleCount
+    w.u8(0x40); // repeating bitmap fill
+    w.u16(bitmap_id);
+    w.u8(0x00); // identity MATRIX
+    w.u8(0); // LineStyleCount
+    w.u8(0x10); // NumFillBits=1, NumLineBits=0
+    w.u8(0x00); // EndShapeRecord
+    Tag::new(code::DEFINE_SHAPE, w.data)
+}
+
+fn define_text(id: u16, font_id: u16) -> Tag {
+    let mut w = lumen::io::Writer::new();
+    w.u16(id);
+    Rect { x_min: 0, x_max: 0, y_min: 0, y_max: 0 }.write(&mut w);
+    w.u8(0x00); // identity MATRIX
+    w.u8(0); // glyph_bits
+    w.u8(0); // advance_bits
+    w.u8(0x88); // TextRecordType=1 | HasFont=1
+    w.u16(font_id);
+    w.u16(240); // text_height
+    w.u8(0); // glyph_count
+    w.u8(0x00); // EndOfRecordsFlag
+    Tag::new(code::DEFINE_TEXT, w.data)
+}
+
+fn define_button2(id: u16, char_id: u16) -> Tag {
+    let mut w = lumen::io::Writer::new();
+    w.u16(id);
+    w.u8(0); // flags
+    w.u16(0); // action_offset
+    w.u8(0x01); // StateUp
+    w.u16(char_id);
+    w.u16(1); // place_depth
+    w.u8(0x00); // identity MATRIX
+    w.u8(0x00); // identity CXFORMWITHALPHA
+    w.u8(0x00); // CharacterEndFlag
+    Tag::new(code::DEFINE_BUTTON2, w.data)
+}
+
+#[test]
+fn swf_meta_reports_file_attributes_script_limits_and_metadata() {
+    let old = swf(
+        10,
+        vec![
+            Tag::new(code::FILE_ATTRIBUTES, 0x08u32.to_le_bytes().to_vec()),
+            Tag::new(code::SCRIPT_LIMITS, vec![100, 0, 15, 0]),
+            Tag::new(code::METADATA, b"<rdf>old</rdf>\0".to_vec()),
+        ],
+    );
+    let new = swf(
+        10,
+        vec![
+            Tag::new(code::FILE_ATTRIBUTES, 0x09u32.to_le_bytes().to_vec()),
+            Tag::new(code::SCRIPT_LIMITS, vec![200, 0, 30, 0]),
+            Tag::new(code::METADATA, b"<rdf>new</rdf>\0".to_vec()),
+        ],
+    );
+    let opts = DiffOptions {
+        kinds: [DiffKind::Swf].into(),
+        ..Default::default()
+    };
+    let report = diff_swfs(&old, &new, &opts).unwrap();
+    assert!(!report.swf.is_empty(), "{report:#?}");
+    assert!(
+        report
+            .swf
+            .iter()
+            .any(|f| f.field == "file_attributes.use_network" && f.old == "false" && f.new == "true"),
+        "{report:#?}"
+    );
+    assert!(
+        report
+            .swf
+            .iter()
+            .any(|f| f.field == "script_limits.max_recursion_depth" && f.old == "100" && f.new == "200"),
+        "{report:#?}"
+    );
+    assert!(
+        report
+            .swf
+            .iter()
+            .any(|f| f.field == "script_limits.script_timeout_seconds" && f.old == "15" && f.new == "30"),
+        "{report:#?}"
+    );
+    assert!(
+        report
+            .swf
+            .iter()
+            .any(|f| f.field == "metadata" && f.old == "<rdf>old</rdf>" && f.new == "<rdf>new</rdf>"),
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn bindings_report_document_class_and_multi_class_symbol_class_changes() {
+    let old = swf(
+        10,
+        vec![
+            binary(10, b"asset-a"),
+            binary(11, b"asset-b"),
+            symbol_class(&[(0, "OldMain"), (10, "assets.A"), (11, "assets.B")]),
+        ],
+    );
+    let new = swf(
+        10,
+        vec![
+            binary(10, b"asset-a"),
+            binary(12, b"asset-b"),
+            binary(13, b"asset-c"),
+            symbol_class(&[
+                (0, "NewMain"),
+                (10, "assets.A"),
+                (12, "assets.B"),
+                (13, "assets.C"),
+            ]),
+        ],
+    );
+    let opts = DiffOptions {
+        kinds: [DiffKind::Bindings].into(),
+        ..Default::default()
+    };
+    let report = diff_swfs(&old, &new, &opts).unwrap();
+    assert!(
+        report.bindings.iter().any(|b| {
+            b.kind == BindingKind::DocumentClass
+                && b.name == "OldMain"
+                && matches!(b.change, BindingChange::Removed { .. })
+        }),
+        "{report:#?}"
+    );
+    assert!(
+        report.bindings.iter().any(|b| {
+            b.kind == BindingKind::DocumentClass
+                && b.name == "NewMain"
+                && matches!(b.change, BindingChange::Added { .. })
+        }),
+        "{report:#?}"
+    );
+    assert!(
+        !report.bindings.iter().any(|b| b.name == "assets.A"),
+        "{report:#?}"
+    );
+    // assets.B moved from id 11 to id 12 together with binary(11)->binary(12), so IdMap suppresses it.
+    assert!(
+        !report.bindings.iter().any(|b| b.name == "assets.B"),
+        "{report:#?}"
+    );
+    assert!(
+        report.bindings.iter().any(|b| {
+            b.kind == BindingKind::SymbolClass
+                && b.name == "assets.C"
+                && matches!(b.change, BindingChange::Added { .. })
+        }),
+        "{report:#?}"
+    );
+
+    // Reassigning an existing SymbolClass name to a different asset reports BindingChange::Modified.
+    let reassigned = swf(
+        10,
+        vec![
+            binary(10, b"asset-a"),
+            binary(11, b"asset-b"),
+            symbol_class(&[(0, "OldMain"), (10, "assets.A"), (10, "assets.B")]),
+        ],
+    );
+    let mod_report = diff_swfs(&old, &reassigned, &opts).unwrap();
+    assert!(
+        mod_report.bindings.iter().any(|b| {
+            b.kind == BindingKind::SymbolClass
+                && b.name == "assets.B"
+                && matches!(b.change, BindingChange::Modified { .. })
+        }),
+        "{mod_report:#?}"
+    );
+}
+
+#[test]
+fn composite_asset_child_id_shifts_are_suppressed_by_id_map() {
+    let old = swf(
+        10,
+        vec![
+            lossless_bitmap(10),
+            font2(20, "TestFont"),
+            solid_shape(30),
+            bitmap_shape(101, 10),
+            define_text(102, 20),
+            define_button2(103, 30),
+        ],
+    );
+    let new = swf(
+        10,
+        vec![
+            lossless_bitmap(110),
+            font2(120, "TestFont"),
+            solid_shape(130),
+            bitmap_shape(101, 110),
+            define_text(102, 120),
+            define_button2(103, 130),
+        ],
+    );
+    let report = diff_swfs(&old, &new, &DiffOptions::default()).unwrap();
+    assert!(
+        !report.has_differences(),
+        "child id shifts inside DefineShape/DefineText/DefineButton2 must be suppressed: {report:#?}"
+    );
+    assert_eq!(report.summary.cosmetic_suppressed, 3, "{report:#?}");
+}
+
+#[test]
+fn free_character_and_sound_stream_head_diff_cleanly() {
+    let old_fc = swf(
+        10,
+        vec![
+            binary(1, b"a"),
+            binary(2, b"b"),
+            Tag::new(code::FREE_CHARACTER, 1u16.to_le_bytes().to_vec()),
+        ],
+    );
+    let new_fc = swf(
+        10,
+        vec![
+            binary(1, b"a"),
+            binary(2, b"b"),
+            Tag::new(code::FREE_CHARACTER, 2u16.to_le_bytes().to_vec()),
+        ],
+    );
+    let fc_report = diff_swfs(&old_fc, &new_fc, &DiffOptions::default()).unwrap();
+    assert_eq!(fc_report.assets.len(), 1, "{fc_report:#?}");
+    assert_eq!(fc_report.assets[0].key, "frames:root");
+    assert_eq!(fc_report.summary.modified, 1);
+
+    let old_sh = swf(
+        10,
+        vec![Tag::new(code::SOUND_STREAM_HEAD, vec![0, 0, 0, 0, 0, 0])],
+    );
+    let new_sh = swf(
+        10,
+        vec![Tag::new(code::SOUND_STREAM_HEAD, vec![0, 1, 0, 0, 0, 0])],
+    );
+    let sh_report = diff_swfs(&old_sh, &new_sh, &DiffOptions::default()).unwrap();
+    assert_eq!(
+        sh_report.assets.len(),
+        1,
+        "SoundStreamHead must not be double-reported: {sh_report:#?}"
+    );
+    assert_eq!(sh_report.summary.modified, 1, "{sh_report:#?}");
+}
+
+// ---------------------------------------------------------------------------
+// Stage-3 fixpoint, unpaired reference domains, and same-id removal/addition gates.
+// ---------------------------------------------------------------------------
+
+fn nested_sprite(id: u16, child: u16) -> Tag {
+    // A sprite whose timeline places another sprite (depth 1) and shows one frame.
+    sprite(id, vec![place2(1, child), Tag::new(code::SHOW_FRAME, vec![])])
+}
+
+#[test]
+fn nested_unnamed_sprite_chains_pair_without_false_changes() {
+    // Three sprite levels, all unnamed and all renumbered in lockstep: pairing the outer
+    // levels depends on the canonical ids of the inner levels, so this needs the stage-3
+    // fixpoint to stay clean. Frames-only comparison: nothing else may influence the result.
+    let layer = |outer: u16, mid: u16, leaf: u16| {
+        swf(
+            10,
+            vec![
+                binary(leaf, b"leaf"),
+                nested_sprite(mid, leaf),
+                nested_sprite(outer, mid),
+                place2(1, outer),
+                Tag::new(code::SHOW_FRAME, vec![]),
+            ],
+        )
+    };
+    let old = layer(100, 20, 2);
+    let new = layer(300, 200, 30);
+    let report = diff_swfs(
+        &old,
+        &new,
+        &DiffOptions {
+            kinds: [DiffKind::Export(Kind::Frames), DiffKind::Export(Kind::Sprites)].into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !report.has_differences(),
+        "a synchronized renumbering of a nested sprite chain is silent by default: {report:#?}"
+    );
+    // With show_cosmetic the renumbering surfaces as IdShifted entries only.
+    let opts = assets_only(&[DiffKind::Export(Kind::Frames), DiffKind::Export(Kind::Sprites)]);
+    let report = diff_swfs(&old, &new, &opts).unwrap();
+    assert!(
+        report.assets.iter().all(|a| matches!(a.change, AssetChange::IdShifted { .. })),
+        "only cosmetic shifts, no real changes: {report:#?}"
+    );
+    assert_eq!(report.assets.len(), 2, "{report:#?}");
+    assert!(!report.assets.iter().any(|a| a.kind == Kind::Frames), "{report:#?}");
+
+    // Editing the leaf payload while keeping its export name stable: the leaf pairs across
+    // the id move, exactly one Modified on the leaf, every enclosing sprite timeline clean.
+    let edited = |leaf_id: u16, leaf_bytes: &[u8]| {
+        let mut tags = vec![
+            binary(leaf_id, leaf_bytes),
+            nested_sprite(200, leaf_id),
+            nested_sprite(300, 200),
+            place2(1, 300),
+            Tag::new(code::SHOW_FRAME, vec![]),
+        ];
+        tags.push(export_name(leaf_id, "leaf"));
+        swf(10, tags)
+    };
+    let mut base_tags = vec![
+        binary(2, b"leaf"),
+        nested_sprite(20, 2),
+        nested_sprite(100, 20),
+        place2(1, 100),
+        Tag::new(code::SHOW_FRAME, vec![]),
+    ];
+    base_tags.push(export_name(2, "leaf"));
+    let old = swf(10, base_tags);
+    let new = edited(30, b"edited leaf");
+    // Without cosmetic detail the renumbered enclosing sprites are suppressed and the only
+    // visible asset change is the edited leaf; the nested timelines stay clean.
+    let plain = DiffOptions {
+        kinds: [
+            DiffKind::Export(Kind::Frames),
+            DiffKind::Export(Kind::Sprites),
+            DiffKind::Export(Kind::BinaryData),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let report = diff_swfs(&old, &new, &plain).unwrap();
+    let changed: Vec<_> = report
+        .assets
+        .iter()
+        .filter(|a| a.kind != Kind::Frames)
+        .map(|a| (a.kind, a.key.as_str()))
+        .collect();
+    assert_eq!(changed, [(Kind::BinaryData, "leaf")], "{report:#?}");
+    assert!(
+        !report.assets.iter().any(|a| a.kind == Kind::Frames),
+        "the nested timelines must stay clean: {report:#?}"
+    );
+    // With cosmetic detail the sprites surface as IdShifted only — never as Modified.
+    let opts = assets_only(&[
+        DiffKind::Export(Kind::Frames),
+        DiffKind::Export(Kind::Sprites),
+        DiffKind::Export(Kind::BinaryData),
+    ]);
+    let report = diff_swfs(&old, &new, &opts).unwrap();
+    for sprite in report.assets.iter().filter(|a| a.kind == Kind::Sprites) {
+        assert!(
+            matches!(sprite.change, AssetChange::IdShifted { .. }),
+            "a renumbered sprite with an unchanged timeline is cosmetic: {report:#?}"
+        );
+    }
+}
+
+fn button_sound(button: u16, children: [u16; 4]) -> Tag {
+    let mut body = button.to_le_bytes().to_vec();
+    for id in children {
+        body.extend(id.to_le_bytes());
+        if id != 0 {
+            body.push(0); // SoundInfo without optional fields
+        }
+    }
+    Tag::new(code::DEFINE_BUTTON_SOUND, body)
+}
+
+fn one_sample_sound(id: u16, sample: i16) -> Tag {
+    let mut body = id.to_le_bytes().to_vec();
+    body.push(0x32); // little-endian, 16-bit mono PCM
+    body.extend(1u32.to_le_bytes());
+    body.extend(sample.to_le_bytes());
+    Tag::new(code::DEFINE_SOUND, body)
+}
+
+#[test]
+fn same_id_removal_and_addition_changes_every_composite_reference() {
+    let movie = |replaced: bool| {
+        let side = if replaced { "new" } else { "old" };
+        let mut bitmap = lossless_bitmap(40);
+        if replaced {
+            bitmap.code = code::DEFINE_BITS_LOSSLESS2;
+        }
+        let child = if replaced { bitmap_shape(41, 40) } else { solid_shape(41) };
+        let mut tags = vec![
+            bitmap,
+            child,
+            font2(42, side),
+            one_sample_sound(43, if replaced { 512 } else { 256 }),
+            solid_shape(50),
+            bitmap_shape(10, 40),
+            define_button2(20, 41),
+            define_text(21, 42),
+            define_button2(30, 50),
+            button_sound(30, [43, 0, 0, 0]),
+            export_name(10, "parent.shape"),
+            export_name(20, "parent.button"),
+            export_name(21, "parent.text"),
+            export_name(30, "parent.noise"),
+        ];
+        for (id, kind) in [(40, "bitmap"), (41, "shape"), (42, "font"), (43, "sound")] {
+            tags.push(export_name(id, &format!("{side}.{kind}")));
+        }
+        swf(10, tags)
+    };
+    let old = movie(false);
+    let new = movie(true);
+    let report = diff_swfs(&old, &new, &DiffOptions::default()).unwrap();
+    for key in ["parent.shape", "parent.button", "parent.text", "parent.noise"] {
+        let changes: Vec<_> = report.assets.iter().filter(|a| a.key == key).collect();
+        assert_eq!(changes.len(), 1, "{key}: {report:#?}");
+        assert!(matches!(changes[0].change, AssetChange::Modified { .. }), "{key}: {report:#?}");
+    }
+    for kind in ["bitmap", "shape", "font", "sound"] {
+        assert!(matches!(asset(&report, &format!("old.{kind}")).map(|a| &a.change), Some(AssetChange::Removed { .. })), "{report:#?}");
+        assert!(matches!(asset(&report, &format!("new.{kind}")).map(|a| &a.change), Some(AssetChange::Added { .. })), "{report:#?}");
+    }
+}
+
+#[test]
+fn define_button_sound_follows_renumbered_sound_and_stays_a_cosmetic_shift() {
+    let make = |b: u16, s1: u16, s2: u16, sh: u16| {
+        swf(10, vec![
+            solid_shape(sh),
+            one_sample_sound(s1, 100),
+            one_sample_sound(s2, 200),
+            define_button2(b, sh),
+            button_sound(b, [s1, 0, 0, 0]),
+            button_sound(b, [s2, 0, 0, 0]),
+            export_name(b, "noisy"),
+        ])
+    };
+    let old = make(5, 6, 7, 8);
+    let new = make(15, 17, 16, 18);
+    let opts = assets_only(&[DiffKind::Export(Kind::Buttons), DiffKind::Export(Kind::Sounds)]);
+    let report = diff_swfs(&old, &new, &opts).unwrap();
+    assert!(report.warnings.is_empty(), "{report:#?}");
+    let noisy = asset(&report, "noisy").expect("button paired by export name");
+    assert!(matches!(noisy.change, AssetChange::IdShifted { old_id: 5, new_id: 15, .. }), "{report:#?}");
+    assert_eq!(report.assets.len(), 3, "{report:#?}");
+    assert!(report.assets.iter().all(|a| matches!(a.change, AssetChange::IdShifted { .. })), "{report:#?}");
+    let plain = DiffOptions { show_cosmetic: false, ..opts };
+    let report = diff_swfs(&old, &new, &plain).unwrap();
+    assert!(report.assets.is_empty(), "{report:#?}");
+    assert_eq!(report.summary.cosmetic_suppressed, 3, "{report:#?}");
+}
+
+#[test]
+fn self_comparison_of_composite_and_dangling_references_reports_nothing() {
+    // Every reference domain must be self-consistent: paired children, unpaired-on-both-sides
+    // dangling ids, and companion slot streams all hash equal when a movie is diffed against
+    // itself. Any domain asymmetry would show up as a phantom Modified here.
+    let dangling_place = || {
+        let mut body = vec![0x02];
+        body.extend(9u16.to_le_bytes()); // depth
+        body.extend(77u16.to_le_bytes()); // character id with no definition anywhere
+        Tag::new(code::PLACE_OBJECT2, body)
+    };
+    let movie = |shape_child: u16, text_font: u16| {
+        let mut tags = vec![
+            solid_shape(shape_child),
+            lossless_bitmap(31),
+            font2(20, "F"),
+            define_text(12, text_font),
+            define_button2(11, shape_child),
+            bitmap_shape(10, 31),
+            dangling_place(),
+            Tag::new(code::SHOW_FRAME, vec![]),
+        ];
+        tags.push(export_name(10, "shape"));
+        tags.push(export_name(11, "button"));
+        tags.push(export_name(12, "text"));
+        swf(10, tags)
+    };
+    let x = movie(30, 20);
+    for opts in [
+        DiffOptions::default(),
+        DiffOptions {
+            show_cosmetic: true,
+            ..Default::default()
+        },
+    ] {
+        let report = diff_swfs(&x, &x, &opts).unwrap();
+        assert!(
+            !report.has_differences(),
+            "self-comparison with dangling and composite references must be silent: {report:#?}"
+        );
+        assert_eq!(report.summary.cosmetic_suppressed, 0, "{report:#?}");
+        assert!(report.warnings.is_empty(), "{report:#?}");
+    }
+}
+
+#[test]
+fn dangling_reference_disambiguation_never_breaks_the_timeline_gate() {
+    // The same raw id is dangling on one side and a live paired asset on the other: the
+    // frames timeline must report exactly one Modified (its reference genuinely moved from a
+    // deleted character to a live one) — and when both sides are dangling on the same id, the
+    // timelines must stay equal.
+    let dangling = |id: u16| {
+        let mut body = vec![0x02];
+        body.extend(1u16.to_le_bytes());
+        body.extend(id.to_le_bytes());
+        Tag::new(code::PLACE_OBJECT2, body)
+    };
+    let old = swf(10, vec![binary(2, b"live"), dangling(9)]);
+    let both_dangling = swf(10, vec![binary(2, b"live"), dangling(9)]);
+    let opts = assets_only(&[DiffKind::Export(Kind::Frames)]);
+    let report = diff_swfs(&old, &both_dangling, &opts).unwrap();
+    assert!(
+        !report.assets.iter().any(|a| a.kind == Kind::Frames),
+        "identical dangling references on both sides are not a timeline change: {report:#?}"
+    );
+
+    // New side defines the previously dangling id 9: the timeline now differs.
+    let new = swf(10, vec![binary(2, b"live"), binary(9, b"appeared"), dangling(9)]);
+    let report = diff_swfs(&old, &new, &opts).unwrap();
+    let frames: Vec<_> = report
+        .assets
+        .iter()
+        .filter(|a| a.kind == Kind::Frames)
+        .map(|a| &a.change)
+        .collect();
+    assert_eq!(frames.len(), 1, "{report:#?}");
+    assert!(
+        matches!(frames[0], AssetChange::Modified { .. }),
+        "a dangling reference becoming a live one is a real timeline change: {report:#?}"
     );
 }
