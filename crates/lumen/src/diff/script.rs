@@ -7,7 +7,7 @@ use crate::export::Exporter;
 use crate::Swf;
 
 use super::ast::{self, AstBody};
-use super::index::scripts::{self as script_index, As2Entry, As3Index, MethodEntry, PackEntry, UnitKey};
+use super::index::scripts::{self as script_index, As2Entry, As3Index, MethodEntry, PackEntry, PackKey, UnitKey};
 use super::line_diff::diff_lines;
 use super::match_::{self, Pair, ScriptFingerprint};
 use super::pcode_norm::{as2_fingerprint, format_as2_pcode, pcode_similarity_bps};
@@ -47,6 +47,7 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
         || As3Index::build(old, opts, InputId(0)),
         || As3Index::build(new, opts, InputId(1)),
     );
+    script_index::record_incomplete_scripts(&old, &new, report);
     let pairs = match_::align(
         &old.packs,
         &new.packs,
@@ -65,13 +66,13 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
     let (mut old_requests, mut new_requests) = (BTreeMap::new(), BTreeMap::new());
     for pair in &pairs {
         let (a, b) = pair.keys();
-        let (a, b) = (a.map(|key| &old.packs[key]), b.map(|key| &new.packs[key]));
-        for key in changed_units(a, b) {
-            if let Some(pack) = a.filter(|p| p.units.contains_key(key)) {
-                old_requests.entry(pack.id).or_insert_with(BTreeSet::new).insert(key);
+        let (a_pack, b_pack) = (a.map(|key| &old.packs[key]), b.map(|key| &new.packs[key]));
+        for key in changed_units(a_pack, b_pack) {
+            if let Some((name, _)) = a.zip(a_pack).filter(|(_, pack)| pack.units.contains_key(key)) {
+                old_requests.entry(name).or_insert_with(BTreeSet::new).insert(key);
             }
-            if let Some(pack) = b.filter(|p| p.units.contains_key(key)) {
-                new_requests.entry(pack.id).or_insert_with(BTreeSet::new).insert(key);
+            if let Some((name, _)) = b.zip(b_pack).filter(|(_, pack)| pack.units.contains_key(key)) {
+                new_requests.entry(name).or_insert_with(BTreeSet::new).insert(key);
             }
         }
     }
@@ -94,8 +95,8 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
         let b = new_key.map(|key| &new.packs[key]);
         let mut units = Vec::new();
         for key in changed_units(a, b) {
-            let a = a.and_then(|pack| take_unit(pack, key, &mut old_code, &mut old_ast.bodies));
-            let b = b.and_then(|pack| take_unit(pack, key, &mut new_code, &mut new_ast.bodies));
+            let a = a.zip(old_key).and_then(|(pack, pack_key)| take_unit(pack, pack_key, key, &mut old_code, &mut old_ast.bodies));
+            let b = b.zip(new_key).and_then(|(pack, pack_key)| take_unit(pack, pack_key, key, &mut new_code, &mut new_ast.bodies));
             if let Some(unit) = compare_unit(a.as_ref(), b.as_ref(), opts, report) {
                 units.push(unit);
             }
@@ -153,14 +154,11 @@ fn structure_changes(a: Option<&BTreeMap<String, String>>, b: Option<&BTreeMap<S
         .collect()
 }
 
-type PackCode = BTreeMap<PackId, BTreeMap<UnitKey, Code>>;
+type PackCode<'a> = BTreeMap<&'a PackKey, (PackId, BTreeMap<UnitKey, Code>)>;
 
-fn as3_code(index: &As3Index<'_>, requests: &BTreeMap<PackId, BTreeSet<&UnitKey>>, opts: &DiffOptions) -> PackCode {
-    index
-        .packs
-        .values()
-        .filter_map(|pack| {
-            let keys = requests.get(&pack.id)?;
+fn as3_code<'a>(index: &As3Index<'_>, requests: &BTreeMap<&'a PackKey, BTreeSet<&UnitKey>>, opts: &DiffOptions) -> PackCode<'a> {
+    requests.iter().filter_map(|(&name, keys)| {
+            let pack = &index.packs[name];
             let abc = index.abc(pack)?;
             let units = keys
                 .iter()
@@ -175,7 +173,7 @@ fn as3_code(index: &As3Index<'_>, requests: &BTreeMap<PackId, BTreeSet<&UnitKey>
                     (key.clone(), Code { raw, normalized })
                 })
                 .collect();
-            Some((pack.id, units))
+            Some((name, (pack.id, units)))
         })
         .collect()
 }
@@ -187,7 +185,7 @@ struct Inspection {
     warnings: Vec<String>,
 }
 
-fn inspect(inventory: InputView<'_>, requests: &PackCode, opts: &DiffOptions, side: &str) -> Inspection {
+fn inspect(inventory: InputView<'_>, requests: &PackCode<'_>, opts: &DiffOptions, side: &str) -> Inspection {
     let warnings = |diagnostics: &[crate::export::inspection::Diagnostic]| {
         diagnostics
             .iter()
@@ -200,10 +198,11 @@ fn inspect(inventory: InputView<'_>, requests: &PackCode, opts: &DiffOptions, si
             warnings: warnings(inventory.diagnostics()),
         };
     }
+    let requested: BTreeSet<_> = requests.values().map(|(id, _)| *id).collect();
     let swf = inventory.swf();
     let outcome = Exporter::with_deobfuscate(swf, opts.deobfuscate).inspect_as3_inventory(
         inventory,
-        |view| Selection::only(view.packs().map(|pack| pack.id()).filter(|id| requests.contains_key(id))),
+        |view| Selection::only(view.packs().map(|pack| pack.id()).filter(|id| requested.contains(id))),
         |_, pack| ast::as3_bodies(pack, opts.strict),
     );
     Inspection {
@@ -212,7 +211,7 @@ fn inspect(inventory: InputView<'_>, requests: &PackCode, opts: &DiffOptions, si
     }
 }
 
-fn take_unit<'a>(pack: &'a PackEntry, key: &UnitKey, code: &mut PackCode, ast: &mut PackBodies) -> Option<Unit<'a>> {
+fn take_unit<'a>(pack: &'a PackEntry, pack_key: &PackKey, key: &UnitKey, code: &mut PackCode<'_>, ast: &mut PackBodies) -> Option<Unit<'a>> {
     let MethodEntry {
         owner,
         name,
@@ -222,7 +221,7 @@ fn take_unit<'a>(pack: &'a PackEntry, key: &UnitKey, code: &mut PackCode, ast: &
         has_body,
         ..
     } = pack.units.get(key)?;
-    let code = code.get_mut(&pack.id)?.remove(key)?;
+    let code = code.get_mut(pack_key)?.1.remove(key)?;
     let ast = ast.get_mut(&pack.id).and_then(|bodies| {
         let i = bodies.iter().position(|(candidate, _)| candidate == owner)?;
         Some(bodies.swap_remove(i).1)
@@ -480,6 +479,7 @@ fn diff_as2(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
 fn as2_unit<'a>(swf: &Swf, entry: &'a As2Entry, fields: &std::cell::OnceCell<Uninitialized>, opts: &DiffOptions) -> Unit<'a> {
     let source = &entry.source;
     let actions = source.actions_with(swf, opts.deobfuscate);
+    let record = swf.tag(&source.tag).and_then(|tag| tag.body.get(source.start..source.end.min(tag.body.len())).map(|body| (source.start, body)));
     let ast = if opts.strict && opts.script_mode == ScriptMode::Pcode {
         None
     } else {
@@ -493,11 +493,11 @@ fn as2_unit<'a>(swf: &Swf, entry: &'a As2Entry, fields: &std::cell::OnceCell<Uni
         Some(ast::as2_body(&actions, source, uninit, opts))
     };
     let code = Code {
-        raw: format_as2_pcode(&actions, true),
+        raw: format_as2_pcode(&actions, true, record),
         normalized: if opts.strict {
             Vec::new()
         } else {
-            format_as2_pcode(&actions, false)
+            format_as2_pcode(&actions, false, record)
         },
     };
     Unit {
@@ -515,8 +515,14 @@ fn equivalent(a: &Unit<'_>, b: &Unit<'_>, ast_healthy: bool) -> bool {
     if a.code.normalized == b.code.normalized {
         return true;
     }
-    // Activation layouts and nested signatures carry information the body printer can omit.
-    let structural = |line: &String| line.starts_with("activation ") || line.starts_with("referenced method ");
+    // The source printer can omit these structures even when both bodies render successfully.
+    let structural = |line: &String| {
+        line.starts_with("activation ")
+            || line.starts_with("referenced method ")
+            || line.starts_with("catch ")
+            || line.starts_with("Jump invalid-")
+            || line.starts_with("If invalid-")
+    };
     ast_healthy
         && a.source(false) == b.source(false)
         && a.code

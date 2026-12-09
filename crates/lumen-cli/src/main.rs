@@ -919,6 +919,15 @@ fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
     } else {
         write_report(&mut io::stdout().lock()).context("writing diff to stdout")?;
     }
+    // An incomplete verdict is an error for a caller that asked for a machine-readable one:
+    // the raw-byte comparison of an unindexable ABC cannot prove "identical".
+    if !report.is_complete() && args.exit_code {
+        eprintln!(
+            "error: {} script comparison(s) incomplete (unparsable or unindexable ABC); the diff verdict is not exhaustive",
+            report.incomplete.len()
+        );
+        std::process::exit(2);
+    }
     Ok(report.has_differences())
 }
 

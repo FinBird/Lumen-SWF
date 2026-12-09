@@ -8,7 +8,6 @@ use lumen::{Compression, SaveOptions, Swf, Tag};
 #[path = "../../lumen/tests/support/api_examples/temp_dir.rs"]
 mod temp_dir;
 use temp_dir::TempDir;
-
 fn movie(path: &Path, value: &str) {
     let source = format!("trace(\"{value}\");");
     let actions = lumen::action::compile::compile(&source, 10, lumen::action::compile::Target::Actions, &[], None)
@@ -137,4 +136,41 @@ fn refuses_an_output_aliased_to_an_input() {
     let ok = diff(root, &["in.swf", "in.swf", "--out", "diff.txt", "--exit-code"]);
     assert_eq!(ok.status.code(), Some(0), "{ok:?}");
     assert_eq!(std::fs::read(root.join("in.swf")).unwrap(), before, "the input must keep its original bytes");
+}
+
+/// A minimal uncompressed SWF whose single DoABC2 payload does not parse.
+fn broken_abc_movie(path: &Path, payload: &[u8]) {
+    let mut bytes = vec![0; 5];
+    bytes.extend_from_slice(payload);
+    let swf = Swf::new(6, Rect { x_min: 0, x_max: 400, y_min: 0, y_max: 300 }, 24.0, 1, vec![Tag::new(code::DO_ABC2, bytes)]);
+    std::fs::write(path, swf.save(&SaveOptions { compression: Compression::None, encrypt: false }).unwrap()).unwrap();
+}
+
+#[test]
+fn incomplete_scripts_exit_2_with_exit_code_and_show_in_both_formats() {
+    let root = TempDir::new("cli-diff-incomplete");
+    let root = root.path();
+    broken_abc_movie(&root.join("a.swf"), &[0xde, 0xad, 0xbe, 0xef]);
+    broken_abc_movie(&root.join("b.swf"), &[0x00, 0x01, 0x02, 0x03, 0x04]);
+
+    // Identical broken bytes: no differences, but the verdict is not exhaustive.
+    let same = diff(root, &["a.swf", "a.swf", "--kinds", "scripts", "--exit-code"]);
+    assert_eq!(same.status.code(), Some(2), "{same:?}");
+    assert!(String::from_utf8_lossy(&same.stderr).contains("incomplete"), "{same:?}");
+
+    // Different broken bytes: the raw-ABC fallback detects the change, still exit 2.
+    let changed = diff(root, &["a.swf", "b.swf", "--kinds", "scripts", "--exit-code"]);
+    assert_eq!(changed.status.code(), Some(2), "{changed:?}");
+    let unified = String::from_utf8(changed.stdout.clone()).unwrap();
+    assert!(unified.contains("[incomplete]") && unified.contains("raw ABC bytes differ"), "{unified}");
+
+    // The stat format counts the entry too.
+    let stat = diff(root, &["a.swf", "b.swf", "--kinds", "scripts", "--format", "stat"]);
+    assert_eq!(stat.status.code(), Some(0), "{stat:?}");
+    assert!(String::from_utf8(stat.stdout.clone()).unwrap().contains("# Incomplete: 1"), "{stat:?}");
+
+    // Without --exit-code the report is written normally (exit 0) with the section shown.
+    let plain = diff(root, &["a.swf", "b.swf", "--kinds", "scripts"]);
+    assert_eq!(plain.status.code(), Some(0), "{plain:?}");
+    assert!(String::from_utf8(plain.stdout.clone()).unwrap().contains("[incomplete]"), "{plain:?}");
 }

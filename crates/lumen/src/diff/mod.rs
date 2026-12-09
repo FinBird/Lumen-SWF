@@ -107,6 +107,7 @@ fn compare(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool) -> Result<D
         assets: Vec::new(),
         scripts: Vec::new(),
         warnings: Vec::new(),
+        incomplete: Vec::new(),
     };
     index::diff_assets(old, new, opts, &mut report);
     if includes(opts, DiffKind::Export(Kind::Scripts)) {
@@ -178,11 +179,28 @@ pub struct DiffReport {
     pub assets: Vec<AssetDiff>,
     pub scripts: Vec<ScriptDiff>,
     pub warnings: Vec<String>,
+    /// Scripts that could not be compared: the ABC failed to parse or its pack enumeration
+    /// was blocked, so only the raw bytes are available. Reported explicitly instead of
+    /// silently reading as "unchanged"; raw-byte equality is recorded when both sides carry
+    /// bytes.
+    pub incomplete: Vec<ScriptIncomplete>,
 }
 
 impl DiffReport {
     pub fn has_differences(&self) -> bool {
-        !self.header.is_empty() || !self.assets.is_empty() || !self.scripts.is_empty()
+        !self.header.is_empty()
+            || !self.assets.is_empty()
+            || !self.scripts.is_empty()
+            || self.incomplete.iter().any(|i| i.raw_bytes_differ != Some(false))
+    }
+
+    /// Whether every script of both inputs was actually compared. `false` means at least one
+    /// ABC could not be indexed (parse failure or blocked enumeration) — the run may still be
+    /// free of differences (`has_differences` false), but the verdict only rests on the
+    /// raw-byte comparison of that ABC, so a caller needing a certain verdict must treat it
+    /// as an error.
+    pub fn is_complete(&self) -> bool {
+        self.incomplete.is_empty()
     }
 }
 
@@ -247,6 +265,21 @@ pub struct ScriptDiff {
     pub key: String,
     pub language: ScriptLanguage,
     pub change: ScriptChange,
+}
+
+/// A script comparison that could not be completed: the ABC did not parse or its pack
+/// enumeration was blocked, so only the raw ABC bytes are available. `side` names the side
+/// the failure is on (`old`, `new`, or `both`); `location` is the ABC tag's path such as
+/// `[12]`, and `reason` the parse/enumeration failure. `raw_bytes_differ` compares the exact
+/// ABC payloads when both sides carry readable bytes — `Some(true)` counts as a difference
+/// for exit codes, `Some(false)` keeps the run's "identical" verdict, `None` (unreadable
+/// payload on one side) counts as a difference because the change cannot be ruled out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScriptIncomplete {
+    pub side: String,
+    pub location: String,
+    pub reason: String,
+    pub raw_bytes_differ: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

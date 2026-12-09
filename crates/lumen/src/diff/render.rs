@@ -11,7 +11,11 @@ pub(super) fn format_stat(report: &DiffReport, out: &mut dyn Write) -> io::Resul
         out,
         "# Summary: {} added, {} removed, {} modified, {} renamed, {} cosmetic suppressed, {} p-code fallbacks",
         s.added, s.removed, s.modified, s.renamed, s.cosmetic_suppressed, s.fallback_to_pcode
-    )
+    )?;
+    if !report.incomplete.is_empty() {
+        writeln!(out, "# Incomplete: {} uncomparable script{}", report.incomplete.len(), if report.incomplete.len() == 1 { "" } else { "s" })?;
+    }
+    Ok(())
 }
 
 pub(super) fn format_unified(report: &DiffReport, out: &mut dyn Write) -> io::Result<()> {
@@ -76,8 +80,7 @@ pub(super) fn format_unified(report: &DiffReport, out: &mut dyn Write) -> io::Re
     }
     if !report.scripts.is_empty() {
         writeln!(out, "\n[scripts]")?;
-    }
-    for script in &report.scripts {
+    }    for script in &report.scripts {
         let language = match script.language {
             ScriptLanguage::As2 => "as2",
             ScriptLanguage::As3 => "as3",
@@ -158,6 +161,17 @@ pub(super) fn format_unified(report: &DiffReport, out: &mut dyn Write) -> io::Re
                 writeln!(out)?;
                 write_hunks(&view.hunks, out)?;
             }
+        }
+    }
+    if !report.incomplete.is_empty() {
+        writeln!(out, "\n[incomplete]")?;
+        for entry in &report.incomplete {
+            let bytes = match entry.raw_bytes_differ {
+                Some(true) => "raw ABC bytes differ",
+                Some(false) => "raw ABC bytes identical",
+                None => "raw ABC bytes unavailable on one side",
+            };
+            writeln!(out, "! {} {}: {} ({})", entry.side, plain(&entry.location), plain(&entry.reason), bytes)?;
         }
     }
     if !report.warnings.is_empty() {
