@@ -377,6 +377,22 @@ pub fn write_stat_with_limit(report: &DiffReport, out: &mut dyn Write, summary_l
     render::format_stat(report, out, summary_limit)
 }
 
+/// Schema version of the `--format json` envelope. A change here is a breaking change for
+/// consumers; additive fields within the same version are not.
+pub const JSON_SCHEMA_VERSION: u32 = 1;
+
+/// Machine-readable report: the whole [`DiffReport`], the semantic summary, and the
+/// envelope version. The report data is always complete; only the summary entries obey
+/// `summary_limit`, exactly like the text formats.
+pub fn write_json(report: &DiffReport, out: &mut dyn Write) -> std::io::Result<()> {
+    write_json_with_limit(report, out, DEFAULT_SUMMARY_LIMIT)
+}
+
+/// Like [`write_json`], with an explicit semantic-summary entry cap (`0` shows all).
+pub fn write_json_with_limit(report: &DiffReport, out: &mut dyn Write, summary_limit: usize) -> std::io::Result<()> {
+    render::format_json(report, out, summary_limit)
+}
+
 /// Complete, deterministic, serializable diff result shared by CLI and GUI callers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DiffReport {

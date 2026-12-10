@@ -1,10 +1,34 @@
 use std::borrow::Cow;
 use std::io::{self, Write};
 
+use serde::Serialize;
+
 use super::{
     AbcMetaChange, AssetChange, BindingChange, CodeViewKind, DiffLine, DiffReport, FallbackReason, FieldChange, ImageDiff, ScriptChange, ScriptDiff, ScriptLanguage,
-    SemanticVerdict, TextHunk, UnitDiff,
+    SemanticSummary, SemanticVerdict, TextHunk, UnitDiff,
 };
+
+/// The `--format json` envelope: the version tag first, then the derived semantic summary,
+/// then every field of the report flattened beside them. Flattening keeps the report's own
+/// field names (`summary`, `header`, `swf`, `bindings`, `abc`, `assets`, `scripts`,
+/// `warnings`, `incomplete`) so consumers can address parts directly.
+#[derive(Serialize)]
+struct JsonEnvelope<'a> {
+    schema_version: u32,
+    semantic_summary: SemanticSummary,
+    #[serde(flatten)]
+    report: &'a DiffReport,
+}
+
+pub(super) fn format_json(report: &DiffReport, out: &mut dyn Write, summary_limit: usize) -> io::Result<()> {
+    let envelope = JsonEnvelope {
+        schema_version: super::JSON_SCHEMA_VERSION,
+        semantic_summary: report.semantic_summary(summary_limit),
+        report,
+    };
+    serde_json::to_writer_pretty(&mut *out, &envelope).map_err(io::Error::other)?;
+    writeln!(out)
+}
 
 pub(super) fn format_stat(report: &DiffReport, out: &mut dyn Write, summary_limit: usize) -> io::Result<()> {
     let s = &report.summary;

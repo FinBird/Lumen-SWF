@@ -2228,6 +2228,7 @@ dependencies = [
  "clap",
  "lumen",
  "mimalloc",
+ "serde_json",
 ]
 
 [[package]]

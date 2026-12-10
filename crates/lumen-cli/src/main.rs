@@ -909,6 +909,7 @@ enum DiffMode {
 enum DiffFormat {
     Unified,
     Stat,
+    Json,
 }
 
 fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
@@ -977,6 +978,7 @@ fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
         match args.format {
             DiffFormat::Unified => diff::write_unified_with_limit(&report, out, args.summary_limit)?,
             DiffFormat::Stat => diff::write_stat_with_limit(&report, out, args.summary_limit)?,
+            DiffFormat::Json => diff::write_json_with_limit(&report, out, args.summary_limit)?,
         }
         out.flush()
     };

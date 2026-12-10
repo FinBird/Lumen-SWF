@@ -843,3 +843,49 @@ fn export_visuals_writes_a_png_triple_per_changed_image() {
     assert_eq!(same.status.code(), Some(0), "{same:?}");
     assert!(!root.join("empty").exists(), "{same:?}");
 }
+
+#[test]
+fn json_format_is_a_versioned_envelope_and_mirrors() {
+    let root = TempDir::new("cli-diff-json");
+    let root = root.path();
+    movie(&root.join("old.swf"), "old");
+    movie(&root.join("new.swf"), "new");
+
+    let forward = diff(root, &["old.swf", "new.swf", "--format", "json", "--exit-code"]);
+    assert_eq!(forward.status.code(), Some(1), "{forward:?}");
+    let text = String::from_utf8(forward.stdout.clone()).unwrap();
+    let forward: serde_json::Value =
+        serde_json::from_str(&text).unwrap_or_else(|error| panic!("{error}: {text}"));
+    assert_eq!(forward["schema_version"], 1, "{forward}");
+    assert!(forward["semantic_summary"]["groups"].is_array(), "{forward}");
+    assert!(!forward["semantic_summary"]["groups"].as_array().unwrap().is_empty(), "{forward}");
+    assert!(forward["summary"]["modified"].as_u64().unwrap() >= 1, "{forward}");
+    assert!(!forward["scripts"].as_array().unwrap().is_empty(), "{forward}");
+
+    // A self-diff is a complete, empty envelope and still exits 0.
+    let same = diff(root, &["old.swf", "old.swf", "--format", "json", "--exit-code"]);
+    assert_eq!(same.status.code(), Some(0), "{same:?}");
+    let same: serde_json::Value = serde_json::from_str(&String::from_utf8(same.stdout).unwrap()).unwrap();
+    assert_eq!(same["schema_version"], 1, "{same}");
+    assert_eq!(same["summary"]["modified"], 0, "{same}");
+    assert!(same["semantic_summary"]["groups"].as_array().unwrap().is_empty(), "{same}");
+    assert!(same["scripts"].as_array().unwrap().is_empty(), "{same}");
+
+    // Reversing the sides mirrors the envelope: same counts, same number of script entries.
+    let reverse = diff(root, &["new.swf", "old.swf", "--format", "json", "--exit-code"]);
+    assert_eq!(reverse.status.code(), Some(1), "{reverse:?}");
+    let reverse: serde_json::Value =
+        serde_json::from_str(&String::from_utf8(reverse.stdout).unwrap()).unwrap();
+    assert_eq!(reverse["schema_version"], 1, "{reverse}");
+    assert_eq!(reverse["summary"], forward["summary"], "the summary mirrors");
+    assert_eq!(
+        reverse["scripts"].as_array().unwrap().len(),
+        forward["scripts"].as_array().unwrap().len(),
+        "{reverse}"
+    );
+    assert_eq!(
+        reverse["semantic_summary"]["groups"].as_array().unwrap().len(),
+        forward["semantic_summary"]["groups"].as_array().unwrap().len(),
+        "{reverse}"
+    );
+}
