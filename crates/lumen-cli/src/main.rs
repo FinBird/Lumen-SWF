@@ -854,7 +854,7 @@ fn parse_batch_manifest(manifest: &Path) -> Result<Vec<lumen::export::batch::Bat
 struct DiffArgs {
     old: PathBuf,
     new: PathBuf,
-    /// Comma-separated categories, including header and export kinds
+    /// Comma-separated categories to compare (see the list below; default: all)
     #[arg(long, value_delimiter = ',')]
     kinds: Vec<String>,
     /// Script view to emit
@@ -866,7 +866,7 @@ struct DiffArgs {
     /// Minimum rename similarity in percent (0 disables rename pairing)
     #[arg(long, default_value_t = 75.0)]
     rename_threshold: f64,
-    /// Show cosmetic changes, including pure character ID shifts
+    /// Show cosmetic changes (ID shifts, position metadata, implicit this, slot renumbering)
     #[arg(long)]
     show_cosmetic: bool,
     /// Compare script registers, offsets, and debug instructions verbatim
@@ -881,9 +881,10 @@ struct DiffArgs {
     /// Representative entries per semantic summary group (0 shows all)
     #[arg(long, default_value_t = lumen::diff::DEFAULT_SUMMARY_LIMIT)]
     summary_limit: usize,
+    /// Output format: unified diff, stat summary, or machine-readable JSON
     #[arg(long, value_enum, default_value = "unified")]
     format: DiffFormat,
-    /// Export `<key>.old.png`, `<key>.new.png`, and `<key>.diff.png` for every changed image
+    /// Export `<key>.old.png`, `<key>.new.png`, and `<key>.diff.png` for changed images (requires images)
     #[arg(long, value_name = "DIR")]
     export_visuals: Option<PathBuf>,
     /// Write to this file instead of stdout
@@ -950,6 +951,12 @@ fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
         filter: args.filter,
         context_lines: args.context,
     };
+    if args.export_visuals.is_some()
+        && !opts.kinds.is_empty()
+        && !opts.kinds.contains(&DiffKind::Export(lumen::export::Kind::Images))
+    {
+        eprintln!("warning: --export-visuals has no effect when --kinds excludes images");
+    }
     let old = Input::open(&args.old)?;
     let new = Input::open(&args.new)?;
     // Only the open handles stay alive after parsing, except when `--export-visuals` asks
@@ -974,6 +981,16 @@ fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
         Some(pool) => diff::diff_swfs_with_pool(pool, &old_swf, &new_swf, &opts)?,
         None => diff::diff_swfs(&old_swf, &new_swf, &opts)?,
     };
+    // The parsed models are needed again only when `--export-visuals` asks for the decoded
+    // image tags. Without it they are released right here, matching the parse comment.
+    let models = match args.export_visuals {
+        Some(_) => Some((old_swf, new_swf)),
+        None => {
+            drop(old_swf);
+            drop(new_swf);
+            None
+        }
+    };
     let write_report = |out: &mut dyn Write| {
         match args.format {
             DiffFormat::Unified => diff::write_unified_with_limit(&report, out, args.summary_limit)?,
@@ -988,8 +1005,8 @@ fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
     } else {
         write_report(&mut io::stdout().lock()).context("writing diff to stdout")?;
     }
-    if let Some(dir) = &args.export_visuals {
-        export_visuals(dir, &old_swf, &new_swf, &report)?;
+    if let (Some(models), Some(dir)) = (models.as_ref(), args.export_visuals.as_ref()) {
+        export_visuals(dir, &models.0, &models.1, &report)?;
     }
     // An incomplete verdict is an error for a caller that asked for a machine-readable one:
     // the raw-byte comparison of an unindexable ABC cannot prove "identical".

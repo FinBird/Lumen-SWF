@@ -266,14 +266,11 @@ impl DiffReport {
                         };
                         script_slots[slot].push((rank, format!("{} {}", script.key, unit.name)));
                     }
-                    // Compiler position metadata drift is folded, so it leaves no unit: its
-                    // cosmetic field changes are counted per script instead.
-                    let folded = structure
-                        .iter()
-                        .filter(|f| f.field.ends_with(" (cosmetic)"))
-                        .count();
-                    for index in 0..folded {
-                        script_slots[6].push((0, format!("{} <structure #{}>", script.key, index + 1)));
+                    // Cosmetic structure drift is folded, so it leaves no unit: its fields are
+                    // listed per script in the cosmetic group instead.
+                    for field in structure.iter().filter(|f| f.field.ends_with(" (cosmetic)")) {
+                        let name = field.field.strip_suffix(" (cosmetic)").unwrap_or(&field.field);
+                        script_slots[6].push((0, format!("{} {name}", script.key)));
                     }
                 }
             }

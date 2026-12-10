@@ -562,42 +562,11 @@ fn structure_changes(
             old: old.cloned().unwrap_or_default(),
             new: new.cloned().unwrap_or_default(),
         };
-        // Compiler position metadata drift is folded per mode: dropped (counted cosmetic) by
-        // default, kept annotated under --show-cosmetic, verbatim under --strict. One-sided
-        // metadata (added/removed entries) never matches the drift predicate.
-        if key.ends_with(" metadata")
-            && old.zip(new).is_some_and(|(o, n)| is_compiler_position_metadata_drift(o, n))
-        {
-            if opts.strict {
-                fields.push(field(key));
-            } else if opts.show_cosmetic {
-                fields.push(field(&format!("{key} (cosmetic)")));
-            } else {
-                cosmetic += 1;
-            }
-        } else if old.zip(new).is_some_and(|(o, n)| is_slot_renumber_only(o, n))
-            && a.is_some_and(|pack| pack.instance_slot_keys.contains(key))
-            && b.is_some_and(|pack| pack.instance_slot_keys.contains(key))
-        {
-            // An instance field whose automatic slot id moved: the trait list order changed,
-            // the member is the same. Static and script-level slots keep their ids tied to
-            // their own declaration layouts, so they are never folded here.
-            if opts.strict {
-                fields.push(field(key));
-            } else if opts.show_cosmetic {
-                fields.push(field(&format!("{key} (cosmetic)")));
-            } else {
-                cosmetic += 1;
-            }
-        } else if old.zip(new).is_some_and(|(o, n)| {
-            let is_instance_slot = a.is_some_and(|pack| pack.instance_slot_keys.contains(key))
-                && b.is_some_and(|pack| pack.instance_slot_keys.contains(key));
-            is_numeric_default_equiv(o, n, is_instance_slot)
-        }) {
-            // The same numeric initializer spelled differently (`double(...)` for an exact
-            // integer vs `Integer(...)`): identical after the declared type's coercion, so a
-            // spelling difference rather than a default change. An instance slot id that
-            // moved in the same edit is already folded by the slot rule above.
+        // Cosmetic structure drift is folded per mode: dropped (counted cosmetic) by default,
+        // kept annotated under --show-cosmetic, verbatim under --strict. One-sided entries
+        // (added/removed metadata or a field appearing on one side only) never match.
+        let is_cosmetic = old.zip(new).is_some_and(|(o, n)| is_cosmetic_structure_change(key, o, n, a, b));
+        if is_cosmetic {
             if opts.strict {
                 fields.push(field(key));
             } else if opts.show_cosmetic {
@@ -610,6 +579,27 @@ fn structure_changes(
         }
     }
     (fields, cosmetic)
+}
+
+/// Whether a one-sided-matched structure pair is layout noise: compiler position metadata
+/// drift, an instance slot id that merely moved with the declaration order, or the same
+/// exact integer default spelled in another number domain.
+fn is_cosmetic_structure_change(
+    key: &str,
+    old: &str,
+    new: &str,
+    a: Option<&PackEntry>,
+    b: Option<&PackEntry>,
+) -> bool {
+    if key.ends_with(" metadata") && is_compiler_position_metadata_drift(old, new) {
+        return true;
+    }
+    let is_instance_slot = a.is_some_and(|pack| pack.instance_slot_keys.contains(key))
+        && b.is_some_and(|pack| pack.instance_slot_keys.contains(key));
+    if is_instance_slot && is_slot_renumber_only(old, new) {
+        return true;
+    }
+    is_numeric_default_equiv(old, new, is_instance_slot)
 }
 
 /// Two rendered slot/const diagnostics whose initializer is the same integer value written
@@ -680,17 +670,13 @@ fn integer_value(token: &str) -> Option<i128> {
 /// surrounding type/default text is identical and both sides carry an id, but the ids
 /// differ. A missing id (one side has no `[slot ...]` suffix) is a real layout difference.
 fn is_slot_renumber_only(old: &str, new: &str) -> bool {
-    fn split(value: &str) -> Option<(&str, &str)> {
-        let (prefix, digits) = value.rsplit_once(" [slot ")?;
-        let digits = digits.strip_suffix(']')?;
-        (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some((prefix, digits))
-    }
-    match (split(old), split(new)) {
-        (Some((old_prefix, old_id)), Some((new_prefix, new_id))) => {
-            old_prefix == new_prefix && old_id != new_id
-        }
-        _ => false,
-    }
+    let (old_prefix, Some(old_id)) = split_slot_suffix(old) else {
+        return false;
+    };
+    let (new_prefix, Some(new_id)) = split_slot_suffix(new) else {
+        return false;
+    };
+    old_prefix == new_prefix && old_id != new_id
 }
 
 type PackCode = BTreeMap<PackKey, (PackId, BTreeMap<UnitKey, Code>)>;
@@ -1280,41 +1266,81 @@ fn equivalent(a: &Unit<'_>, b: &Unit<'_>, ast_healthy: bool, normalized: Option<
     }
     if !ast_healthy
         || (a.source(false) != b.source(false)
-            && !as_lines_eq_ignoring_this(a.source(false), b.source(false)))
+            && !as_lines_eq_ignoring_this(
+                a.signature,
+                b.signature,
+                a.source(false),
+                b.source(false),
+            ))
     {
         return false;
     }
     structural_eq(&a.code.normalized, &b.code.normalized)
 }
 
-/// Identifiers a method body declares locally: `var` bindings and the quoted parameter
-/// names of its rendered signature line. Locals the decompiler generates are `local<N>`
-/// and `param<N>`; the stripper keeps those names untouched without listing them here.
-fn declared_identifiers(lines: &[String]) -> BTreeSet<String> {
+/// Identifiers a method body declares locally: `var` bindings and every quoted parameter
+/// name of the rendered signature (`("a": QName(...), "state": QName(...))`). Locals the
+/// decompiler generates are `local<N>` and `param<N>`; the stripper keeps those names
+/// untouched without listing them here.
+fn declared_identifiers(signature: &str, lines: &[String]) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
+    // Parameter names are every `"<ident>":` in the signature (after the first one, the
+    // following parameters are preceded by `, ` rather than `(`, so the scan is quote-based).
+    let mut offset = 0;
+    while let Some(index) = signature[offset..].find('"') {
+        let start = offset + index;
+        let after = &signature[start + 1..];
+        let Some(end) = after.find('"') else {
+            break;
+        };
+        let ident = &after[..end];
+        let tail = after[end + 1..].trim_start();
+        if tail.starts_with(':') && is_plain_identifier(ident) {
+            names.insert(ident.to_owned());
+        }
+        offset = start + 1;
+    }
     for line in lines {
         let mut rest = line.as_str();
-        while let Some(index) = rest.find("var ") {
-            let after = &rest[index + 4..];
-            let ident = identifier_prefix(after);
-            if !ident.is_empty() {
-                names.insert(ident.to_owned());
+        let mut previous: Option<char> = None;
+        while let Some(ch) = rest.chars().next() {
+            if rest.starts_with("//") || rest.starts_with("/*") {
+                break;
             }
-            rest = after;
-        }
-        if line.starts_with("signature ") {
-            let mut rest = line.as_str();
-            while let Some(index) = rest.find("(\"") {
-                let after = &rest[index + 2..];
-                let Some(end) = after.find('"') else {
-                    break;
-                };
-                let ident = &after[..end];
-                let tail = after[end + 1..].trim_start();
-                if tail.starts_with(':') && is_plain_identifier(ident) {
-                    names.insert(ident.to_owned());
+            if matches!(ch, '\'' | '"' | '§') {
+                let mut escaped = false;
+                let len = rest
+                    .char_indices()
+                    .skip(1)
+                    .find_map(|(index, c)| {
+                        let end = !escaped && c == ch;
+                        escaped = !escaped && c == '\\';
+                        end.then_some(index + c.len_utf8())
+                    })
+                    .unwrap_or(rest.len());
+                rest = &rest[len..];
+                previous = Some(ch);
+                continue;
+            }
+            if ch.is_alphanumeric() || matches!(ch, '_' | '$') {
+                let len = identifier_prefix(rest).len();
+                let word = &rest[..len];
+                let after = &rest[len..];
+                let starts_token =
+                    previous.is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '_' | '$')));
+                if word == "var" && starts_token {
+                    let ident = identifier_prefix(after.trim_start());
+                    if !ident.is_empty() {
+                        names.insert(ident.to_owned());
+                    }
                 }
-                rest = &after[end..];
+                rest = after;
+                previous = word.chars().last();
+                continue;
+            }
+            rest = &rest[ch.len_utf8()..];
+            if !ch.is_whitespace() {
+                previous = Some(ch);
             }
         }
     }
@@ -1411,39 +1437,23 @@ fn strip_implicit_this(line: &str, shadowed: &BTreeSet<String>) -> String {
 }
 
 /// Symmetric AST-text equality modulo the implicit receiver. Declared locals/parameters are
-/// collected from both sides, so a name that is shadowed anywhere is never stripped.
+/// collected from both signatures and both bodies, so a name that is shadowed anywhere is
+/// never stripped.
 ///
-/// Standalone `++x`/`x++`/`--x`/`x--`/`x += 1`/`x = x + 1` statements are canonicalized and
-/// compared as a multiset: the printer may place an update before or after an adjacent
-/// branch even though the bytecode order is the same. Their targets and count must still
-/// match exactly, so an added, removed, or retargeted update stays a real difference.
-fn as_lines_eq_ignoring_this(a: &[String], b: &[String]) -> bool {
-    if a.is_empty() || b.is_empty() {
+/// Standalone `++x`/`x++`/`--x`/`x--`/`x += 1`/`x = x + 1` statements are canonicalized so
+/// their prefix/postfix/compound spellings compare equal **at the same position**. The
+/// comparison stays positional: that is what proves the bytecode order is unchanged (a
+/// statement moved across a branch is a real difference, not cosmetic noise).
+fn as_lines_eq_ignoring_this(a_signature: &str, b_signature: &str, a: &[String], b: &[String]) -> bool {
+    if a.len() != b.len() || a.is_empty() {
         return false;
     }
-    let mut shadowed = declared_identifiers(a);
-    shadowed.extend(declared_identifiers(b));
-    let left = split_canonical(a, &shadowed);
-    let right = split_canonical(b, &shadowed);
-    left == right
-}
-
-/// One body split into the positional statement text and the update markers (canonical
-/// `++`/`--` statements, compared as a sorted multiset).
-fn split_canonical(lines: &[String], shadowed: &BTreeSet<String>) -> (Vec<String>, Vec<String>) {
-    const MARK: char = '\u{1}';
-    let mut body = Vec::with_capacity(lines.len());
-    let mut updates = Vec::new();
-    for line in lines {
-        let canonical = canonicalize_update(&strip_implicit_this(line, shadowed));
-        if canonical.starts_with(MARK) {
-            updates.push(canonical);
-        } else {
-            body.push(canonical);
-        }
-    }
-    updates.sort();
-    (body, updates)
+    let mut shadowed = declared_identifiers(a_signature, a);
+    shadowed.extend(declared_identifiers(b_signature, b));
+    a.iter().zip(b).all(|(left, right)| {
+        canonicalize_update(&strip_implicit_this(left, &shadowed))
+            == canonicalize_update(&strip_implicit_this(right, &shadowed))
+    })
 }
 
 /// Rewrites a standalone update statement to an order-independent marker:
@@ -1740,72 +1750,80 @@ mod cosmetic_tests {
         values.iter().copied().map(str::to_owned).collect()
     }
 
+    fn eq(one: &[&str], two: &[&str]) -> bool {
+        as_lines_eq_ignoring_this("", "", &lines(one), &lines(two))
+    }
+
+    fn eq_sig(signature: &str, one: &[&str], two: &[&str]) -> bool {
+        as_lines_eq_ignoring_this(signature, signature, &lines(one), &lines(two))
+    }
+
     #[test]
     fn implicit_and_explicit_receivers_compare_equal() {
-        assert!(as_lines_eq_ignoring_this(
-            &lines(&["signature () -> * [flags 00]", "return audioPlayer;"]),
-            &lines(&["signature () -> * [flags 00]", "return this.audioPlayer;"]),
+        assert!(eq(&["return audioPlayer;"], &["return this.audioPlayer;"]));
+        assert!(eq(
+            &["this._state = CombatStates.WAITING_CALL;"],
+            &["_state = CombatStates.WAITING_CALL;"],
         ));
-        assert!(as_lines_eq_ignoring_this(
-            &lines(&["this._state = CombatStates.WAITING_CALL;"]),
-            &lines(&["_state = CombatStates.WAITING_CALL;"]),
-        ));
-        assert!(as_lines_eq_ignoring_this(
-            &lines(&["this._openCombatData.handler.call(this.resultInfo.finished);"]),
-            &lines(&["_openCombatData.handler.call(resultInfo.finished);"]),
+        assert!(eq(
+            &["this._openCombatData.handler.call(this.resultInfo.finished);"],
+            &["_openCombatData.handler.call(resultInfo.finished);"],
         ));
     }
 
     #[test]
     fn receiver_rewrite_is_symmetric() {
-        let explicit = lines(&["this.cache.put(this.key, this.value);"]);
-        let implicit = lines(&["cache.put(key, value);"]);
-        assert!(as_lines_eq_ignoring_this(&explicit, &implicit));
-        assert!(as_lines_eq_ignoring_this(&implicit, &explicit));
-        assert!(!as_lines_eq_ignoring_this(&explicit, &lines(&["cache.put(otherKey, value);"])));
+        let explicit = ["this.cache.put(this.key, this.value);"];
+        let implicit = ["cache.put(key, value);"];
+        assert!(eq(&explicit, &implicit));
+        assert!(eq(&implicit, &explicit));
+        assert!(!eq(&explicit, &["cache.put(otherKey, value);"]));
     }
 
     #[test]
     fn shadowed_or_generated_names_keep_the_receiver() {
         // A parameter named like the field: `this.state` means the field and `state` the
         // parameter, so the receiver must not be stripped.
-        let shadowed = lines(&[
-            "signature method [attributes 0] (\"state\": QName(PackageNamespace(\"\"),\"String\")) -> * [flags 08]",
-            "return this.state;",
-        ]);
-        let bare = lines(&[
-            "signature method [attributes 0] (\"state\": QName(PackageNamespace(\"\"),\"String\")) -> * [flags 08]",
-            "return state;",
-        ]);
-        assert!(!as_lines_eq_ignoring_this(&shadowed, &bare), "a shadowed field name cannot be folded");
+        let single =
+            "method [attributes 0] \"demo:Demo/run\" (\"state\": QName(PackageNamespace(\"\"),\"String\")) -> * [flags 08]";
+        assert!(!eq_sig(single, &["return this.state;"], &["return state;"]), "a shadowed field name cannot be folded");
+
+        // Every parameter in a multi-parameter signature shadows, not just the first.
+        let multi = "method [attributes 0] \"demo:Demo/run\" (\"a\": QName(PackageNamespace(\"\"),\"int\"), \"state\": QName(PackageNamespace(\"\"),\"String\")) -> * [flags 08]";
+        assert!(!eq_sig(multi, &["return this.state;"], &["return state;"]), "the second parameter must shadow too");
+        // A member no parameter names still folds.
+        assert!(eq_sig(multi, &["return this.alpha;"], &["return alpha;"]));
 
         // Generated locals are always local<N>; keep them as written.
-        assert!(!as_lines_eq_ignoring_this(
-            &lines(&["return this.local0;"]),
-            &lines(&["return local0;"]),
-        ));
+        assert!(!eq(&["return this.local0;"], &["return local0;"]));
     }
 
     #[test]
     fn strings_comments_and_member_chains_are_untouched() {
-        assert!(!as_lines_eq_ignoring_this(
-            &lines(&["trace(\"this.value\");"]),
-            &lines(&["trace(\"value\");"]),
+        assert!(!eq(&["trace(\"this.value\");"], &["trace(\"value\");"]));
+        assert!(!eq(&["// this.value stays"], &["// value stays"]));
+        assert!(!eq(&["obj.this.value;"], &["obj.value;"]));
+    }
+
+    #[test]
+    fn var_declarations_shadow_members_with_token_boundaries() {
+        assert!(!eq(
+            &["var state:String;", "return this.state;"],
+            &["var state:String;", "return state;"],
         ));
-        assert!(!as_lines_eq_ignoring_this(
-            &lines(&["// this.value stays"]),
-            &lines(&["// value stays"]),
-        ));
-        assert!(!as_lines_eq_ignoring_this(
-            &lines(&["obj.this.value;"]),
-            &lines(&["obj.value;"]),
+        // `myvar` is not a `var` declaration; it must not shadow the field.
+        assert!(eq(&["myvar(state);", "return this.state;"], &["myvar(state);", "return state;"]));
+        // A `var` inside a string is not a declaration either.
+        assert!(eq(
+            &["trace(\"var state\");", "return this.state;"],
+            &["trace(\"var state\");", "return state;"],
         ));
     }
 
     #[test]
     fn different_line_counts_are_not_equivalent() {
-        assert!(!as_lines_eq_ignoring_this(&lines(&["return this.a;"]), &lines(&["return a;", "return b;"])));
-        assert!(!as_lines_eq_ignoring_this(&[], &[]));
+        assert!(!eq(&["return this.a;"], &["return a;", "return b;"]));
+        assert!(!eq(&[], &[]));
     }
 
     #[test]
@@ -1836,24 +1854,29 @@ mod numeric_and_update_tests {
     }
 
     #[test]
-    fn standalone_updates_ignore_print_order_but_not_target_or_count() {
-        // The printer may place a bytecode-identical decrement after the branch header.
-        assert!(as_lines_eq_ignoring_this(
-            &lines(&["effectnm = effectnm - 1;", "if(this.effectnm <= 0)", "{"]),
-            &lines(&["if(this.effectnm <= 0)", "--this.effectnm;", "{"]),
+    fn standalone_updates_fold_at_the_same_position_and_reject_reordering() {
+        let eq = |one: &[&str], two: &[&str]| {
+            as_lines_eq_ignoring_this("", "", &lines(one), &lines(two))
+        };
+        // Same statement position, different update spelling: the bytecode order is unchanged.
+        assert!(eq(
+            &["effectnm = effectnm - 1;", "if(this.effectnm <= 0)"],
+            &["--this.effectnm;", "if(this.effectnm <= 0)"],
         ));
-        assert!(as_lines_eq_ignoring_this(
-            &lines(&["this.totalCount = this.totalCount - 1;", "if(this.totalCount == 0)"]),
-            &lines(&["if(this.totalCount == 0)", "--this.totalCount;"]),
+        assert!(eq(
+            &["   this.totalCount = this.totalCount - 1;", "if(this.totalCount == 0)"],
+            &["   --this.totalCount;", "if(this.totalCount == 0)"],
         ));
+        // A moved update changes execution order: it stays a real difference.
+        assert!(!eq(&["--x;", "if(x <= 0)"], &["if(x <= 0)", "--x;"]));
         // A different target, a different magnitude, or an added update stays real.
-        assert!(!as_lines_eq_ignoring_this(&lines(&["x = x - 1;"]), &lines(&["--y;"])));
-        assert!(!as_lines_eq_ignoring_this(&lines(&["x = x - 2;"]), &lines(&["--x;"])));
-        assert!(!as_lines_eq_ignoring_this(&lines(&["--x;", "return;"]), &lines(&["return;"])));
+        assert!(!eq(&["x = x - 1;"], &["--y;"]));
+        assert!(!eq(&["x = x - 2;"], &["--x;"]));
+        assert!(!eq(&["--x;", "return;"], &["return;"]));
         // Value-consuming updates are not standalone statements.
-        assert!(!as_lines_eq_ignoring_this(&lines(&["if(--x <= 0)"]), &lines(&["if(x-- <= 0)"])));
-        assert!(!as_lines_eq_ignoring_this(&lines(&["y = x++;"]), &lines(&["y = ++x;"])));
-        assert!(!as_lines_eq_ignoring_this(&lines(&["arr[i]++;"]), &lines(&["--arr[i];"])));
+        assert!(!eq(&["if(--x <= 0)"], &["if(x-- <= 0)"]));
+        assert!(!eq(&["y = x++;"], &["y = ++x;"]));
+        assert!(!eq(&["arr[i]++;", "return;"], &["--arr[i];", "return;"]));
     }
 
     #[test]
