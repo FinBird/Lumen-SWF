@@ -589,10 +589,15 @@ fn structure_changes(
             } else {
                 cosmetic += 1;
             }
-        } else if old.zip(new).is_some_and(|(o, n)| is_numeric_default_equiv(o, n)) {
+        } else if old.zip(new).is_some_and(|(o, n)| {
+            let is_instance_slot = a.is_some_and(|pack| pack.instance_slot_keys.contains(key))
+                && b.is_some_and(|pack| pack.instance_slot_keys.contains(key));
+            is_numeric_default_equiv(o, n, is_instance_slot)
+        }) {
             // The same numeric initializer spelled differently (`double(...)` for an exact
             // integer vs `Integer(...)`): identical after the declared type's coercion, so a
-            // spelling difference rather than a default change.
+            // spelling difference rather than a default change. An instance slot id that
+            // moved in the same edit is already folded by the slot rule above.
             if opts.strict {
                 fields.push(field(key));
             } else if opts.show_cosmetic {
@@ -609,9 +614,11 @@ fn structure_changes(
 
 /// Two rendered slot/const diagnostics whose initializer is the same integer value written
 /// in two number domains (`double(<bits>)` vs `Integer(...)`/`UInteger(...)`), with an
-/// identical declared type and slot id. A non-integral, negative zero, NaN, or inexact
-/// `double` never matches, so a real default change still surfaces.
-fn is_numeric_default_equiv(old: &str, new: &str) -> bool {
+/// identical declared type. A non-integral, negative zero, NaN, or inexact `double` never
+/// matches, so a real default change still surfaces. `allow_slot_renumber` lets an instance
+/// field whose automatic id moved in the same edit still fold; a missing id on either side,
+/// or a static/script slot (where the id is part of the layout contract), never does.
+fn is_numeric_default_equiv(old: &str, new: &str, allow_slot_renumber: bool) -> bool {
     let (Some((old_prefix, old_value)), Some((new_prefix, new_value))) =
         (old.rsplit_once(" = "), new.rsplit_once(" = "))
     else {
@@ -623,7 +630,10 @@ fn is_numeric_default_equiv(old: &str, new: &str) -> bool {
     let (old_token, old_slot) = split_slot_suffix(old_value);
     let (new_token, new_slot) = split_slot_suffix(new_value);
     if old_slot != new_slot {
-        return false;
+        let both_carry_ids = old_slot.is_some() && new_slot.is_some();
+        if !(allow_slot_renumber && both_carry_ids) {
+            return false;
+        }
     }
     match (integer_value(old_token), integer_value(new_token)) {
         (Some(a), Some(b)) => a == b,
@@ -1871,23 +1881,27 @@ mod numeric_and_update_tests {
         let prefix = "QName(PrivateNamespace(null,\"4\"),\"ballId\") slot [attributes 0] QName(PackageNamespace(\"\"),\"int\")";
         let as_double = format!("{prefix} = double({:016x}) [slot 5]", 17039362.0f64.to_bits());
         let as_int = format!("{prefix} = Integer(17039362) [slot 5]");
-        assert!(is_numeric_default_equiv(&as_double, &as_int));
-        assert!(is_numeric_default_equiv(&as_int, &as_double));
+        assert!(is_numeric_default_equiv(&as_double, &as_int, false));
+        assert!(is_numeric_default_equiv(&as_int, &as_double, false));
 
         let non_integral = format!("{prefix} = double({:016x}) [slot 5]", 1.5f64.to_bits());
-        assert!(!is_numeric_default_equiv(&non_integral, &as_int));
+        assert!(!is_numeric_default_equiv(&non_integral, &as_int, false));
         let negative_zero = format!("{prefix} = double({:016x}) [slot 5]", (-0.0f64).to_bits());
         let zero = format!("{prefix} = Integer(0) [slot 5]");
-        assert!(!is_numeric_default_equiv(&negative_zero, &zero));
+        assert!(!is_numeric_default_equiv(&negative_zero, &zero, false));
         // A different declared type (even with the same value) is a real layout change.
         let other_type = "QName(PrivateNamespace(null,\"4\"),\"ballId\") slot [attributes 0] QName(PackageNamespace(\"\"),\"Number\")";
         let as_number = format!("{other_type} = Integer(17039362) [slot 5]");
-        assert!(!is_numeric_default_equiv(&as_number, &as_int));
-        // Different slot ids are not folded by the numeric predicate.
+        assert!(!is_numeric_default_equiv(&as_number, &as_int, false));
+        // Different slot ids alone are not folded unless the caller allows an instance renumber.
         let other_slot = format!("{prefix} = Integer(17039362) [slot 6]");
-        assert!(!is_numeric_default_equiv(&other_slot, &as_int));
+        assert!(!is_numeric_default_equiv(&other_slot, &as_int, false));
+        assert!(is_numeric_default_equiv(&other_slot, &as_int, true), "combined instance renumber");
+        // A missing id on either side is a real layout difference, even for an instance slot.
+        let no_slot = format!("{prefix} = Integer(17039362)");
+        assert!(!is_numeric_default_equiv(&no_slot, &as_int, true));
         // Different values stay real.
         let other_value = format!("{prefix} = Integer(17039363) [slot 5]");
-        assert!(!is_numeric_default_equiv(&other_value, &as_int));
+        assert!(!is_numeric_default_equiv(&other_value, &as_int, false));
     }
 }

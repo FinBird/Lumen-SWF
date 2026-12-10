@@ -1942,7 +1942,9 @@ fn counter_abc(use_this: bool) -> Swf {
 }
 
 /// A class with one instance slot whose initializer is written as an exact integral
-/// `double(...)` or the equivalent `Integer(...)`.
+/// `double(...)` or the equivalent `Integer(...)`. A second instance field declared on the
+/// other side of the pair also moves the automatic slot ids, exercising the combined
+/// numeric-respelling + instance-renumber fold.
 fn numeric_default_abc(as_double: bool) -> Swf {
     let mut abc = Abc::empty();
     let script_init = method(&mut abc, &[0x47]);
@@ -1951,11 +1953,25 @@ fn numeric_default_abc(as_double: bool) -> Swf {
     let package = pool::ns(&mut abc, ns_kind::PACKAGE, "demo");
     let cls_qname = pool::qname(&mut abc, package, "Demo");
     let field_name = pool::qname(&mut abc, package, "ballId");
+    let filler_name = pool::qname(&mut abc, package, "filler");
     let (kind, index) = if as_double {
         (0x06, pool::double_id(&mut abc, 17039362.0))
     } else {
         (0x03, pool::int_id(&mut abc, 17039362))
     };
+    let ball_id = Trait {
+        name: field_name,
+        attrs: 0,
+        data: TraitData::Slot { slot_id: 0, type_name: 0, value: Some(ValueKind { kind, index }) },
+        metadata: vec![],
+    };
+    let filler = Trait {
+        name: filler_name,
+        attrs: 0,
+        data: TraitData::Slot { slot_id: 0, type_name: 0, value: None },
+        metadata: vec![],
+    };
+    let traits = if as_double { vec![filler, ball_id] } else { vec![ball_id, filler] };
     abc.instances.push(Instance {
         name: cls_qname,
         super_name: 0,
@@ -1963,12 +1979,7 @@ fn numeric_default_abc(as_double: bool) -> Swf {
         protected_ns: 0,
         interfaces: vec![],
         iinit,
-        traits: vec![Trait {
-            name: field_name,
-            attrs: 0,
-            data: TraitData::Slot { slot_id: 0, type_name: 0, value: Some(ValueKind { kind, index }) },
-            metadata: vec![],
-        }],
+        traits,
     });
     abc.classes.push(Class { cinit, traits: vec![] });
     abc.scripts.push(Script {
