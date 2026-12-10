@@ -733,6 +733,7 @@ fn companion_edits_and_id_shifts_are_mirror_symmetric() {
         new_bytes,
         details,
         text_hunks,
+        image: _,
     } = change(&forward, "face")
     else {
         panic!("{forward:#?}");
@@ -758,6 +759,7 @@ fn companion_edits_and_id_shifts_are_mirror_symmetric() {
                 })
                 .collect(),
             text_hunks: Vec::new(),
+            image: None,
         }
     );
     let AssetChange::IdShifted {

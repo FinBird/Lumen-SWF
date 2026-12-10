@@ -750,3 +750,96 @@ fn compiler_position_metadata_drift_is_cosmetic_not_metadata_only() {
     let text = String::from_utf8(mirror.stdout).unwrap();
     assert!(text.contains("1 cosmetic suppressed"), "{text}");
 }
+
+/// Minimal zlib stream with stored (uncompressed) blocks: the CLI test crate has no
+/// compressor dependency of its own, and DefineBitsLossless2 only needs a stream the diff
+/// decoder accepts.
+fn zlib_store(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    let mut start = 0;
+    while start < data.len() {
+        let len = (data.len() - start).min(0xffff);
+        let last = start + len == data.len();
+        out.push(u8::from(last));
+        out.extend_from_slice(&(len as u16).to_le_bytes());
+        out.extend_from_slice(&(!(len as u16)).to_le_bytes());
+        out.extend_from_slice(&data[start..start + len]);
+        start += len;
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    // RFC 1950 stores the Adler-32 big-endian, unlike the block lengths above.
+    out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    out
+}
+
+fn lossless2(id: u16, pixels: &[[u8; 4]], width: u16, height: u16) -> Tag {
+    // Premultiplied ARGB rows, as DefineBitsLossless2 format 5 stores them.
+    let mut raw = Vec::with_capacity(pixels.len() * 4);
+    for [r, g, b, a] in pixels {
+        raw.extend_from_slice(&[*a, *r, *g, *b]);
+    }
+    let mut body = id.to_le_bytes().to_vec();
+    body.push(5);
+    body.extend_from_slice(&width.to_le_bytes());
+    body.extend_from_slice(&height.to_le_bytes());
+    body.extend_from_slice(&zlib_store(&raw));
+    Tag::new(code::DEFINE_BITS_LOSSLESS2, body)
+}
+
+fn image_movie(path: &Path, pixels: &[[u8; 4]], width: u16, height: u16) {
+    let tags = vec![
+        lossless2(2, pixels, width, height),
+        Tag::new(code::SHOW_FRAME, vec![]),
+        Tag::new(code::END, vec![]),
+    ];
+    let swf = Swf::new(
+        10,
+        Rect {
+            x_min: 0,
+            x_max: 400,
+            y_min: 0,
+            y_max: 300,
+        },
+        24.0,
+        1,
+        tags,
+    );
+    let bytes = swf
+        .save(&SaveOptions {
+            compression: Compression::None,
+            encrypt: false,
+        })
+        .unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn export_visuals_writes_a_png_triple_per_changed_image() {
+    let root = TempDir::new("cli-diff-visuals");
+    let root = root.path();
+    image_movie(&root.join("old.swf"), &[[10, 20, 30, 255]], 1, 1);
+    image_movie(&root.join("new.swf"), &[[40, 50, 60, 255]], 1, 1);
+
+    let output = diff(
+        root,
+        &["old.swf", "new.swf", "--export-visuals", "visuals", "--exit-code"],
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let text = String::from_utf8(output.stdout.clone()).unwrap();
+    assert!(text.contains("image: 1x1 (1/1 pixels changed, 100.00%)"), "{text}");
+
+    for suffix in ["old", "new", "diff"] {
+        let path = root.join(format!("visuals/images_2.{suffix}.png"));
+        let png = std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "{suffix}: not a PNG");
+    }
+
+    // Identical inputs have no changed image to export; no directory is created.
+    let same = diff(root, &["old.swf", "old.swf", "--export-visuals", "empty", "--exit-code"]);
+    assert_eq!(same.status.code(), Some(0), "{same:?}");
+    assert!(!root.join("empty").exists(), "{same:?}");
+}

@@ -1036,6 +1036,7 @@ fn emit_root_frames(
             new_bytes,
             details: Vec::new(),
             text_hunks: Vec::new(),
+            image: None,
         },
     });
     report.summary.modified += 1;
@@ -1745,6 +1746,22 @@ fn compare_pair<'a>(
         (Some(a), Some(b)) if a != b => diff_lines(a, b, opts.context_lines, None),
         _ => Vec::new(),
     };
+    // Decoding happens only here: the hashes differ, the asset is an image, and both sides
+    // parsed. A format that cannot be decoded leaves the comparison out and warns instead
+    // of failing the whole diff.
+    let image = if kind == Kind::Images {
+        match super::image::compare_images(old.tag, old.jpeg_tables, new.tag, new.jpeg_tables) {
+            Ok(image) => Some(image),
+            Err(error) => {
+                report
+                    .warnings
+                    .push(format!("{key}: image pixels unavailable: {error}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
     report.assets.push(AssetDiff {
         kind,
         key,
@@ -1757,6 +1774,7 @@ fn compare_pair<'a>(
             new_bytes: new.bytes,
             details,
             text_hunks,
+            image,
         },
     });
     report.summary.modified += 1;

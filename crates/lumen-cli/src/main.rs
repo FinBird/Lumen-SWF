@@ -678,6 +678,42 @@ fn open_output(out: &PathBuf, inputs: &[&Input]) -> Result<io::BufWriter<std::fs
     Ok(io::BufWriter::new(file))
 }
 
+/// Writes `<key>.old.png`, `<key>.new.png`, and `<key>.diff.png` for every changed image.
+/// The PNGs are produced in memory by the diff library; this is the only place that writes
+/// them. A missing directory or unwritable file fails the run: the caller asked for files,
+/// so silently skipping them would hide the failure.
+fn export_visuals(dir: &PathBuf, old: &Swf, new: &Swf, report: &lumen::diff::DiffReport) -> Result<()> {
+    let visuals = lumen::diff::render_visual_diffs(old, new, report);
+    if visuals.is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    for visual in visuals {
+        let stem = visual_stem(&visual.key);
+        for (suffix, png) in [
+            ("old", &visual.old_png),
+            ("new", &visual.new_png),
+            ("diff", &visual.diff_png),
+        ] {
+            let path = dir.join(format!("{stem}.{suffix}.png"));
+            std::fs::write(&path, png).with_context(|| format!("writing {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// A filesystem-safe stem for an asset key: `Assets_0` stays as-is, `images:149` becomes
+/// `images_149`, and every reserved character folds the same way so the three suffixes stay
+/// unambiguous.
+fn visual_stem(key: &str) -> String {
+    key.chars()
+        .map(|c| match c {
+            ':' | '/' | '\\' | '*' | '?' | '<' | '>' | '|' | '"' => '_',
+            c => c,
+        })
+        .collect()
+}
+
 fn abcs(swf: &Swf) -> Vec<(Vec<usize>, lumen::abc::Abc)> {
     let mut out = Vec::new();
     swf.walk(|path, t| {
@@ -847,6 +883,9 @@ struct DiffArgs {
     summary_limit: usize,
     #[arg(long, value_enum, default_value = "unified")]
     format: DiffFormat,
+    /// Export `<key>.old.png`, `<key>.new.png`, and `<key>.diff.png` for every changed image
+    #[arg(long, value_name = "DIR")]
+    export_visuals: Option<PathBuf>,
     /// Write to this file instead of stdout
     #[arg(short, long)]
     out: Option<PathBuf>,
@@ -912,23 +951,27 @@ fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
     };
     let old = Input::open(&args.old)?;
     let new = Input::open(&args.new)?;
-    // The bytes are parsed and released immediately: only the open handles stay alive, so a
-    // large input is not held in memory for the whole run just for the identity checks.
-    let report = if let Some(threads) = args.threads {
-        let pool = lumen::abc::decomp::BigStackPool::new(threads, 32 << 20)?;
-        let (old_swf, new_swf) = if threads > 1 {
-            std::thread::scope(|s| {
-                let old_handle = s.spawn(|| old.parse());
-                let new_res = new.parse();
-                let old_res = old_handle.join().expect("parse thread panicked");
-                (old_res, new_res)
-            })
-        } else {
-            (old.parse(), new.parse())
-        };
-        diff::diff_swfs_with_pool(&pool, &old_swf?, &new_swf?, &opts)?
+    // Only the open handles stay alive after parsing, except when `--export-visuals` asks
+    // for the decoded image tags again: then the parsed models live until the export is
+    // written. The report owns no bytes from either model.
+    let pool = match args.threads {
+        Some(threads) => Some(lumen::abc::decomp::BigStackPool::new(threads, 32 << 20)?),
+        None => None,
+    };
+    let (old_swf, new_swf) = if args.threads.is_some_and(|threads| threads > 1) {
+        std::thread::scope(|s| {
+            let old_handle = s.spawn(|| old.parse());
+            let new_res = new.parse();
+            let old_res = old_handle.join().expect("parse thread panicked");
+            (old_res, new_res)
+        })
     } else {
-        diff::diff_swfs(&old.parse()?, &new.parse()?, &opts)?
+        (old.parse(), new.parse())
+    };
+    let (old_swf, new_swf) = (old_swf?, new_swf?);
+    let report = match &pool {
+        Some(pool) => diff::diff_swfs_with_pool(pool, &old_swf, &new_swf, &opts)?,
+        None => diff::diff_swfs(&old_swf, &new_swf, &opts)?,
     };
     let write_report = |out: &mut dyn Write| {
         match args.format {
@@ -942,6 +985,9 @@ fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
         write_report(&mut out).with_context(|| format!("writing {}", path.display()))?;
     } else {
         write_report(&mut io::stdout().lock()).context("writing diff to stdout")?;
+    }
+    if let Some(dir) = &args.export_visuals {
+        export_visuals(dir, &old_swf, &new_swf, &report)?;
     }
     // An incomplete verdict is an error for a caller that asked for a machine-readable one:
     // the raw-byte comparison of an unindexable ABC cannot prove "identical".

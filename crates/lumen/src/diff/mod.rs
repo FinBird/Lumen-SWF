@@ -1,6 +1,7 @@
 //! Compare SWF headers, assets, and scripts and render deterministic plain-text diffs.
 
 mod ast;
+mod image;
 mod index;
 mod line_diff;
 mod match_;
@@ -489,6 +490,42 @@ pub struct AssetDiff {
     pub change: AssetChange,
 }
 
+/// A decoded comparison of two bitmap payloads. Computed only for paired images whose
+/// encoded bytes differ (the hash-equal path never decodes), and only when both sides
+/// decode; a format that cannot be decoded (`JPEG XR`) leaves this absent and adds a
+/// warning instead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ImageDiff {
+    /// Decoded `(width, height)` of each side, so a re-encode is never confused with a
+    /// resize.
+    pub old_dimensions: (u32, u32),
+    pub new_dimensions: (u32, u32),
+    /// Whether the two decoded RGBA buffers are pixel-identical despite different
+    /// encoding bytes (a re-compression alone).
+    pub pixel_equal: bool,
+    /// Pixels whose RGBA value differs; `Some` only when the dimensions match.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_pixels: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_pixels: Option<u64>,
+    /// `changed_pixels / total_pixels` in basis points (`0..=10_000`), rounded half up.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_ratio_bps: Option<u16>,
+}
+
+/// The three PNGs `--export-visuals` writes for one changed image: the decoded old and new
+/// pixels and a diff canvas (unchanged pixels dimmed, changed or out-of-bounds pixels
+/// highlighted). Produced in memory; writing them to disk is the CLI's job.
+#[derive(Debug, Clone)]
+pub struct VisualDiff {
+    pub key: String,
+    pub old_png: Vec<u8>,
+    pub new_png: Vec<u8>,
+    pub diff_png: Vec<u8>,
+}
+
+pub use image::render_visual_diffs;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "kebab-case")]
 pub enum AssetChange {
@@ -513,6 +550,9 @@ pub enum AssetChange {
         details: Vec<FieldChange>,
         /// Optional line hunks for textual assets (e.g. static/edit text, SVG).
         text_hunks: Vec<TextHunk>,
+        /// Decoded pixel comparison of two changed bitmap payloads (`Kind::Images` only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image: Option<ImageDiff>,
     },
     /// Byte-identical asset whose character_id shifted (emitted only when `show_cosmetic` is true).
     IdShifted { old_id: u16, new_id: u16, sha256: String },

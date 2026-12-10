@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::io::{self, Write};
 
 use super::{
-    AbcMetaChange, AssetChange, BindingChange, CodeViewKind, DiffLine, DiffReport, FallbackReason, FieldChange, ScriptChange, ScriptDiff, ScriptLanguage,
+    AbcMetaChange, AssetChange, BindingChange, CodeViewKind, DiffLine, DiffReport, FallbackReason, FieldChange, ImageDiff, ScriptChange, ScriptDiff, ScriptLanguage,
     SemanticVerdict, TextHunk, UnitDiff,
 };
 
@@ -170,12 +170,14 @@ pub(super) fn format_unified(report: &DiffReport, out: &mut dyn Write, summary_l
                 new_bytes,
                 details,
                 text_hunks,
+                image,
             } => {
                 writeln!(out, "~ {kind} {key}")?;
                 writeln!(out, "- {} bytes, sha256 {}, id {}", old_bytes, plain(old_sha256), id(*old_id))?;
                 writeln!(out, "+ {} bytes, sha256 {}, id {}", new_bytes, plain(new_sha256), id(*new_id))?;
                 write_fields(details, out)?;
                 write_hunks(text_hunks, out)?;
+                write_image(image.as_ref(), out)?;
             }
             AssetChange::IdShifted { old_id, new_id, sha256 } => {
                 writeln!(out, "~ {kind} {key} (id {old_id} -> {new_id}, sha256 {})", plain(sha256))?;
@@ -322,6 +324,35 @@ fn write_fields(fields: &[FieldChange], out: &mut dyn Write) -> io::Result<()> {
         let name = plain(&field.field);
         writeln!(out, "- {name}: {}", plain(&field.old))?;
         writeln!(out, "+ {name}: {}", plain(&field.new))?;
+    }
+    Ok(())
+}
+
+/// The decoded image comparison of one changed bitmap, nested under its asset entry. The
+/// line never repeats the encoded sizes above it; it says only what the bytes cannot: the
+/// decoded dimensions, whether the pixels are identical across a re-encode, and how much of
+/// the image actually changed when the sizes line up.
+fn write_image(image: Option<&ImageDiff>, out: &mut dyn Write) -> io::Result<()> {
+    let Some(image) = image else { return Ok(()) };
+    let (old_width, old_height) = image.old_dimensions;
+    let (new_width, new_height) = image.new_dimensions;
+    if (old_width, old_height) != (new_width, new_height) {
+        writeln!(
+            out,
+            "  image: {old_width}x{old_height} -> {new_width}x{new_height} (dimensions changed)"
+        )?;
+    } else if image.pixel_equal {
+        writeln!(out, "  image: {old_width}x{old_height} (pixels identical)")?;
+    } else if let (Some(changed), Some(total), Some(ratio_bps)) =
+        (image.changed_pixels, image.total_pixels, image.changed_ratio_bps)
+    {
+        writeln!(
+            out,
+            "  image: {old_width}x{old_height} ({changed}/{total} pixels changed, {:.2}%)",
+            f64::from(ratio_bps) / 100.0
+        )?;
+    } else {
+        writeln!(out, "  image: {old_width}x{old_height}")?;
     }
     Ok(())
 }
