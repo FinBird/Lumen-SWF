@@ -1,4 +1,4 @@
-use lumen::abc::{ns_kind, pool, Abc, Class, Exception, Instance, MethodBody, MethodInfo, Script, Trait, TraitData};
+use lumen::abc::{ns_kind, pool, Abc, Class, Exception, Instance, MethodBody, MethodInfo, Script, Trait, TraitData, ValueKind};
 use lumen::diff::{
     diff_swfs, write_stat, write_unified, AbcMetaChange, CodeViewKind, DiffKind, DiffLine, DiffOptions,
     DiffReport, ScriptChange, ScriptMode, SemanticVerdict,
@@ -1883,5 +1883,171 @@ fn instance_auto_slot_renumber_is_folded_layout_noise() {
         })
         .collect();
     assert!(fields.iter().any(|field| field == "trait Alpha (slot)"), "{fields:?}");
+    assert!(fields.iter().all(|field| !field.contains("(cosmetic)")), "{fields:?}");
+}
+
+/// A class with an instance `effectnm` field and one `tick` method that decrements it. The
+/// old spelling is a `findproperty`/`getlex`/`decrement`/`initproperty` sequence (prints as
+/// `effectnm = effectnm - 1;`), the new one uses `this` (`getlocal0`/`getproperty`).
+fn counter_abc(use_this: bool) -> Swf {
+    let mut abc = Abc::empty();
+    let script_init = method(&mut abc, &[0x47]);
+    let cinit = method(&mut abc, &[0x47]);
+    let iinit = method(&mut abc, &[0x47]);
+    let package = pool::ns(&mut abc, ns_kind::PACKAGE, "demo");
+    let cls_qname = pool::qname(&mut abc, package, "Demo");
+    let field_name = pool::qname(&mut abc, package, "effectnm");
+    let body = if use_this {
+        // getlocal0; getlocal0; getproperty effectnm; decrement; initproperty effectnm
+        vec![0xd0, 0xd0, 0x66, field_name as u8, 0x93, 0x68, field_name as u8, 0x47]
+    } else {
+        // findproperty effectnm; getlex effectnm; decrement; initproperty effectnm
+        vec![0x5e, field_name as u8, 0x60, field_name as u8, 0x93, 0x68, field_name as u8, 0x47]
+    };
+    let tick = method(&mut abc, &body);
+    let tick_name = pool::qname(&mut abc, package, "tick");
+    abc.instances.push(Instance {
+        name: cls_qname,
+        super_name: 0,
+        flags: 0,
+        protected_ns: 0,
+        interfaces: vec![],
+        iinit,
+        traits: vec![
+            Trait {
+                name: field_name,
+                attrs: 0,
+                data: TraitData::Slot { slot_id: 0, type_name: 0, value: None },
+                metadata: vec![],
+            },
+            Trait {
+                name: tick_name,
+                attrs: 0,
+                data: TraitData::Method { disp_id: 0, method: tick },
+                metadata: vec![],
+            },
+        ],
+    });
+    abc.classes.push(Class { cinit, traits: vec![] });
+    abc.scripts.push(Script {
+        init: script_init,
+        traits: vec![Trait {
+            name: cls_qname,
+            attrs: 0,
+            data: TraitData::Class { slot_id: 0, class: 0 },
+            metadata: vec![],
+        }],
+    });
+    abc_swf(0, "main", &abc)
+}
+
+/// A class with one instance slot whose initializer is written as an exact integral
+/// `double(...)` or the equivalent `Integer(...)`.
+fn numeric_default_abc(as_double: bool) -> Swf {
+    let mut abc = Abc::empty();
+    let script_init = method(&mut abc, &[0x47]);
+    let cinit = method(&mut abc, &[0x47]);
+    let iinit = method(&mut abc, &[0x47]);
+    let package = pool::ns(&mut abc, ns_kind::PACKAGE, "demo");
+    let cls_qname = pool::qname(&mut abc, package, "Demo");
+    let field_name = pool::qname(&mut abc, package, "ballId");
+    let (kind, index) = if as_double {
+        (0x06, pool::double_id(&mut abc, 17039362.0))
+    } else {
+        (0x03, pool::int_id(&mut abc, 17039362))
+    };
+    abc.instances.push(Instance {
+        name: cls_qname,
+        super_name: 0,
+        flags: 0,
+        protected_ns: 0,
+        interfaces: vec![],
+        iinit,
+        traits: vec![Trait {
+            name: field_name,
+            attrs: 0,
+            data: TraitData::Slot { slot_id: 0, type_name: 0, value: Some(ValueKind { kind, index }) },
+            metadata: vec![],
+        }],
+    });
+    abc.classes.push(Class { cinit, traits: vec![] });
+    abc.scripts.push(Script {
+        init: script_init,
+        traits: vec![Trait {
+            name: cls_qname,
+            attrs: 0,
+            data: TraitData::Class { slot_id: 0, class: 0 },
+            metadata: vec![],
+        }],
+    });
+    abc_swf(0, "main", &abc)
+}
+
+fn structure_field_names(report: &DiffReport) -> Vec<String> {
+    report
+        .scripts
+        .iter()
+        .flat_map(|script| match &script.change {
+            ScriptChange::Modified { structure, .. } | ScriptChange::Renamed { structure, .. } => {
+                structure.iter().map(|field| field.field.clone()).collect::<Vec<_>>()
+            }
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+#[test]
+fn standalone_update_statement_is_folded_as_cosmetic() {
+    let old = counter_abc(false);
+    let new = counter_abc(true);
+    let report = diff_swfs(&old, &new, &scripts()).unwrap();
+    assert!(!report.has_differences(), "{report:#?}");
+    assert!(report.summary.cosmetic_suppressed >= 1, "{report:#?}");
+    let reverse = diff_swfs(&new, &old, &scripts()).unwrap();
+    assert!(!reverse.has_differences(), "{reverse:#?}");
+    assert!(reverse.summary.cosmetic_suppressed >= 1, "{reverse:#?}");
+
+    // --show-cosmetic keeps the unit, annotated.
+    let shown = diff_swfs(&old, &new, &DiffOptions { show_cosmetic: true, ..scripts() }).unwrap();
+    assert!(shown.has_differences(), "{shown:#?}");
+    let cosmetic = shown.scripts.iter().any(|script| match &script.change {
+        ScriptChange::Modified { units, .. } => units.iter().any(|unit| unit.verdict == SemanticVerdict::CosmeticOnly),
+        _ => false,
+    });
+    assert!(cosmetic, "{shown:#?}");
+
+    // The verbatim modes keep the spelling difference.
+    for opts in [
+        DiffOptions { strict: true, ..scripts() },
+        DiffOptions { semantic_strict: true, ..scripts() },
+    ] {
+        let reported = diff_swfs(&old, &new, &opts).unwrap();
+        assert!(reported.has_differences(), "{reported:#?}");
+        assert!(changed_body(&reported), "{reported:#?}");
+    }
+}
+
+#[test]
+fn exact_numeric_default_is_folded_as_cosmetic() {
+    let as_double = numeric_default_abc(true);
+    let as_int = numeric_default_abc(false);
+    let report = diff_swfs(&as_double, &as_int, &scripts()).unwrap();
+    assert!(!report.has_differences(), "{report:#?}");
+    assert!(report.summary.cosmetic_suppressed >= 1, "{report:#?}");
+    let reverse = diff_swfs(&as_int, &as_double, &scripts()).unwrap();
+    assert!(!reverse.has_differences(), "{reverse:#?}");
+    assert!(reverse.summary.cosmetic_suppressed >= 1, "{reverse:#?}");
+
+    let shown = diff_swfs(&as_double, &as_int, &DiffOptions { show_cosmetic: true, ..scripts() }).unwrap();
+    assert!(shown.has_differences(), "{shown:#?}");
+    assert!(
+        structure_field_names(&shown).iter().any(|field| field.contains("ballId") && field.contains("(cosmetic)")),
+        "{shown:#?}"
+    );
+
+    let strict = diff_swfs(&as_double, &as_int, &DiffOptions { strict: true, ..scripts() }).unwrap();
+    assert!(strict.has_differences(), "{strict:#?}");
+    let fields = structure_field_names(&strict);
+    assert!(fields.iter().any(|field| field.contains("ballId")), "{fields:?}");
     assert!(fields.iter().all(|field| !field.contains("(cosmetic)")), "{fields:?}");
 }

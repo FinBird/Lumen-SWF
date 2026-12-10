@@ -589,11 +589,81 @@ fn structure_changes(
             } else {
                 cosmetic += 1;
             }
+        } else if old.zip(new).is_some_and(|(o, n)| is_numeric_default_equiv(o, n)) {
+            // The same numeric initializer spelled differently (`double(...)` for an exact
+            // integer vs `Integer(...)`): identical after the declared type's coercion, so a
+            // spelling difference rather than a default change.
+            if opts.strict {
+                fields.push(field(key));
+            } else if opts.show_cosmetic {
+                fields.push(field(&format!("{key} (cosmetic)")));
+            } else {
+                cosmetic += 1;
+            }
         } else {
             fields.push(field(key));
         }
     }
     (fields, cosmetic)
+}
+
+/// Two rendered slot/const diagnostics whose initializer is the same integer value written
+/// in two number domains (`double(<bits>)` vs `Integer(...)`/`UInteger(...)`), with an
+/// identical declared type and slot id. A non-integral, negative zero, NaN, or inexact
+/// `double` never matches, so a real default change still surfaces.
+fn is_numeric_default_equiv(old: &str, new: &str) -> bool {
+    let (Some((old_prefix, old_value)), Some((new_prefix, new_value))) =
+        (old.rsplit_once(" = "), new.rsplit_once(" = "))
+    else {
+        return false;
+    };
+    if old_prefix != new_prefix {
+        return false;
+    }
+    let (old_token, old_slot) = split_slot_suffix(old_value);
+    let (new_token, new_slot) = split_slot_suffix(new_value);
+    if old_slot != new_slot {
+        return false;
+    }
+    match (integer_value(old_token), integer_value(new_token)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn split_slot_suffix(value: &str) -> (&str, Option<&str>) {
+    match value.rsplit_once(" [slot ") {
+        Some((head, tail))
+            if tail
+                .strip_suffix(']')
+                .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())) =>
+        {
+            (head, Some(tail))
+        }
+        _ => (value, None),
+    }
+}
+
+/// The exact integer a rendered default token denotes, when it denotes one: integer-pool
+/// literals directly, and finite integral `double` bit patterns that round-trip through f64.
+fn integer_value(token: &str) -> Option<i128> {
+    if let Some(inner) = token.strip_prefix("Integer(").and_then(|rest| rest.strip_suffix(')')) {
+        return inner.parse::<i64>().ok().map(i128::from);
+    }
+    if let Some(inner) = token.strip_prefix("UInteger(").and_then(|rest| rest.strip_suffix(')')) {
+        return inner.parse::<u64>().ok().map(i128::from);
+    }
+    let inner = token.strip_prefix("double(")?.strip_suffix(')')?;
+    let bits = u64::from_str_radix(inner, 16).ok()?;
+    let value = f64::from_bits(bits);
+    if !value.is_finite() || value.fract() != 0.0 || (value == 0.0 && value.is_sign_negative()) {
+        return None;
+    }
+    if value < i64::MIN as f64 || value > i64::MAX as f64 {
+        return None;
+    }
+    let exact = value as i128;
+    ((exact as f64) == value).then_some(exact)
 }
 
 /// Two rendered slot diagnostics that differ only by their trailing ` [slot N]` id: the
@@ -1332,15 +1402,113 @@ fn strip_implicit_this(line: &str, shadowed: &BTreeSet<String>) -> String {
 
 /// Symmetric AST-text equality modulo the implicit receiver. Declared locals/parameters are
 /// collected from both sides, so a name that is shadowed anywhere is never stripped.
+///
+/// Standalone `++x`/`x++`/`--x`/`x--`/`x += 1`/`x = x + 1` statements are canonicalized and
+/// compared as a multiset: the printer may place an update before or after an adjacent
+/// branch even though the bytecode order is the same. Their targets and count must still
+/// match exactly, so an added, removed, or retargeted update stays a real difference.
 fn as_lines_eq_ignoring_this(a: &[String], b: &[String]) -> bool {
-    if a.len() != b.len() || a.is_empty() {
+    if a.is_empty() || b.is_empty() {
         return false;
     }
     let mut shadowed = declared_identifiers(a);
     shadowed.extend(declared_identifiers(b));
-    a.iter()
-        .zip(b)
-        .all(|(left, right)| strip_implicit_this(left, &shadowed) == strip_implicit_this(right, &shadowed))
+    let left = split_canonical(a, &shadowed);
+    let right = split_canonical(b, &shadowed);
+    left == right
+}
+
+/// One body split into the positional statement text and the update markers (canonical
+/// `++`/`--` statements, compared as a sorted multiset).
+fn split_canonical(lines: &[String], shadowed: &BTreeSet<String>) -> (Vec<String>, Vec<String>) {
+    const MARK: char = '\u{1}';
+    let mut body = Vec::with_capacity(lines.len());
+    let mut updates = Vec::new();
+    for line in lines {
+        let canonical = canonicalize_update(&strip_implicit_this(line, shadowed));
+        if canonical.starts_with(MARK) {
+            updates.push(canonical);
+        } else {
+            body.push(canonical);
+        }
+    }
+    updates.sort();
+    (body, updates)
+}
+
+/// Rewrites a standalone update statement to an order-independent marker:
+/// `++x;`, `x++;`, `x += 1;`, `x = x + 1;` -> `inc(x)`; the decrement forms -> `dec(x)`.
+/// Every other line is returned unchanged (including `y = x++;`, `if (x--)`, and indexed or
+/// called l-values), so a value-consuming update is never folded.
+fn canonicalize_update(line: &str) -> String {
+    const MARK: char = '\u{1}';
+    let indent_len = line.len() - line.trim_start().len();
+    let indent = &line[..indent_len];
+    let Some(inner) = line.trim_start().strip_suffix(';') else {
+        return line.to_owned();
+    };
+    let inner = inner.trim();
+    let marker = |kind: &str, lhs: &str| format!("{indent}{MARK}{kind}({lhs});");
+    let inc = |lhs: &str| pure_lvalue(lhs).then(|| marker("inc", lhs));
+    let dec = |lhs: &str| pure_lvalue(lhs).then(|| marker("dec", lhs));
+    if let Some(lhs) = inner.strip_prefix("--").map(str::trim) {
+        if let Some(canonical) = dec(lhs) {
+            return canonical;
+        }
+    }
+    if let Some(lhs) = inner.strip_suffix("--").map(str::trim) {
+        if let Some(canonical) = dec(lhs) {
+            return canonical;
+        }
+    }
+    if let Some(lhs) = inner.strip_prefix("++").map(str::trim) {
+        if let Some(canonical) = inc(lhs) {
+            return canonical;
+        }
+    }
+    if let Some(lhs) = inner.strip_suffix("++").map(str::trim) {
+        if let Some(canonical) = inc(lhs) {
+            return canonical;
+        }
+    }
+    if let Some(lhs) = inner.strip_suffix("-= 1").map(str::trim) {
+        if let Some(canonical) = dec(lhs) {
+            return canonical;
+        }
+    }
+    if let Some(lhs) = inner.strip_suffix("+= 1").map(str::trim) {
+        if let Some(canonical) = inc(lhs) {
+            return canonical;
+        }
+    }
+    if let Some((left, right)) = inner.split_once(" = ") {
+        let left = left.trim();
+        if !pure_lvalue(left) {
+            return line.to_owned();
+        }
+        let right = right.trim();
+        if right.strip_suffix(" - 1").map(str::trim) == Some(left) {
+            return marker("dec", left);
+        }
+        if right.strip_suffix(" + 1").map(str::trim) == Some(left) {
+            return marker("inc", left);
+        }
+    }
+    line.to_owned()
+}
+
+/// A plain member chain (`x`, `this.x`, `a.b.c`) that can be updated without a call or an
+/// index expression: the only shapes whose prefix/postfix/compound spellings are the same
+/// operation.
+fn pure_lvalue(text: &str) -> bool {
+    !text.is_empty()
+        && text.split('.').all(|part| {
+            let mut chars = part.chars();
+            let starts = chars
+                .next()
+                .is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | '$'));
+            starts && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+        })
 }
 
 fn structural_eq(a_lines: &[String], b_lines: &[String]) -> bool {
@@ -1646,5 +1814,80 @@ mod cosmetic_tests {
         // A missing id on either side is a real layout difference.
         assert!(!is_slot_renumber_only("no layout", "[slot 9]"));
         assert!(!is_slot_renumber_only("[slot 7]", "no layout"));
+    }
+}
+
+#[cfg(test)]
+mod numeric_and_update_tests {
+    use super::{as_lines_eq_ignoring_this, canonicalize_update, is_numeric_default_equiv};
+
+    fn lines(values: &[&str]) -> Vec<String> {
+        values.iter().copied().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn standalone_updates_ignore_print_order_but_not_target_or_count() {
+        // The printer may place a bytecode-identical decrement after the branch header.
+        assert!(as_lines_eq_ignoring_this(
+            &lines(&["effectnm = effectnm - 1;", "if(this.effectnm <= 0)", "{"]),
+            &lines(&["if(this.effectnm <= 0)", "--this.effectnm;", "{"]),
+        ));
+        assert!(as_lines_eq_ignoring_this(
+            &lines(&["this.totalCount = this.totalCount - 1;", "if(this.totalCount == 0)"]),
+            &lines(&["if(this.totalCount == 0)", "--this.totalCount;"]),
+        ));
+        // A different target, a different magnitude, or an added update stays real.
+        assert!(!as_lines_eq_ignoring_this(&lines(&["x = x - 1;"]), &lines(&["--y;"])));
+        assert!(!as_lines_eq_ignoring_this(&lines(&["x = x - 2;"]), &lines(&["--x;"])));
+        assert!(!as_lines_eq_ignoring_this(&lines(&["--x;", "return;"]), &lines(&["return;"])));
+        // Value-consuming updates are not standalone statements.
+        assert!(!as_lines_eq_ignoring_this(&lines(&["if(--x <= 0)"]), &lines(&["if(x-- <= 0)"])));
+        assert!(!as_lines_eq_ignoring_this(&lines(&["y = x++;"]), &lines(&["y = ++x;"])));
+        assert!(!as_lines_eq_ignoring_this(&lines(&["arr[i]++;"]), &lines(&["--arr[i];"])));
+    }
+
+    #[test]
+    fn update_spellings_canonicalize_to_the_same_marker() {
+        for spelling in ["--this.effectnm;", "this.effectnm--;", "this.effectnm -= 1;", "this.effectnm = this.effectnm - 1;"] {
+            assert_eq!(
+                canonicalize_update(&super::strip_implicit_this(spelling, &Default::default())),
+                "\u{1}dec(effectnm);",
+                "{spelling}"
+            );
+        }
+        for spelling in ["++this.totalCount;", "this.totalCount++;", "this.totalCount += 1;", "this.totalCount = this.totalCount + 1;"] {
+            assert_eq!(
+                canonicalize_update(&super::strip_implicit_this(spelling, &Default::default())),
+                "\u{1}inc(totalCount);",
+                "{spelling}"
+            );
+        }
+        assert_eq!(canonicalize_update("x = y - 1;"), "x = y - 1;");
+        assert_eq!(canonicalize_update("x = x - 1"), "x = x - 1");
+    }
+
+    #[test]
+    fn exact_integral_double_matches_the_integer_pool() {
+        let prefix = "QName(PrivateNamespace(null,\"4\"),\"ballId\") slot [attributes 0] QName(PackageNamespace(\"\"),\"int\")";
+        let as_double = format!("{prefix} = double({:016x}) [slot 5]", 17039362.0f64.to_bits());
+        let as_int = format!("{prefix} = Integer(17039362) [slot 5]");
+        assert!(is_numeric_default_equiv(&as_double, &as_int));
+        assert!(is_numeric_default_equiv(&as_int, &as_double));
+
+        let non_integral = format!("{prefix} = double({:016x}) [slot 5]", 1.5f64.to_bits());
+        assert!(!is_numeric_default_equiv(&non_integral, &as_int));
+        let negative_zero = format!("{prefix} = double({:016x}) [slot 5]", (-0.0f64).to_bits());
+        let zero = format!("{prefix} = Integer(0) [slot 5]");
+        assert!(!is_numeric_default_equiv(&negative_zero, &zero));
+        // A different declared type (even with the same value) is a real layout change.
+        let other_type = "QName(PrivateNamespace(null,\"4\"),\"ballId\") slot [attributes 0] QName(PackageNamespace(\"\"),\"Number\")";
+        let as_number = format!("{other_type} = Integer(17039362) [slot 5]");
+        assert!(!is_numeric_default_equiv(&as_number, &as_int));
+        // Different slot ids are not folded by the numeric predicate.
+        let other_slot = format!("{prefix} = Integer(17039362) [slot 6]");
+        assert!(!is_numeric_default_equiv(&other_slot, &as_int));
+        // Different values stay real.
+        let other_value = format!("{prefix} = Integer(17039363) [slot 5]");
+        assert!(!is_numeric_default_equiv(&other_value, &as_int));
     }
 }
