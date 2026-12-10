@@ -203,7 +203,7 @@ fn matches_filter(opts: &DiffOptions, key: &str) -> bool {
 }
 
 /// Default cap on representative entries per semantic summary group (`0` shows all).
-pub const DEFAULT_SUMMARY_LIMIT: usize = 5;
+pub const DEFAULT_SUMMARY_LIMIT: usize = 100;
 
 /// One grouped slice of a [`DiffReport`]: `total` occurrences with up to `entries.len()`
 /// deterministic representative entries shown.
