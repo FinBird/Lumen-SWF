@@ -2,7 +2,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use lumen::diff::{self, DiffKind, DiffOptions, ScriptMode};
 use lumen::export::{Exporter, Kind, Options};
 use lumen::tree::{self, Node};
@@ -33,6 +33,13 @@ With a Flex SDK (FLEX_HOME, or +flexlib=<sdk>/frameworks) the SDK's flex-config.
         args: Vec<String>,
     },
     /// Compare the headers, assets, and scripts of two SWFs
+    #[command(after_help = "Examples:
+  lumen-swf-cli diff old.swf new.swf
+  lumen-swf-cli diff old.swf new.swf --kinds scripts,shapes --mode pcode
+  lumen-swf-cli diff old.swf new.swf --format stat --summary-limit 10
+
+--mode auto decompiles changed scripts to ActionScript when both bodies are healthy and
+falls back to normalized p-code otherwise; as/pcode force one view, both emits both.")]
     Diff(DiffArgs),
     /// Print the header and any parse warnings
     #[command(after_help = "Examples:
@@ -835,6 +842,9 @@ struct DiffArgs {
     /// Context lines around each changed hunk
     #[arg(short = 'U', long, default_value_t = 3)]
     context: usize,
+    /// Representative entries per semantic summary group (0 shows all)
+    #[arg(long, default_value_t = lumen::diff::DEFAULT_SUMMARY_LIMIT)]
+    summary_limit: usize,
     #[arg(long, value_enum, default_value = "unified")]
     format: DiffFormat,
     /// Write to this file instead of stdout
@@ -885,7 +895,7 @@ fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
         }
     }
     let opts = DiffOptions {
-        kinds: args.kinds.iter().map(|k| DiffKind::parse(k).ok_or_else(|| anyhow!("unknown diff kind '{k}'"))).collect::<Result<_>>()?,
+        kinds: args.kinds.iter().map(|k| DiffKind::parse(k).ok_or_else(|| anyhow!("unknown diff kind '{k}'; valid kinds are {}", DiffKind::canonical_names().join(", ")))).collect::<Result<_>>()?,
         script_mode: match args.mode {
             DiffMode::Auto => ScriptMode::Auto,
             DiffMode::As => ScriptMode::As,
@@ -922,8 +932,8 @@ fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
     };
     let write_report = |out: &mut dyn Write| {
         match args.format {
-            DiffFormat::Unified => diff::write_unified(&report, out)?,
-            DiffFormat::Stat => diff::write_stat(&report, out)?,
+            DiffFormat::Unified => diff::write_unified_with_limit(&report, out, args.summary_limit)?,
+            DiffFormat::Stat => diff::write_stat_with_limit(&report, out, args.summary_limit)?,
         }
         out.flush()
     };
@@ -945,10 +955,20 @@ fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
     Ok(report.has_differences())
 }
 
+/// The CLI command with the diff subcommand's after-help extended by the canonical `--kinds`
+/// list, generated from `DiffKind::canonical_names()` so the help cannot drift from the parser.
+fn cli_command() -> clap::Command {
+    Cli::command().mut_subcommand("diff", |sub| {
+        let kinds = lumen::diff::DiffKind::canonical_names().join(", ");
+        let base = sub.get_after_help().cloned().unwrap_or_default();
+        sub.after_help(format!("{base}\n\n--kinds takes: {kinds} (default all)"))
+    })
+}
+
 fn main() -> Result<()> {
-    let cli = Cli::parse();
-    match cli.cmd {
-        Cmd::Diff(args) => {
+    let matches = cli_command().get_matches();
+    let cli = Cli::from_arg_matches(&matches)?;
+    match cli.cmd {        Cmd::Diff(args) => {
             let exit_code = args.exit_code;
             match run_diff(args, cli.deobfuscate) {
                 Ok(true) if exit_code => std::process::exit(1),

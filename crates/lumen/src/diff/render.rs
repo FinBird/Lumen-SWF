@@ -2,11 +2,11 @@ use std::borrow::Cow;
 use std::io::{self, Write};
 
 use super::{
-    AbcMetaChange, AssetChange, BindingChange, BindingKind, CodeViewKind, DiffLine, DiffReport, FallbackReason, FieldChange, ScriptChange,
-    ScriptLanguage, SemanticVerdict, TextHunk,
+    AbcMetaChange, AssetChange, BindingChange, CodeViewKind, DiffLine, DiffReport, FallbackReason, FieldChange, ScriptChange, ScriptLanguage,
+    SemanticVerdict, TextHunk, UnitDiff,
 };
 
-pub(super) fn format_stat(report: &DiffReport, out: &mut dyn Write) -> io::Result<()> {
+pub(super) fn format_stat(report: &DiffReport, out: &mut dyn Write, summary_limit: usize) -> io::Result<()> {
     let s = &report.summary;
     writeln!(
         out,
@@ -16,11 +16,45 @@ pub(super) fn format_stat(report: &DiffReport, out: &mut dyn Write) -> io::Resul
     if !report.incomplete.is_empty() {
         writeln!(out, "# Incomplete: {} uncomparable script{}", report.incomplete.len(), if report.incomplete.len() == 1 { "" } else { "s" })?;
     }
+    write_semantic_summary(report, summary_limit, out)
+}
+
+/// The derived semantic overview: a `# Changes` count line, then one block per non-empty
+/// group with deterministic representative entries and a "... and M more" tail when capped.
+fn write_semantic_summary(report: &DiffReport, limit: usize, out: &mut dyn Write) -> io::Result<()> {
+    let summary = report.semantic_summary(limit);
+    if summary.groups.is_empty() {
+        return Ok(());
+    }
+    let counts = summary
+        .groups
+        .iter()
+        .map(|group| {
+            let label = if group.total == 1 {
+                group.label.strip_suffix('s').unwrap_or(&group.label)
+            } else {
+                group.label.as_str()
+            };
+            format!("{} {}", group.total, label)
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    writeln!(out, "# Changes: {counts}")?;
+    for group in &summary.groups {
+        writeln!(out, "    {} ({})", group.label, group.total)?;
+        for entry in &group.entries {
+            writeln!(out, "      {}", plain(entry))?;
+        }
+        let shown = group.entries.len();
+        if group.total > shown {
+            writeln!(out, "      ... and {} more", group.total - shown)?;
+        }
+    }
     Ok(())
 }
 
-pub(super) fn format_unified(report: &DiffReport, out: &mut dyn Write) -> io::Result<()> {
-    format_stat(report, out)?;
+pub(super) fn format_unified(report: &DiffReport, out: &mut dyn Write, summary_limit: usize) -> io::Result<()> {
+    format_stat(report, out, summary_limit)?;
     if !report.header.is_empty() {
         writeln!(out, "\n[header]")?;
         write_fields(&report.header, out)?;
@@ -33,11 +67,7 @@ pub(super) fn format_unified(report: &DiffReport, out: &mut dyn Write) -> io::Re
         writeln!(out, "\n[bindings]")?;
     }
     for binding in &report.bindings {
-        let kind = match binding.kind {
-            BindingKind::DocumentClass => "docclass",
-            BindingKind::SymbolClass => "symbol",
-            BindingKind::ExportAsset => "export",
-        };
+        let kind = binding.kind.short_name();
         let name = plain(&binding.name);
         match &binding.change {
             BindingChange::Added { target } => {
@@ -161,7 +191,7 @@ pub(super) fn format_unified(report: &DiffReport, out: &mut dyn Write) -> io::Re
             } => {
                 writeln!(
                     out,
-                    "> {language} {} -> {} ({} similar)",
+                    "> {language} {} -> {} (rename match {})",
                     plain(old_key),
                     plain(new_key),
                     percent(*similarity_bps)
@@ -190,6 +220,7 @@ pub(super) fn format_unified(report: &DiffReport, out: &mut dyn Write) -> io::Re
                 }
             }
             writeln!(out, ")")?;
+            write_method_hints(&script.key, script.language, &script.change, unit, out)?;
             for view in &unit.views {
                 let label = match view.kind {
                     CodeViewKind::As => "as",
@@ -230,6 +261,34 @@ pub(super) fn format_unified(report: &DiffReport, out: &mut dyn Write) -> io::Re
         for warning in &report.warnings {
             writeln!(out, "{}", plain(warning))?;
         }
+    }
+    Ok(())
+}
+
+/// For an AS3 unit whose `pcode` label is trusted to be identical (no diff-side
+/// disambiguation suffix and no namespace qualifier), prints a copy-pasteable hint naming
+/// the method, the class full name, and placeholder file arguments. AS1/2 units and
+/// ambiguous labels get no hint rather than a misleading one.
+fn write_method_hints(key: &str, language: ScriptLanguage, change: &ScriptChange, unit: &UnitDiff, out: &mut dyn Write) -> io::Result<()> {
+    if language != ScriptLanguage::As3 {
+        return Ok(());
+    }
+    let label = &unit.name;
+    let ambiguous = label.contains('#') || label.contains(" (") || label.contains("::") || label.ends_with(')');
+    if ambiguous {
+        return Ok(());
+    }
+    // Initializers carry the class in their own label; trait units carry it in the diff key.
+    let class = label.strip_suffix(" initializer").map_or(key, |prefix| match prefix {
+        "" => key,
+        _ => prefix.strip_suffix('.').unwrap_or(key),
+    });
+    let renamed_or_modified = matches!(change, ScriptChange::Modified { .. } | ScriptChange::Renamed { .. });
+    if renamed_or_modified && !matches!(unit.verdict, SemanticVerdict::Added | SemanticVerdict::Removed) {
+        writeln!(
+            out,
+            "    (compare with: lumen-swf-cli pcode OLD.swf \"{class}\" --method \"{label}\" and lumen-swf-cli pcode NEW.swf \"{class}\" --method \"{label}\")"
+        )?;
     }
     Ok(())
 }

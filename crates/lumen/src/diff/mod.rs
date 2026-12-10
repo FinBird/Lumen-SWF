@@ -9,7 +9,7 @@ mod render;
 mod script;
 mod swf_meta;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
 use serde::Serialize;
@@ -30,6 +30,16 @@ pub enum DiffKind {
 }
 
 impl DiffKind {
+    /// Canonical names of every diff category, in display order. This is the single source of
+    /// truth for valid `--kinds` values: each name is accepted by [`Self::parse`], and
+    /// [`Self::parse`] additionally keeps the `Kind::parse` compatibility aliases (`binary`,
+    /// `video`, `morph`, `morphshape`, and singular export kinds such as `image`).
+    pub fn canonical_names() -> Vec<&'static str> {
+        let mut names = vec!["header", "swf", "bindings", "abc"];
+        names.extend(Kind::ALL.iter().map(|kind| kind.dir()));
+        names
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         let s = s.trim();
         if s.eq_ignore_ascii_case("header") {
@@ -191,14 +201,156 @@ fn matches_filter(opts: &DiffOptions, key: &str) -> bool {
     pattern[p..].iter().all(|&ch| ch == '*')
 }
 
-/// Deterministic plain-text unified `+ / -` formatter.
-pub fn write_unified(report: &DiffReport, out: &mut dyn Write) -> std::io::Result<()> {
-    render::format_unified(report, out)
+/// Default cap on representative entries per semantic summary group (`0` shows all).
+pub const DEFAULT_SUMMARY_LIMIT: usize = 5;
+
+/// One grouped slice of a [`DiffReport`]: `total` occurrences with up to `entries.len()`
+/// deterministic representative entries shown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SemanticGroup {
+    pub label: String,
+    pub total: usize,
+    pub entries: Vec<String>,
 }
 
-/// Deterministic plain-text summary/stat formatter.
+/// Pure derived overview of a report: script changes split by unit verdict, assets by kind
+/// and change. Nothing here is stored on the report.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SemanticSummary {
+    pub groups: Vec<SemanticGroup>,
+}
+
+/// Representative priority for method groups: frame/button scripts first, then initializers,
+/// then static members, then the rest.
+fn method_rank(language: ScriptLanguage, name: &str) -> u8 {
+    match language {
+        ScriptLanguage::As2 => 0,
+        ScriptLanguage::As3 if name.ends_with("initializer") => 1,
+        ScriptLanguage::As3 if name.starts_with("static ") => 2,
+        _ => 3,
+    }
+}
+
+impl DiffReport {
+    /// Derives the semantic summary. `limit` caps the representative entries per group
+    /// (`0` shows all). Deterministic without extra state: the report vectors are already
+    /// sorted by [`crate::diff::compare`], so groups and entries come out in a stable order.
+    pub fn semantic_summary(&self, limit: usize) -> SemanticSummary {
+        // Fixed slot order for the script verdict groups.
+        const SCRIPT_LABELS: [&str; 7] = [
+            "added scripts",
+            "removed scripts",
+            "added methods",
+            "removed methods",
+            "changed methods",
+            "metadata only",
+            "cosmetic",
+        ];
+        let mut script_slots: [Vec<(u8, String)>; 7] = Default::default();
+        for script in &self.scripts {
+            match &script.change {
+                ScriptChange::Added { .. } => script_slots[0].push((0, script.key.clone())),
+                ScriptChange::Removed { .. } => script_slots[1].push((0, script.key.clone())),
+                ScriptChange::Modified { units, .. } | ScriptChange::Renamed { units, .. } => {
+                    for unit in units {
+                        // Metadata-only means exactly that: a signature change is a method
+                        // change even when the body is untouched.
+                        let (slot, rank) = match unit.verdict {
+                            SemanticVerdict::Added => (2, method_rank(script.language, &unit.name)),
+                            SemanticVerdict::Removed => (3, method_rank(script.language, &unit.name)),
+                            SemanticVerdict::Changed { signature: false, metadata: true, body: false } => (5, 0),
+                            SemanticVerdict::Changed { .. } => (4, 0),
+                            SemanticVerdict::CosmeticOnly => (6, 0),
+                        };
+                        script_slots[slot].push((rank, format!("{} {}", script.key, unit.name)));
+                    }
+                }
+            }
+        }
+        // Assets group by (kind, change); the fixed change order keeps the labels stable.
+        let mut asset_groups: BTreeMap<(u8, u8), (String, Vec<String>)> = BTreeMap::new();
+        for asset in &self.assets {
+            let (ordinal, verb) = match &asset.change {
+                AssetChange::Added { .. } => (0, "added"),
+                AssetChange::Removed { .. } => (1, "removed"),
+                AssetChange::Modified { .. } => (2, "modified"),
+                AssetChange::IdShifted { .. } => (3, "id-shifted"),
+            };
+            let group = asset_groups
+                .entry((asset.kind as u8, ordinal))
+                .or_insert_with(|| (format!("{verb} {}", asset.kind.dir()), Vec::new()));
+            group.1.push(asset.key.clone());
+        }
+        let mut groups = Vec::new();
+        let mut push = |label: &str, mut entries: Vec<String>| {
+            if entries.is_empty() {
+                return;
+            }
+            let total = entries.len();
+            if limit != 0 {
+                entries.truncate(limit);
+            }
+            groups.push(SemanticGroup {
+                label: label.to_owned(),
+                total,
+                entries,
+            });
+        };
+        push(
+            "header changes",
+            self.header
+                .iter()
+                .map(|f| format!("{}: {} -> {}", f.field, f.old, f.new))
+                .collect(),
+        );
+        push(
+            "swf changes",
+            self.swf
+                .iter()
+                .map(|f| format!("{}: {} -> {}", f.field, f.old, f.new))
+                .collect(),
+        );
+        push(
+            "binding changes",
+            self.bindings
+                .iter()
+                .map(|b| format!("{} {}", b.kind.short_name(), b.name))
+                .collect(),
+        );
+        push(
+            "abc changes",
+            self.abc.iter().map(|a| a.location.clone()).collect(),
+        );
+        for (_, (label, entries)) in asset_groups {
+            push(&label, entries);
+        }
+        for (slot, label) in SCRIPT_LABELS.iter().enumerate() {
+            let mut entries = std::mem::take(&mut script_slots[slot]);
+            entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            push(label, entries.into_iter().map(|(_, entry)| entry).collect());
+        }
+        SemanticSummary { groups }
+    }
+}
+
+/// Deterministic plain-text unified `+ / -` formatter (default summary limit).
+pub fn write_unified(report: &DiffReport, out: &mut dyn Write) -> std::io::Result<()> {
+    write_unified_with_limit(report, out, DEFAULT_SUMMARY_LIMIT)
+}
+
+/// Like [`write_unified`], with an explicit semantic-summary entry cap (`0` shows all).
+pub fn write_unified_with_limit(report: &DiffReport, out: &mut dyn Write, summary_limit: usize) -> std::io::Result<()> {
+    render::format_unified(report, out, summary_limit)
+}
+
+/// Deterministic plain-text summary/stat formatter (default summary limit).
 pub fn write_stat(report: &DiffReport, out: &mut dyn Write) -> std::io::Result<()> {
-    render::format_stat(report, out)
+    write_stat_with_limit(report, out, DEFAULT_SUMMARY_LIMIT)
+}
+
+/// Like [`write_stat`], with an explicit semantic-summary entry cap (`0` shows all).
+pub fn write_stat_with_limit(report: &DiffReport, out: &mut dyn Write, summary_limit: usize) -> std::io::Result<()> {
+    render::format_stat(report, out, summary_limit)
 }
 
 /// Complete, deterministic, serializable diff result shared by CLI and GUI callers.
@@ -263,6 +415,17 @@ pub enum BindingKind {
     DocumentClass,
     SymbolClass,
     ExportAsset,
+}
+
+impl BindingKind {
+    /// Short label shared by the unified renderer and the semantic summary.
+    pub fn short_name(self) -> &'static str {
+        match self {
+            BindingKind::DocumentClass => "docclass",
+            BindingKind::SymbolClass => "symbol",
+            BindingKind::ExportAsset => "export",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

@@ -85,7 +85,11 @@ fn exits_and_writes_output_as_requested() {
     }
     let stat = diff(root, &["old.swf", "new.swf", "--format", "stat", "--deobfuscate"]);
     assert_eq!(stat.status.code(), Some(0), "{stat:?}");
-    assert_eq!(stat.stdout.iter().filter(|&&b| b == b'\n').count(), 1);
+    let stat_text = String::from_utf8(stat.stdout.clone()).unwrap();
+    assert!(stat_text.starts_with("# Summary:"), "{stat_text}");
+    assert!(stat_text.contains("# Changes:"), "{stat_text}");
+    // The default summary cap keeps the report bounded even with many groups.
+    assert!(stat_text.lines().count() <= 5, "{stat_text}");
 }
 
 #[test]
@@ -311,7 +315,7 @@ fn register_renumbering_exit_codes_agree_in_stat_and_unified() {
     }
 }
 
-fn abc_op_movie(path: &Path, class_name: &str, flags: u32, code: &[u8]) {
+fn abc_op_movie(path: &Path, class_name: &str, flags: u32, code: &[u8], params: usize) {
     use lumen::abc::{
         ns_kind, pool, Abc, Class, Instance, MethodBody, MethodInfo, Script, Trait, TraitData,
     };
@@ -323,7 +327,7 @@ fn abc_op_movie(path: &Path, class_name: &str, flags: u32, code: &[u8]) {
         abc.methods.push(MethodInfo {
             name: 0,
             return_type: 0,
-            param_types: if method == 3 { vec![0, 0] } else { vec![] },
+            param_types: if method == 3 { vec![0; params] } else { vec![] },
             flags: 0,
             optional: vec![],
             param_names: vec![],
@@ -407,8 +411,8 @@ fn abc_op_movie(path: &Path, class_name: &str, flags: u32, code: &[u8]) {
 fn semantic_strict_flag_exits_1_and_emits_normalized_pcode() {
     let root = TempDir::new("cli-diff-semantic-strict");
     let root = root.path();
-    abc_op_movie(&root.join("old.swf"), "Example", 0, &[0xd1, 0xd2, 0xa0, 0x48]);
-    abc_op_movie(&root.join("new.swf"), "Example", 0, &[0xd1, 0xd2, 0xc5, 0x48]);
+    abc_op_movie(&root.join("old.swf"), "Example", 0, &[0xd1, 0xd2, 0xa0, 0x48], 2);
+    abc_op_movie(&root.join("new.swf"), "Example", 0, &[0xd1, 0xd2, 0xc5, 0x48], 2);
 
     let default_run = diff(root, &["old.swf", "new.swf", "--exit-code", "--format", "stat"]);
     assert_eq!(default_run.status.code(), Some(0), "{default_run:?}");
@@ -530,4 +534,88 @@ fn kinds_filters_swf_bindings_and_abc_sections() {
             }
         }
     }
+}
+
+#[test]
+fn summary_groups_limit_and_help_list_all_kinds() {
+    use lumen::diff::DiffKind;
+
+    let root = TempDir::new("cli-diff-summary");
+    let root = root.path();
+    register_movie(&root.join("old.swf"), 1);
+    register_movie(&root.join("new.swf"), 2);
+
+    // --strict makes the renumbered method a real change; the semantic summary groups it.
+    let unified = diff(root, &["old.swf", "new.swf", "--strict"]);
+    assert_eq!(unified.status.code(), Some(0), "{unified:?}");
+    let text = String::from_utf8(unified.stdout.clone()).unwrap();
+    assert!(text.starts_with("# Summary:"), "{text}");
+    assert!(text.contains("# Changes:"), "{text}");
+    assert!(text.contains("changed methods (1)"), "{text}");
+    // The representative entry names the script and the unit.
+    assert!(text.contains("demo.Example static run"), "{text}");
+    // The trusted AS3 label gets a copy-pasteable p-code hint with placeholder inputs.
+    assert!(
+        text.contains("lumen-swf-cli pcode OLD.swf \"demo.Example\" --method \"static run\""),
+        "{text}"
+    );
+    // The unified format starts with the same header block the stat format emits.
+    let stat = diff(root, &["old.swf", "new.swf", "--strict", "--format", "stat"]);
+    let stat_text = String::from_utf8(stat.stdout).unwrap();
+    assert_eq!(text.lines().next(), stat_text.lines().next());
+
+    // A limit of 1 truncates entries to one line; with a single entry nothing is hidden.
+    let capped = diff(root, &["old.swf", "new.swf", "--strict", "--summary-limit", "1", "--format", "stat"]);
+    assert_eq!(capped.status.code(), Some(0), "{capped:?}");
+
+    // A limit of 0 shows every entry without truncation.
+    let all = diff(root, &["old.swf", "new.swf", "--strict", "--summary-limit", "0", "--format", "stat"]);
+    assert_eq!(all.status.code(), Some(0), "{all:?}");
+    let all_text = String::from_utf8(all.stdout).unwrap();
+    assert_eq!(all_text.lines().count(), stat_text.lines().count(), "--summary-limit 0 must not truncate");
+
+    // DiffKind::parse accepts every canonical name (the single source of truth) and keeps
+    // the export aliases working.
+    for name in DiffKind::canonical_names() {
+        assert!(DiffKind::parse(name).is_some(), "{name} must parse");
+    }
+    assert!(DiffKind::parse("binary").is_some());
+    assert!(DiffKind::parse("video").is_some());
+    assert!(DiffKind::parse("morph").is_some());
+    assert!(DiffKind::parse("nonsense").is_none());
+
+    // The help text lists every canonical kind and explains --mode auto.
+    let help = Command::new(env!("CARGO_BIN_EXE_lumen-swf-cli")).arg("diff").arg("--help").output().unwrap();
+    assert_eq!(help.status.code(), Some(0), "{help:?}");
+    let help_text = String::from_utf8(help.stdout).unwrap();
+    for kind in DiffKind::canonical_names() {
+        assert!(help_text.contains(kind), "help must list {kind}: {help_text}");
+    }
+    assert!(
+        help_text.contains("falls back to normalized p-code"),
+        "help must explain mode auto: {help_text}"
+    );
+
+    // An unknown kind still exits 2 with an error naming the value.
+    let bad = diff(root, &["old.swf", "new.swf", "--kinds", "nonsense", "--exit-code"]);
+    assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+    let bad_text = String::from_utf8_lossy(&bad.stderr);
+    assert!(bad_text.contains("unknown diff kind"), "{bad:?}");
+    // The error lists the canonical kinds, generated from the same source as the help.
+    assert!(bad_text.contains("valid kinds are header, swf, bindings, abc, images"), "{bad:?}");
+}
+
+#[test]
+fn signature_only_change_is_a_changed_method_not_metadata_only() {
+    let root = TempDir::new("cli-diff-signature");
+    let root = root.path();
+    // Identical bodies, but the method gains a parameter: signature-only.
+    abc_op_movie(&root.join("old.swf"), "Example", 0, &[0xd1, 0xd2, 0x48], 2);
+    abc_op_movie(&root.join("new.swf"), "Example", 0, &[0xd1, 0xd2, 0x48], 3);
+
+    let run = diff(root, &["old.swf", "new.swf", "--format", "stat"]);
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    let text = String::from_utf8(run.stdout).unwrap();
+    assert!(text.contains("changed methods (1)"), "{text}");
+    assert!(!text.contains("metadata only"), "signature-only must not be metadata only: {text}");
 }
