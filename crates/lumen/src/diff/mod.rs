@@ -339,6 +339,19 @@ impl DiffReport {
             entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             push(label, entries.into_iter().map(|(_, entry)| entry).collect());
         }
+        // Frame-event shifts sit outside the per-unit groups: they summarize constructor
+        // registrations that moved frames, keyed by class and handler.
+        push(
+            "shifted frame events",
+            self.scripts
+                .iter()
+                .flat_map(|script| {
+                    script.frame_event_shifts.iter().map(move |shift| {
+                        format!("{}: {} ({} -> {})", shift.class, shift.method, shift.old_frame, shift.new_frame)
+                    })
+                })
+                .collect(),
+        );
         SemanticSummary { groups }
     }
 }
@@ -511,6 +524,37 @@ pub struct ScriptDiff {
     pub key: String,
     pub language: ScriptLanguage,
     pub change: ScriptChange,
+    /// `addFrameScript` registrations that moved frames while keeping the same handler, as
+    /// read from the two instance initializers. AS2 scripts never have any. Listed
+    /// alongside the ordinary constructor hunk: the shift summary says which handler moved
+    /// where, the hunk still shows the call itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frame_event_shifts: Vec<FrameEventShift>,
+}
+
+/// One frame-event registration whose zero-based frame moved while the handler stayed the
+/// same method. Derived only when both packs' frame events were fully readable
+/// (`FrameEvents::Registered` on both sides); a degraded pack never asserts shifts.
+///
+/// `root_frame_rate` is the two sides' root-timeline frame rate, stored in the SWF's 8.8
+/// fixed-point form. `Some` only when both rates are equal and non-zero, so the renderer
+/// can show an approximate wall-clock gap; `None` (unequal or zero rates) renders the bare
+/// frame numbers. The seconds figure is an approximation: it divides frame deltas by the
+/// root rate, which is exact only for events on the root timeline — a nested MovieClip's
+/// playback follows its host timeline and may run slower or be stopped entirely.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct FrameEventShift {
+    /// Local name of the class whose instance initializer registers the handler.
+    pub class: String,
+    /// Display label of the handler: its shared event name when both bodies name the same
+    /// event (`ATTACK_HIT`), its unchanged method name, or `old -> new` when the rebuild
+    /// renamed the generated handler.
+    pub method: String,
+    pub old_frame: i32,
+    pub new_frame: i32,
+    /// Both sides' root frame rate in 8.8 fixed point (`u16`/256 fps), `Some` only when
+    /// equal and non-zero.
+    pub root_frame_rate: Option<u16>,
 }
 
 /// A script comparison that could not be completed: the ABC did not parse or its pack

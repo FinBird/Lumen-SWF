@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::io::{self, Write};
 
 use super::{
-    AbcMetaChange, AssetChange, BindingChange, CodeViewKind, DiffLine, DiffReport, FallbackReason, FieldChange, ScriptChange, ScriptLanguage,
+    AbcMetaChange, AssetChange, BindingChange, CodeViewKind, DiffLine, DiffReport, FallbackReason, FieldChange, ScriptChange, ScriptDiff, ScriptLanguage,
     SemanticVerdict, TextHunk, UnitDiff,
 };
 
@@ -49,6 +49,29 @@ fn write_semantic_summary(report: &DiffReport, limit: usize, out: &mut dyn Write
         if group.total > shown {
             writeln!(out, "      ... and {} more", group.total - shown)?;
         }
+    }
+    Ok(())
+}
+
+/// The frame-event shift lines of one script, rendered before its structure fields:
+/// `frame event <class>: <old> -> <new>` plus, when both root frame rates agree and are
+/// non-zero, the approximate wall-clock gap `(~N.NNNs @ Rfps root timeline)`. The seconds
+/// figure divides the frame delta by the root rate and is only exact for events on the
+/// root timeline: a nested MovieClip's playback follows its host timeline, so a shifted
+/// frame on one may fire later or never. Frame rates that disagree render the bare frame
+/// numbers rather than a misleading seconds figure.
+fn write_frame_event_shifts(script: &ScriptDiff, out: &mut dyn Write) -> io::Result<()> {
+    for shift in &script.frame_event_shifts {
+        write!(out, "frame event {}: {} -> {}", plain(&shift.class), shift.old_frame, shift.new_frame)?;
+        if let Some(rate_8_8) = shift.root_frame_rate {
+            let rate = f64::from(rate_8_8) / 256.0;
+            let seconds = (shift.new_frame - shift.old_frame).abs() as f64 / rate;
+            write!(out, " (~{seconds:.3}s @ {rate:.2}fps root timeline)")?;
+        }
+        if !shift.method.is_empty() {
+            write!(out, " [{}]", plain(&shift.method))?;
+        }
+        writeln!(out)?;
     }
     Ok(())
 }
@@ -199,6 +222,7 @@ pub(super) fn format_unified(report: &DiffReport, out: &mut dyn Write, summary_l
                 (structure, units)
             }
         };
+        write_frame_event_shifts(script, out)?;
         write_fields(structure, out)?;
         for unit in units {
             write!(out, "  {} (", plain(&unit.name))?;
