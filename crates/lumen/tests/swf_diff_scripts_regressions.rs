@@ -898,6 +898,270 @@ fn abc_tag(flags: u32, name: &str, abc: &Abc) -> Tag {
     Tag::new(code::DO_ABC2, bytes)
 }
 
+// -- Compiler position metadata drift --------------------------------------------------------
+//
+// A compiler rebuild stamps `__go_to_definition_help` position markers into trait metadata.
+// Only the `pos` value (a line:column string) moves; the program is otherwise identical, so
+// the drift must fold into the cosmetic channel in default mode and stay visible under
+// --show-cosmetic and --strict. Any other metadata difference stays fully semantic.
+
+/// Appends a `__go_to_definition_help` metadata pool entry to the ABC and attaches it to the
+/// class's `run` method trait. `attrs` must gain `trait_attr::METADATA` for the indices to
+/// survive a round-trip.
+fn attach_position_metadata(abc: &mut Abc, position: &str, extra: Option<(&str, &str)>) {
+    use lumen::abc::trait_attr;
+    let name_idx = pool::str_id(abc, "__go_to_definition_help");
+    let key_idx = pool::str_id(abc, "pos");
+    let value_idx = pool::str_id(abc, position);
+    let mut metadata = lumen::abc::Metadata {
+        name: name_idx,
+        keys: vec![key_idx],
+        values: vec![value_idx],
+    };
+    if let Some((key, value)) = extra {
+        metadata.keys.push(pool::str_id(abc, key));
+        metadata.values.push(pool::str_id(abc, value));
+    }
+    let index = abc.metadata.len();
+    abc.metadata.push(metadata);
+    let trait_ = &mut abc.classes[0].traits[0];
+    trait_.attrs |= trait_attr::METADATA;
+    trait_.metadata.push(index);
+}
+
+fn position_movie(position: &str, extra: Option<(&str, &str)>) -> Swf {
+    let abc = single_class_abc("Example", 0, &[0x24, 0x07, 0x48], 0, 2, vec![], |abc| {
+        attach_position_metadata(abc, position, extra);
+    });
+    abc_swf(0, "main", &abc)
+}
+
+#[test]
+fn position_metadata_drift_folds_into_cosmetic() {
+    // a) Unit path: the changed position marker sits on a method trait, so the unit's
+    //    declaration metadata changes while the body is identical.
+    let old = position_movie("12:5", None);
+    let new = position_movie("13:9", None);
+
+    let default = diff_swfs(&old, &new, &scripts()).unwrap();
+    assert_eq!(default.summary.modified, 0, "{default:#?}");
+    assert_eq!(default.summary.cosmetic_suppressed, 1, "{default:#?}");
+    assert!(default.scripts.is_empty(), "{default:#?}");
+    assert!(!default.has_differences(), "default mode must stay silent: {default:#?}");
+    let mut stat = Vec::new();
+    write_stat(&default, &mut stat).unwrap();
+    let stat = String::from_utf8(stat).unwrap();
+    assert!(stat.contains("1 cosmetic suppressed"), "{stat}");
+    assert!(!stat.contains("metadata only"), "folded drift must not read as metadata only: {stat}");
+
+    let show = DiffOptions { show_cosmetic: true, ..scripts() };
+    let forward = diff_swfs(&old, &new, &show).unwrap();
+    assert!(forward.has_differences(), "{forward:#?}");
+    let ScriptChange::Modified { units, .. } = &forward.scripts[0].change else {
+        panic!("{forward:#?}");
+    };
+    assert_eq!(units.len(), 1, "{forward:#?}");
+    assert_eq!(units[0].verdict, lumen::diff::SemanticVerdict::CosmeticOnly, "{forward:#?}");
+    // The metadata line itself carries the drift in the rendered view.
+    let text = hunk_text(&forward);
+    assert!(text.contains("__go_to_definition_help") && text.contains("12:5") && text.contains("13:9"), "{text}");
+
+    let reverse = diff_swfs(&new, &old, &show).unwrap();
+    assert_eq!(reverse.summary.modified, 1, "a cosmetic unit still counts as one modified script: {reverse:#?}");
+    assert_eq!(reverse.summary.cosmetic_suppressed, 0, "{reverse:#?}");
+    let ScriptChange::Modified { units, .. } = &reverse.scripts[0].change else {
+        panic!("{reverse:#?}");
+    };
+    assert_eq!(units[0].verdict, lumen::diff::SemanticVerdict::CosmeticOnly, "{reverse:#?}");
+    let reverse_text = hunk_text(&reverse);
+    assert!(reverse_text.contains("13:9") && reverse_text.contains("12:5"), "{reverse_text}");
+
+    let strict_report = diff_swfs(&old, &new, &DiffOptions { strict: true, ..scripts() }).unwrap();
+    assert_eq!(strict_report.summary.modified, 1, "{strict_report:#?}");
+    let ScriptChange::Modified { units, .. } = &strict_report.scripts[0].change else {
+        panic!("{strict_report:#?}");
+    };
+    assert!(matches!(units[0].verdict, lumen::diff::SemanticVerdict::Changed { metadata: true, body: false, signature: false }), "{strict_report:#?}");
+
+    // --semantic-strict keeps the fold: the program text is still equivalent.
+    let semantic_strict = diff_swfs(&old, &new, &DiffOptions { semantic_strict: true, ..scripts() }).unwrap();
+    assert!(!semantic_strict.has_differences(), "{semantic_strict:#?}");
+    assert_eq!(semantic_strict.summary.cosmetic_suppressed, 1, "{semantic_strict:#?}");
+
+    // Mirror of the default verdict in both directions.
+    let reverse_default = diff_swfs(&new, &old, &scripts()).unwrap();
+    assert_eq!(reverse_default.summary.modified, 0, "{reverse_default:#?}");
+    assert_eq!(reverse_default.summary.cosmetic_suppressed, 1, "{reverse_default:#?}");
+    assert!(!reverse_default.has_differences(), "{reverse_default:#?}");
+}
+
+#[test]
+fn non_position_metadata_differences_stay_semantic() {
+    // A different metadata name, a second key, and an entry add/remove each keep the change
+    // fully semantic in every mode.
+    let old = position_movie("12:5", None);
+
+    // Different metadata name (`__go_to_definition_help` vs `Other`).
+    let other_name = {
+        let abc = single_class_abc("Example", 0, &[0x24, 0x07, 0x48], 0, 2, vec![], |abc| {
+            use lumen::abc::trait_attr;
+            let name_idx = pool::str_id(abc, "Other");
+            let key_idx = pool::str_id(abc, "pos");
+            let value_idx = pool::str_id(abc, "12:5");
+            abc.metadata.push(lumen::abc::Metadata { name: name_idx, keys: vec![key_idx], values: vec![value_idx] });
+            let trait_ = &mut abc.classes[0].traits[0];
+            trait_.attrs |= trait_attr::METADATA;
+            trait_.metadata.push(0);
+        });
+        abc_swf(0, "main", &abc)
+    };
+    for opts in [scripts(), DiffOptions { show_cosmetic: true, ..scripts() }, DiffOptions { strict: true, ..scripts() }] {
+        let report = diff_swfs(&old, &other_name, &opts).unwrap();
+        assert_eq!(report.summary.modified, 1, "name change must stay semantic: {report:#?}");
+    }
+
+    // An extra non-pos key on the same name.
+    let extra_key = position_movie("12:5", Some(("file", "Example.as")));
+    for opts in [scripts(), DiffOptions { show_cosmetic: true, ..scripts() }, DiffOptions { strict: true, ..scripts() }] {
+        let report = diff_swfs(&old, &extra_key, &opts).unwrap();
+        assert_eq!(report.summary.modified, 1, "non-pos key must stay semantic: {report:#?}");
+    }
+
+    // Metadata appears on one side only (entry added).
+    let no_metadata = {
+        let abc = single_class_abc("Example", 0, &[0x24, 0x07, 0x48], 0, 2, vec![], |_| {});
+        abc_swf(0, "main", &abc)
+    };
+    for opts in [scripts(), DiffOptions { show_cosmetic: true, ..scripts() }] {
+        let report = diff_swfs(&old, &no_metadata, &opts).unwrap();
+        assert_eq!(report.summary.modified, 1, "entry add must stay semantic: {report:#?}");
+    }
+}
+
+#[test]
+fn structure_position_metadata_drift_folds_into_cosmetic() {
+    // c) Structure path: the position marker sits on a slot/const trait, so the drift shows
+    //    up as a "{trait} metadata" FieldChange.
+    let make = |position: &str| {
+        let mut abc = Abc::empty();
+        let script_init = method(&mut abc, &[0x47]);
+        let package = pool::ns(&mut abc, ns_kind::PACKAGE, "demo");
+        let cls_qname = pool::qname(&mut abc, package, "Holder");
+        let const_ = {
+            let mut t = const_trait(&mut abc, "Offset", 1, 0);
+            let name_idx = pool::str_id(&mut abc, "__go_to_definition_help");
+            let key_idx = pool::str_id(&mut abc, "pos");
+            let value_idx = pool::str_id(&mut abc, position);
+            abc.metadata.push(lumen::abc::Metadata { name: name_idx, keys: vec![key_idx], values: vec![value_idx] });
+            t.attrs |= lumen::abc::trait_attr::METADATA;
+            t.metadata.push(0);
+            t
+        };
+        abc.scripts.push(Script {
+            init: script_init,
+            traits: vec![
+                Trait {
+                    name: cls_qname,
+                    attrs: 0,
+                    data: TraitData::Class { slot_id: 0, class: 0 },
+                    metadata: vec![],
+                },
+                const_,
+            ],
+        });
+        // The script init has no class to claim, so the const is a direct script trait; keep
+        // the ABC valid by pushing an empty instance/class pair for the class trait.
+        let iinit = method(&mut abc, &[0x47]);
+        let cinit = method(&mut abc, &[0x47]);
+        abc.instances.push(Instance {
+            name: cls_qname,
+            super_name: 0,
+            flags: 0,
+            protected_ns: 0,
+            interfaces: vec![],
+            iinit,
+            traits: vec![],
+        });
+        abc.classes.push(Class { cinit, traits: vec![] });
+        abc_swf(0, "main", &abc)
+    };
+    let old = make("7:1");
+    let new = make("9:4");
+
+    let default = diff_swfs(&old, &new, &scripts()).unwrap();
+    assert_eq!(default.summary.modified, 0, "{default:#?}");
+    assert_eq!(default.summary.cosmetic_suppressed, 1, "{default:#?}");
+    assert!(default.scripts.is_empty(), "a purely cosmetic script must not appear: {default:#?}");
+    assert!(!default.has_differences(), "{default:#?}");
+
+    let show = DiffOptions { show_cosmetic: true, ..scripts() };
+    let forward = diff_swfs(&old, &new, &show).unwrap();
+    assert!(forward.has_differences(), "{forward:#?}");
+    let ScriptChange::Modified { structure, units } = &forward.scripts[0].change else {
+        panic!("{forward:#?}");
+    };
+    assert!(units.is_empty(), "{forward:#?}");
+    let metadata_field = structure.iter().find(|f| f.field.contains("metadata")).expect("metadata field");
+    assert!(metadata_field.field.contains("(cosmetic)"), "{structure:?}");
+    assert!(metadata_field.old.contains("7:1") && metadata_field.new.contains("9:4"), "{metadata_field:?}");
+
+    let reverse = diff_swfs(&new, &old, &show).unwrap();
+    let ScriptChange::Modified { structure, .. } = &reverse.scripts[0].change else {
+        panic!("{reverse:#?}");
+    };
+    let metadata_field = structure.iter().find(|f| f.field.contains("metadata")).expect("metadata field");
+    assert_eq!(metadata_field.old, forward_structure_new(&forward), "reverse old must be forward new");
+    assert!(metadata_field.new.contains("7:1"), "reverse new must be forward old: {metadata_field:?}");
+
+    let strict_report = diff_swfs(&old, &new, &DiffOptions { strict: true, ..scripts() }).unwrap();
+    assert_eq!(strict_report.summary.modified, 1, "{strict_report:#?}");
+    let ScriptChange::Modified { structure, .. } = &strict_report.scripts[0].change else {
+        panic!("{strict_report:#?}");
+    };
+    let metadata_field = structure.iter().find(|f| f.field.contains("metadata")).expect("metadata field");
+    assert!(!metadata_field.field.contains("(cosmetic)"), "{structure:?}");
+    assert!(metadata_field.old.contains("7:1") && metadata_field.new.contains("9:4"), "{metadata_field:?}");
+}
+
+fn forward_structure_new(report: &DiffReport) -> String {
+    match &report.scripts[0].change {
+        ScriptChange::Modified { structure, .. } => structure
+            .iter()
+            .find(|f| f.field.contains("metadata"))
+            .map(|f| f.new.clone())
+            .unwrap_or_default(),
+        _ => panic!("{report:#?}"),
+    }
+}
+
+#[test]
+fn position_drift_alongside_a_body_change_stays_a_changed_method() {
+    // d) When a real body change coexists with the drift, the body still reports Changed and
+    //    only the position part folds away.
+    let old = position_movie("12:5", None);
+    let new_body = {
+        let abc = single_class_abc("Example", 0, &[0x24, 0x08, 0x48], 0, 2, vec![], |abc| {
+            attach_position_metadata(abc, "13:9", None);
+        });
+        abc_swf(0, "main", &abc)
+    };
+    let report = diff_swfs(&old, &new_body, &scripts()).unwrap();
+    assert_eq!(report.summary.modified, 1, "{report:#?}");
+    assert_eq!(report.summary.cosmetic_suppressed, 0, "{report:#?}");
+    let ScriptChange::Modified { units, .. } = &report.scripts[0].change else {
+        panic!("{report:#?}");
+    };
+    assert!(matches!(units[0].verdict, lumen::diff::SemanticVerdict::Changed { body: true, signature: false, metadata: false }), "{units:#?}");
+    assert!(units[0].views.iter().any(|v| !v.hunks.is_empty()), "{units:#?}");
+
+    // Semantic summary: the drift-with-body case reads as a changed method, not metadata only.
+    let mut stat = Vec::new();
+    write_stat(&report, &mut stat).unwrap();
+    let stat = String::from_utf8(stat).unwrap();
+    assert!(stat.contains("changed methods (1)"), "{stat}");
+    assert!(!stat.contains("metadata only"), "{stat}");
+}
+
 /// Every emitted unit view must carry at least one hunk: a unit whose digest says "changed"
 /// while the rendered text says "identical" would otherwise render an empty header.
 fn assert_no_empty_hunks(report: &DiffReport) {

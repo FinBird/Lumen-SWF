@@ -619,3 +619,134 @@ fn signature_only_change_is_a_changed_method_not_metadata_only() {
     assert!(text.contains("changed methods (1)"), "{text}");
     assert!(!text.contains("metadata only"), "signature-only must not be metadata only: {text}");
 }
+
+fn position_metadata_movie(path: &Path, position: &str) {
+    use lumen::abc::{trait_attr, Metadata};
+    let mut abc = lumen::abc::Abc::empty();
+    let package = lumen::abc::pool::ns(&mut abc, lumen::abc::ns_kind::PACKAGE, "demo");
+    let class = lumen::abc::pool::qname(&mut abc, package, "Example");
+    let run = lumen::abc::pool::qname(&mut abc, package, "run");
+    for method in 0..4 {
+        abc.methods.push(lumen::abc::MethodInfo {
+            name: 0,
+            return_type: 0,
+            param_types: vec![],
+            flags: 0,
+            optional: vec![],
+            param_names: vec![],
+        });
+        abc.body_of.push(Some(abc.bodies.len()));
+        abc.bodies.push(lumen::abc::MethodBody {
+            method,
+            max_stack: 3,
+            max_regs: 4,
+            init_scope_depth: 0,
+            max_scope_depth: 1,
+            code: if method == 3 { vec![0x24, 0x07, 0x48] } else { vec![0x47] },
+            exceptions: vec![],
+            traits: vec![],
+        });
+    }
+    let name = lumen::abc::pool::str_id(&mut abc, "__go_to_definition_help");
+    let key = lumen::abc::pool::str_id(&mut abc, "pos");
+    let value = lumen::abc::pool::str_id(&mut abc, position);
+    abc.metadata.push(Metadata { name, keys: vec![key], values: vec![value] });
+    abc.instances.push(lumen::abc::Instance {
+        name: class,
+        super_name: 0,
+        flags: 0,
+        protected_ns: 0,
+        interfaces: vec![],
+        iinit: 2,
+        traits: vec![],
+    });
+    abc.classes.push(lumen::abc::Class {
+        cinit: 1,
+        traits: vec![lumen::abc::Trait {
+            name: run,
+            attrs: trait_attr::METADATA,
+            data: lumen::abc::TraitData::Method { disp_id: 0, method: 3 },
+            metadata: vec![0],
+        }],
+    });
+    abc.scripts.push(lumen::abc::Script {
+        init: 0,
+        traits: vec![lumen::abc::Trait {
+            name: class,
+            attrs: 0,
+            data: lumen::abc::TraitData::Class { slot_id: 0, class: 0 },
+            metadata: vec![],
+        }],
+    });
+    let mut bytes = vec![0; 5];
+    bytes.extend(abc.to_bytes());
+    let swf = Swf::new(
+        10,
+        Rect {
+            x_min: 0,
+            x_max: 400,
+            y_min: 0,
+            y_max: 300,
+        },
+        24.0,
+        1,
+        vec![
+            Tag::new(code::DO_ABC2, bytes),
+            Tag::new(code::SHOW_FRAME, vec![]),
+            Tag::new(code::END, vec![]),
+        ],
+    );
+    std::fs::write(
+        path,
+        swf.save(&SaveOptions {
+            compression: Compression::None,
+            encrypt: false,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn compiler_position_metadata_drift_is_cosmetic_not_metadata_only() {
+    let root = TempDir::new("cli-diff-pos-metadata");
+    let root = root.path();
+    position_metadata_movie(&root.join("old.swf"), "12:5");
+    position_metadata_movie(&root.join("new.swf"), "13:9");
+
+    // Default: folded entirely — exit 0, no script sections, no metadata-only group.
+    for format in ["stat", "unified"] {
+        let run = diff(root, &["old.swf", "new.swf", "--exit-code", "--format", format]);
+        assert_eq!(run.status.code(), Some(0), "{format}: {run:?}");
+        let text = String::from_utf8(run.stdout).unwrap();
+        assert!(!text.contains("metadata only"), "{format}: {text}");
+    }
+    let stat = diff(root, &["old.swf", "new.swf", "--exit-code", "--format", "stat"]);
+    let text = String::from_utf8(stat.stdout).unwrap();
+    assert!(text.contains("0 added, 0 removed, 0 modified"), "{text}");
+    assert!(text.contains("1 cosmetic suppressed"), "{text}");
+
+    // --show-cosmetic: the cosmetic unit is visible and labelled, exit 1.
+    let cosmetic = diff(root, &["old.swf", "new.swf", "--exit-code", "--show-cosmetic"]);
+    assert_eq!(cosmetic.status.code(), Some(1), "{cosmetic:?}");
+    let text = String::from_utf8(cosmetic.stdout).unwrap();
+    assert!(text.contains("(cosmetic)"), "{text}");
+    assert!(text.contains("__go_to_definition_help") && text.contains("12:5") && text.contains("13:9"), "{text}");
+    let cosmetic_stat = diff(root, &["old.swf", "new.swf", "--show-cosmetic", "--format", "stat"]);
+    let text = String::from_utf8(cosmetic_stat.stdout).unwrap();
+    assert!(text.contains("1 modified") && text.contains("0 cosmetic suppressed"), "{text}");
+    assert!(text.contains("cosmetic (1)"), "{text}");
+    assert!(!text.contains("metadata only"), "{text}");
+
+    // --strict: the metadata change is reported as before, exit 1.
+    let strict = diff(root, &["old.swf", "new.swf", "--exit-code", "--strict"]);
+    assert_eq!(strict.status.code(), Some(1), "{strict:?}");
+    let text = String::from_utf8(strict.stdout).unwrap();
+    assert!(text.contains("metadata changed"), "{text}");
+
+    // Mirror: the reversed comparison folds the same way.
+    let mirror = diff(root, &["new.swf", "old.swf", "--exit-code", "--format", "stat"]);
+    assert_eq!(mirror.status.code(), Some(0), "{mirror:?}");
+    let text = String::from_utf8(mirror.stdout).unwrap();
+    assert!(text.contains("1 cosmetic suppressed"), "{text}");
+}

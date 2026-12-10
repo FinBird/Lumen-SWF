@@ -251,7 +251,8 @@ impl DiffReport {
             match &script.change {
                 ScriptChange::Added { .. } => script_slots[0].push((0, script.key.clone())),
                 ScriptChange::Removed { .. } => script_slots[1].push((0, script.key.clone())),
-                ScriptChange::Modified { units, .. } | ScriptChange::Renamed { units, .. } => {
+                ScriptChange::Modified { structure, units, .. }
+                | ScriptChange::Renamed { structure, units, .. } => {
                     for unit in units {
                         // Metadata-only means exactly that: a signature change is a method
                         // change even when the body is untouched.
@@ -263,6 +264,15 @@ impl DiffReport {
                             SemanticVerdict::CosmeticOnly => (6, 0),
                         };
                         script_slots[slot].push((rank, format!("{} {}", script.key, unit.name)));
+                    }
+                    // Compiler position metadata drift is folded, so it leaves no unit: its
+                    // cosmetic field changes are counted per script instead.
+                    let folded = structure
+                        .iter()
+                        .filter(|f| f.field.ends_with(" (cosmetic)"))
+                        .count();
+                    for index in 0..folded {
+                        script_slots[6].push((0, format!("{} <structure #{}>", script.key, index + 1)));
                     }
                 }
             }

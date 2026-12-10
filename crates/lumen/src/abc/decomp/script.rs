@@ -14,6 +14,7 @@ use super::item::*;
 use super::method::{self, ClosureRecord, ConvertData, Converted, MethodReq, TRAIT_CLASS_INITIALIZER, TRAIT_INSTANCE_INITIALIZER, TRAIT_SCRIPT_INITIALIZER};
 use super::names::{Dotted, Idents};
 use super::writer::{ClosureCollector, Writer};
+use crate::abc::metadata::{classify_metadata, MetadataKind};
 use crate::abc::opcodes::Operand;
 use crate::abc::{instance_flags, method_flags, ns_kind, trait_attr, Abc, Multiname, Trait, TraitData};
 
@@ -1913,7 +1914,8 @@ fn metadata(ctx: &Ctx, t: &Trait, w: &mut Writer) {
     for &m in &t.metadata {
         let Some(md) = abc.metadata.get(m) else { continue };
         let name = abc.str(md.name);
-        if name == "__go_to_definition_help" || name == "__go_to_ctor_definition_help" {
+        let keys: Vec<&str> = md.keys.iter().map(|&k| abc.str(k)).collect();
+        if classify_metadata(name, &keys) == MetadataKind::CompilerLocation {
             continue;
         }
         w.append("[").append(&ctx.ids.print(name));

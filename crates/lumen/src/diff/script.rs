@@ -126,6 +126,7 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
     struct PairTask {
         pair: AlignedAs3,
         structure: Vec<FieldChange>,
+        structure_cosmetic: usize,
         units: Vec<(Option<UnitOwned>, Option<UnitOwned>, BodyChange)>,
     }
 
@@ -150,8 +151,8 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
                 units.push((a, b, body));
             }
         }
-        let structure = structure_changes(a_pack.map(|p| &p.structure), b_pack.map(|p| &p.structure));
-        tasks.push(PairTask { pair, structure, units });
+        let (structure, structure_cosmetic) = structure_changes(a_pack.map(|p| &p.structure), b_pack.map(|p| &p.structure), opts);
+        tasks.push(PairTask { pair, structure, structure_cosmetic, units });
     }
 
     let run_pair = |task: PairTask| -> PairOutcome {
@@ -169,11 +170,16 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
         let (old_key, new_key) = task.pair.keys();
         let key = new_key.or(old_key).expect("aligned script key").display();
         let structure = task.structure;
+        let structure_cosmetic = task.structure_cosmetic;
         let change = match task.pair {
-            AlignedAs3::SamePair(_) if structure.is_empty() && units.is_empty() => {
+            AlignedAs3::SamePair(_)
+                if structure.is_empty()
+                    && units.is_empty()
+                    && (structure_cosmetic == 0 || !opts.show_cosmetic) =>
+            {
                 return PairOutcome {
                     diff: None,
-                    cosmetic_suppressed,
+                    cosmetic_suppressed: cosmetic_suppressed + structure_cosmetic,
                     fallback_to_pcode,
                 };
             }
@@ -198,7 +204,7 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
                 language: ScriptLanguage::As3,
                 change,
             }),
-            cosmetic_suppressed,
+            cosmetic_suppressed: cosmetic_suppressed + structure_cosmetic,
             fallback_to_pcode,
         }
     };
@@ -228,6 +234,9 @@ struct BodyBuffers {
 struct BodyChange {
     raw: bool,
     normalized: Option<bool>,
+    /// The declaring trait's metadata differs only by compiler position noise
+    /// (`is_compiler_position_metadata_drift`); folded unless `--strict` reports it raw.
+    metadata_drift: bool,
 }
 
 struct PlannedUnit {
@@ -251,7 +260,10 @@ fn compare_bodies(index: &As3PairIndex<'_>, old: Option<&PackEntry>, new: Option
         let b = new.and_then(|p| p.units.get(key));
         let mut body = BodyChange::default();
         if let Some((a, b)) = a.zip(b) {
-            let declaration_changed = a.signature != b.signature || a.metadata != b.metadata || a.has_body != b.has_body;
+            body.metadata_drift = !opts.strict && is_compiler_position_metadata_drift(&a.metadata, &b.metadata);
+            let declaration_changed = a.signature != b.signature
+                || (a.metadata != b.metadata && !body.metadata_drift)
+                || a.has_body != b.has_body;
             if a.has_body && b.has_body {
                 let ((old_abc, old_pools), (new_abc, new_pools)) = sides.expect("paired packs");
                 let old_graph = script_index::method_graph(old_abc, old_pools, a.index);
@@ -268,7 +280,7 @@ fn compare_bodies(index: &As3PairIndex<'_>, old: Option<&PackEntry>, new: Option
                     body.normalized = Some(changed(false));
                 }
             }
-            if !declaration_changed && (!body.raw || body.normalized == Some(false)) {
+            if !declaration_changed && (!body.raw || body.normalized == Some(false)) && !body.metadata_drift {
                 plan.cosmetic += usize::from(body.raw);
                 continue;
             }
@@ -278,22 +290,182 @@ fn compare_bodies(index: &As3PairIndex<'_>, old: Option<&PackEntry>, new: Option
     plan
 }
 
+/// One parsed `{name} keys=[..] values=[..]` entry of the rendered trait metadata text.
+#[derive(Debug, PartialEq, Eq)]
+struct MetadataEntry<'a> {
+    name: &'a str,
+    keys: Vec<&'a str>,
+    values: Vec<&'a str>,
+}
+
+/// Splits the rendered metadata text (joined entries of `{name} keys={keys:?} values={values:?}`)
+/// into entries. List items are rendered pool strings (an escaped quoted literal, `null`, or
+/// `UnknownString(N)`). Anything that does not fit that shape parses as `None`, and every
+/// caller treats unparsable text as semantic.
+fn parse_metadata_entries(text: &str) -> Option<Vec<MetadataEntry<'_>>> {
+    let mut entries = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let (name, after) = rest.split_once(" keys=[")?;
+        let (keys, after) = scan_string_list(after)?;
+        let after = after.strip_prefix(" values=[")?;
+        let (values, after) = scan_string_list(after)?;
+        entries.push(MetadataEntry { name, keys, values });
+        rest = if after.is_empty() { after } else { after.strip_prefix(' ')? };
+    }
+    Some(entries)
+}
+
+/// Scans one rendered `Debug` string list *after its opening bracket*, returning the raw item
+/// tokens and the remainder. Tokens are compared verbatim by the caller: the rendering is
+/// injective (each token kind and escape is unambiguous), so raw token equality is exactly
+/// parsed-value equality.
+fn scan_string_list(mut rest: &str) -> Option<(Vec<&str>, &str)> {
+    let mut items = Vec::new();
+    if let Some(after) = rest.strip_prefix(']') {
+        return Some((items, after));
+    }
+    loop {
+        let (item, after) = scan_pool_text(rest)?;
+        items.push(item);
+        if let Some(next) = after.strip_prefix(',') {
+            rest = next.strip_prefix(' ')?;
+        } else {
+            return Some((items, after.strip_prefix(']')?));
+        }
+    }
+}
+
+/// Scans one rendered pool-string token: a quoted `escape_as` literal (escapes are ASCII, so
+/// a byte scan cannot split a multi-byte character or miss the closing quote), the implicit
+/// `null`, or `UnknownString(N)` for an out-of-bounds index.
+fn scan_pool_text(rest: &str) -> Option<(&str, &str)> {
+    if let Some(after) = rest.strip_prefix('"') {
+        let bytes = after.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'"' => return Some((&rest[..i + 2], &after[i + 1..])),
+                _ => i += 1,
+            }
+        }
+        None
+    } else if let Some(after) = rest.strip_prefix("null") {
+        Some((&rest[..4], after))
+    } else if let Some(after) = rest.strip_prefix("UnknownString(") {
+        let end = after.find(')')? + 1;
+        Some((&rest[..rest.len() - after.len() + end], &after[end..]))
+    } else {
+        None
+    }
+}
+
+/// Resolves one rendered pool-string token back to its text. The rendering is two layers:
+/// `escape_as` quotes every pool string (and escapes `\` and `"` inside), and the key/value
+/// lists wrap those literals in `Debug` quotes. `null` decodes to the empty text. `None`
+/// means the token could not be cleanly decoded, which every caller treats as semantic.
+fn unquote_pool_text(token: &str) -> Option<String> {
+    if token == "null" {
+        return Some(String::new());
+    }
+    let body = token.strip_prefix('"')?.strip_suffix('"')?;
+    // A Debug-wrapped literal starts and ends with an escaped quote; the bare escape_as
+    // rendering used for the entry name does not.
+    let inner = if body.starts_with("\\\"") && body.ends_with("\\\"") {
+        body.strip_prefix("\\\"")?.strip_suffix("\\\"")?
+    } else {
+        body
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next()? {
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                // Any other escape cannot be inverted cheaply here.
+                _ => return None,
+            },
+            '"' => return None,
+            c => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+/// Whether two rendered trait-metadata texts differ only by compiler position noise: both
+/// sides hold the same compiler-location entries (`classify_metadata`), under the same name
+/// and keys, and only the value strings differ. Entry adds/removes, other names or keys,
+/// mixed metadata, and unparsable text stay fully semantic. The check is a pure equality
+/// comparison, so old/new results mirror.
+pub(super) fn is_compiler_position_metadata_drift(old: &str, new: &str) -> bool {
+    let (Some(old), Some(new)) = (parse_metadata_entries(old), parse_metadata_entries(new)) else {
+        return false;
+    };
+    if old.len() != new.len() {
+        return false;
+    }
+    let mut drifted = false;
+    for (a, b) in old.iter().zip(&new) {
+        if a.name != b.name || a.keys != b.keys {
+            return false;
+        }
+        // Both sides agree here, so one decode per field suffices; an undecodable name or
+        // key leaves the entry semantic.
+        let Some(name) = unquote_pool_text(a.name) else {
+            return false;
+        };
+        let keys: Option<Vec<String>> = a.keys.iter().map(|k| unquote_pool_text(k)).collect();
+        let Some(keys) = keys else {
+            return false;
+        };
+        let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        if !crate::abc::metadata::classify_metadata(&name, &key_refs).is_compiler_location() {
+            return false;
+        }
+        drifted |= a.values != b.values;
+    }
+    drifted
+}
+
 fn structure_changes(
     a: Option<&BTreeMap<String, String>>,
     b: Option<&BTreeMap<String, String>>,
-) -> Vec<FieldChange> {
+    opts: &DiffOptions,
+) -> (Vec<FieldChange>, usize) {
     let keys: BTreeSet<_> = a.into_iter().chain(b).flat_map(BTreeMap::keys).collect();
-    keys.into_iter()
-        .filter_map(|key| {
-            let old = a.and_then(|a| a.get(key));
-            let new = b.and_then(|b| b.get(key));
-            (old != new).then(|| FieldChange {
-                field: key.clone(),
-                old: old.cloned().unwrap_or_default(),
-                new: new.cloned().unwrap_or_default(),
-            })
-        })
-        .collect()
+    let mut fields = Vec::new();
+    let mut cosmetic = 0usize;
+    for key in keys {
+        let old = a.and_then(|a| a.get(key));
+        let new = b.and_then(|b| b.get(key));
+        if old == new {
+            continue;
+        }
+        let field = |name: &str| FieldChange {
+            field: name.to_owned(),
+            old: old.cloned().unwrap_or_default(),
+            new: new.cloned().unwrap_or_default(),
+        };
+        // Compiler position metadata drift is folded per mode: dropped (counted cosmetic) by
+        // default, kept annotated under --show-cosmetic, verbatim under --strict. One-sided
+        // metadata (added/removed entries) never matches the drift predicate.
+        if key.ends_with(" metadata")
+            && old.zip(new).is_some_and(|(o, n)| is_compiler_position_metadata_drift(o, n))
+        {
+            if opts.strict {
+                fields.push(field(key));
+            } else if opts.show_cosmetic {
+                fields.push(field(&format!("{key} (cosmetic)")));
+            } else {
+                cosmetic += 1;
+            }
+        } else {
+            fields.push(field(key));
+        }
+    }
+    (fields, cosmetic)
 }
 
 type PackCode = BTreeMap<PackKey, (PackId, BTreeMap<UnitKey, Code>)>;
@@ -514,7 +686,7 @@ fn compare_unit(
     let verdict = match (old, new) {
         (Some(a), Some(b)) => {
             let signature = a.signature != b.signature;
-            let metadata = a.metadata != b.metadata;
+            let metadata = a.metadata != b.metadata && !change.metadata_drift;
             let code_changed = if opts.strict {
                 a.code.raw != b.code.raw
             } else if opts.semantic_strict {
@@ -525,6 +697,13 @@ fn compare_unit(
             let body = a.has_body != b.has_body || (change.raw && code_changed);
             if signature || metadata || body {
                 SemanticVerdict::Changed { signature, metadata, body }
+            } else if change.metadata_drift && !opts.strict {
+                // Pure compiler position metadata drift on an otherwise identical unit.
+                if !opts.show_cosmetic {
+                    *cosmetic_suppressed += 1;
+                    return None;
+                }
+                SemanticVerdict::CosmeticOnly
             } else if change.raw && (!opts.strict || a.code.raw != b.code.raw) {
                 if !opts.show_cosmetic {
                     *cosmetic_suppressed += 1;
@@ -550,19 +729,35 @@ fn compare_unit(
     let needs_raw_view = (opts.strict || cosmetic)
         && old
             .zip(new)
-            .is_some_and(|(a, b)| a.source(true) == b.source(true) && change.raw);
+            .is_some_and(|(a, b)| a.source(true) == b.source(true) && change.raw && !change.metadata_drift);
     let semantic_pcode_only = !opts.strict
         && body_changed
         && old
             .zip(new)
             .is_some_and(|(a, b)| a.source(false) == b.source(false));
-    let (kinds, fallback) = match opts.script_mode {
-        ScriptMode::As => (vec![CodeViewKind::As], None),
-        ScriptMode::Pcode => (vec![pcode], None),
-        ScriptMode::Both => (vec![CodeViewKind::As, pcode], None),
-        ScriptMode::Auto if degradation.is_some() || needs_raw_view => (vec![pcode], degradation),
-        ScriptMode::Auto if semantic_pcode_only => (vec![CodeViewKind::NormalizedPcode], None),
-        ScriptMode::Auto => (vec![CodeViewKind::As], None),
+    let kinds: Vec<CodeViewKind> = if opts.script_mode == ScriptMode::Auto && cosmetic && degradation.is_none() && change.metadata_drift {
+        // Position metadata drift shows in the declaration line itself; a p-code view of an
+        // identical body would render an empty hunk.
+        vec![CodeViewKind::As]
+    } else {
+        match opts.script_mode {
+            ScriptMode::As => vec![CodeViewKind::As],
+            ScriptMode::Pcode => vec![pcode],
+            ScriptMode::Both => vec![CodeViewKind::As, pcode],
+            ScriptMode::Auto if degradation.is_some() || needs_raw_view => vec![pcode],
+            ScriptMode::Auto if semantic_pcode_only => vec![CodeViewKind::NormalizedPcode],
+            ScriptMode::Auto => vec![CodeViewKind::As],
+        }
+    };
+    let fallback = if opts.script_mode == ScriptMode::Auto && cosmetic && degradation.is_none() && change.metadata_drift {
+        None
+    } else if opts.script_mode == ScriptMode::Auto {
+        match kinds.first() {
+            Some(CodeViewKind::As) => None,
+            _ => degradation,
+        }
+    } else {
+        None
     };
     *fallback_to_pcode += usize::from(fallback.is_some());
     let views = kinds
@@ -737,7 +932,11 @@ fn diff_as2(
         let b_ref = b_unit.as_ref().map(UnitOwned::as_unit);
         let mut cosmetic_suppressed = 0usize;
         let mut fallback_to_pcode = 0usize;
-        let body = BodyChange { raw: ae.zip(be).is_some_and(|(a, b)| a.digest != b.digest), normalized: None };
+        let body = BodyChange {
+            raw: ae.zip(be).is_some_and(|(a, b)| a.digest != b.digest),
+            normalized: None,
+            metadata_drift: false,
+        };
         let units: Vec<_> =
             compare_unit(a_ref.as_ref(), b_ref.as_ref(), body, opts, &mut cosmetic_suppressed, &mut fallback_to_pcode)
                 .into_iter()
