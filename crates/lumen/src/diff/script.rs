@@ -249,7 +249,7 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
                 units.push((a, b, body));
             }
         }
-        let (structure, structure_cosmetic) = structure_changes(a_pack.map(|p| &p.structure), b_pack.map(|p| &p.structure), opts);
+        let (structure, structure_cosmetic) = structure_changes(a_pack, b_pack, opts);
         // A renamed pack participates: the pairing keys on class and handler local names,
         // which a rebuild keeps stable across a rename of the script key itself. Only a
         // fully readable pair of frame-event maps asserts shifts; the root frame rates
@@ -542,16 +542,18 @@ pub(super) fn is_compiler_position_metadata_drift(old: &str, new: &str) -> bool 
 }
 
 fn structure_changes(
-    a: Option<&BTreeMap<String, String>>,
-    b: Option<&BTreeMap<String, String>>,
+    a: Option<&PackEntry>,
+    b: Option<&PackEntry>,
     opts: &DiffOptions,
 ) -> (Vec<FieldChange>, usize) {
-    let keys: BTreeSet<_> = a.into_iter().chain(b).flat_map(BTreeMap::keys).collect();
+    let a_map = a.map(|pack| &pack.structure);
+    let b_map = b.map(|pack| &pack.structure);
+    let keys: BTreeSet<_> = a_map.into_iter().chain(b_map).flat_map(BTreeMap::keys).collect();
     let mut fields = Vec::new();
     let mut cosmetic = 0usize;
     for key in keys {
-        let old = a.and_then(|a| a.get(key));
-        let new = b.and_then(|b| b.get(key));
+        let old = a_map.and_then(|map| map.get(key));
+        let new = b_map.and_then(|map| map.get(key));
         if old == new {
             continue;
         }
@@ -573,11 +575,42 @@ fn structure_changes(
             } else {
                 cosmetic += 1;
             }
+        } else if old.zip(new).is_some_and(|(o, n)| is_slot_renumber_only(o, n))
+            && a.is_some_and(|pack| pack.instance_slot_keys.contains(key))
+            && b.is_some_and(|pack| pack.instance_slot_keys.contains(key))
+        {
+            // An instance field whose automatic slot id moved: the trait list order changed,
+            // the member is the same. Static and script-level slots keep their ids tied to
+            // their own declaration layouts, so they are never folded here.
+            if opts.strict {
+                fields.push(field(key));
+            } else if opts.show_cosmetic {
+                fields.push(field(&format!("{key} (cosmetic)")));
+            } else {
+                cosmetic += 1;
+            }
         } else {
             fields.push(field(key));
         }
     }
     (fields, cosmetic)
+}
+
+/// Two rendered slot diagnostics that differ only by their trailing ` [slot N]` id: the
+/// surrounding type/default text is identical and both sides carry an id, but the ids
+/// differ. A missing id (one side has no `[slot ...]` suffix) is a real layout difference.
+fn is_slot_renumber_only(old: &str, new: &str) -> bool {
+    fn split(value: &str) -> Option<(&str, &str)> {
+        let (prefix, digits) = value.rsplit_once(" [slot ")?;
+        let digits = digits.strip_suffix(']')?;
+        (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some((prefix, digits))
+    }
+    match (split(old), split(new)) {
+        (Some((old_prefix, old_id)), Some((new_prefix, new_id))) => {
+            old_prefix == new_prefix && old_id != new_id
+        }
+        _ => false,
+    }
 }
 
 type PackCode = BTreeMap<PackKey, (PackId, BTreeMap<UnitKey, Code>)>;
@@ -1165,10 +1198,149 @@ fn equivalent(a: &Unit<'_>, b: &Unit<'_>, ast_healthy: bool, normalized: Option<
     if normalized == Some(false) || (normalized.is_none() && a.code.normalized == b.code.normalized) {
         return true;
     }
-    if !ast_healthy || a.source(false) != b.source(false) {
+    if !ast_healthy
+        || (a.source(false) != b.source(false)
+            && !as_lines_eq_ignoring_this(a.source(false), b.source(false)))
+    {
         return false;
     }
     structural_eq(&a.code.normalized, &b.code.normalized)
+}
+
+/// Identifiers a method body declares locally: `var` bindings and the quoted parameter
+/// names of its rendered signature line. Locals the decompiler generates are `local<N>`
+/// and `param<N>`; the stripper keeps those names untouched without listing them here.
+fn declared_identifiers(lines: &[String]) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for line in lines {
+        let mut rest = line.as_str();
+        while let Some(index) = rest.find("var ") {
+            let after = &rest[index + 4..];
+            let ident = identifier_prefix(after);
+            if !ident.is_empty() {
+                names.insert(ident.to_owned());
+            }
+            rest = after;
+        }
+        if line.starts_with("signature ") {
+            let mut rest = line.as_str();
+            while let Some(index) = rest.find("(\"") {
+                let after = &rest[index + 2..];
+                let Some(end) = after.find('"') else {
+                    break;
+                };
+                let ident = &after[..end];
+                let tail = after[end + 1..].trim_start();
+                if tail.starts_with(':') && is_plain_identifier(ident) {
+                    names.insert(ident.to_owned());
+                }
+                rest = &after[end..];
+            }
+        }
+    }
+    names
+}
+
+fn identifier_prefix(text: &str) -> &str {
+    text.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$')))
+        .map_or(text, |index| &text[..index])
+}
+
+fn is_plain_identifier(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+}
+
+fn is_generated_local(name: &str) -> bool {
+    let digits = |suffix: &str| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit());
+    ["local", "param"]
+        .iter()
+        .any(|prefix| name.strip_prefix(prefix).is_some_and(digits))
+}
+
+/// Rewrites one rendered AS3 line for the implicit receiver: `this.<member>` becomes
+/// `<member>` when the member is not a declared local or parameter (a shadowed name would
+/// change meaning). String literals, comments, and `obj.this` are untouched, so the rewrite
+/// stays textual, symmetric, and blind to formatting.
+fn strip_implicit_this(line: &str, shadowed: &BTreeSet<String>) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    let mut previous: Option<char> = None;
+    let mut block_comment = false;
+    while let Some(ch) = rest.chars().next() {
+        if block_comment {
+            let len = rest.find("*/").map_or(rest.len(), |index| index + 2);
+            out.push_str(&rest[..len]);
+            block_comment = len == rest.len();
+            rest = &rest[len..];
+            continue;
+        }
+        if rest.starts_with("//") {
+            out.push_str(rest);
+            break;
+        }
+        if rest.starts_with("/*") {
+            out.push_str("/*");
+            rest = &rest[2..];
+            block_comment = true;
+            continue;
+        }
+        if matches!(ch, '\'' | '"' | '§') {
+            let mut escaped = false;
+            let len = rest
+                .char_indices()
+                .skip(1)
+                .find_map(|(index, c)| {
+                    let end = !escaped && c == ch;
+                    escaped = !escaped && c == '\\';
+                    end.then_some(index + c.len_utf8())
+                })
+                .unwrap_or(rest.len());
+            out.push_str(&rest[..len]);
+            rest = &rest[len..];
+            previous = Some(ch);
+            continue;
+        }
+        if ch.is_alphanumeric() || matches!(ch, '_' | '$') {
+            let len = identifier_prefix(rest).len();
+            let word = &rest[..len];
+            let after = &rest[len..];
+            if word == "this" && previous != Some('.') {
+                if let Some(after_dot) = after.strip_prefix('.') {
+                    let ident_len = identifier_prefix(after_dot).len();
+                    let ident = &after_dot[..ident_len];
+                    if !ident.is_empty() && !is_generated_local(ident) && !shadowed.contains(ident) {
+                        out.push_str(ident);
+                        rest = &after_dot[ident_len..];
+                        previous = ident.chars().last();
+                        continue;
+                    }
+                }
+            }
+            out.push_str(word);
+            rest = after;
+            previous = word.chars().last().or(Some(ch));
+            continue;
+        }
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+        if !ch.is_whitespace() {
+            previous = Some(ch);
+        }
+    }
+    out
+}
+
+/// Symmetric AST-text equality modulo the implicit receiver. Declared locals/parameters are
+/// collected from both sides, so a name that is shadowed anywhere is never stripped.
+fn as_lines_eq_ignoring_this(a: &[String], b: &[String]) -> bool {
+    if a.len() != b.len() || a.is_empty() {
+        return false;
+    }
+    let mut shadowed = declared_identifiers(a);
+    shadowed.extend(declared_identifiers(b));
+    a.iter()
+        .zip(b)
+        .all(|(left, right)| strip_implicit_this(left, &shadowed) == strip_implicit_this(right, &shadowed))
 }
 
 fn structural_eq(a_lines: &[String], b_lines: &[String]) -> bool {
@@ -1379,5 +1551,100 @@ mod frame_event_tests {
         let old = regs(&[(2, "Hero")]);
         let new = regs(&[(4, "Villain")]);
         assert!(frame_event_shifts(Some(&old), Some(&new), 6144, 6144).is_empty(), "different classes must not pair: the same method name on another class is a different handler");
+    }
+}
+
+#[cfg(test)]
+mod cosmetic_tests {
+    use super::{as_lines_eq_ignoring_this, is_slot_renumber_only};
+
+    fn lines(values: &[&str]) -> Vec<String> {
+        values.iter().copied().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn implicit_and_explicit_receivers_compare_equal() {
+        assert!(as_lines_eq_ignoring_this(
+            &lines(&["signature () -> * [flags 00]", "return audioPlayer;"]),
+            &lines(&["signature () -> * [flags 00]", "return this.audioPlayer;"]),
+        ));
+        assert!(as_lines_eq_ignoring_this(
+            &lines(&["this._state = CombatStates.WAITING_CALL;"]),
+            &lines(&["_state = CombatStates.WAITING_CALL;"]),
+        ));
+        assert!(as_lines_eq_ignoring_this(
+            &lines(&["this._openCombatData.handler.call(this.resultInfo.finished);"]),
+            &lines(&["_openCombatData.handler.call(resultInfo.finished);"]),
+        ));
+    }
+
+    #[test]
+    fn receiver_rewrite_is_symmetric() {
+        let explicit = lines(&["this.cache.put(this.key, this.value);"]);
+        let implicit = lines(&["cache.put(key, value);"]);
+        assert!(as_lines_eq_ignoring_this(&explicit, &implicit));
+        assert!(as_lines_eq_ignoring_this(&implicit, &explicit));
+        assert!(!as_lines_eq_ignoring_this(&explicit, &lines(&["cache.put(otherKey, value);"])));
+    }
+
+    #[test]
+    fn shadowed_or_generated_names_keep_the_receiver() {
+        // A parameter named like the field: `this.state` means the field and `state` the
+        // parameter, so the receiver must not be stripped.
+        let shadowed = lines(&[
+            "signature method [attributes 0] (\"state\": QName(PackageNamespace(\"\"),\"String\")) -> * [flags 08]",
+            "return this.state;",
+        ]);
+        let bare = lines(&[
+            "signature method [attributes 0] (\"state\": QName(PackageNamespace(\"\"),\"String\")) -> * [flags 08]",
+            "return state;",
+        ]);
+        assert!(!as_lines_eq_ignoring_this(&shadowed, &bare), "a shadowed field name cannot be folded");
+
+        // Generated locals are always local<N>; keep them as written.
+        assert!(!as_lines_eq_ignoring_this(
+            &lines(&["return this.local0;"]),
+            &lines(&["return local0;"]),
+        ));
+    }
+
+    #[test]
+    fn strings_comments_and_member_chains_are_untouched() {
+        assert!(!as_lines_eq_ignoring_this(
+            &lines(&["trace(\"this.value\");"]),
+            &lines(&["trace(\"value\");"]),
+        ));
+        assert!(!as_lines_eq_ignoring_this(
+            &lines(&["// this.value stays"]),
+            &lines(&["// value stays"]),
+        ));
+        assert!(!as_lines_eq_ignoring_this(
+            &lines(&["obj.this.value;"]),
+            &lines(&["obj.value;"]),
+        ));
+    }
+
+    #[test]
+    fn different_line_counts_are_not_equivalent() {
+        assert!(!as_lines_eq_ignoring_this(&lines(&["return this.a;"]), &lines(&["return a;", "return b;"])));
+        assert!(!as_lines_eq_ignoring_this(&[], &[]));
+    }
+
+    #[test]
+    fn slot_renumbering_is_layout_noise_only() {
+        assert!(is_slot_renumber_only(
+            "QName(PrivateNamespace(null,\"4\"),\"_combatData\") slot [attributes 0] QName(...CombatData) [slot 10]",
+            "QName(PrivateNamespace(null,\"4\"),\"_combatData\") slot [attributes 0] QName(...CombatData) [slot 13]",
+        ));
+        // Same id is not a renumbering (and would have compared equal already).
+        assert!(!is_slot_renumber_only("QName(Pkg,\"Object\") [slot 10]", "QName(Pkg,\"Object\") [slot 10]"));
+        // Different payload text is a real change, even if both carry ids.
+        assert!(!is_slot_renumber_only(
+            "QName(PackageNamespace(\"\"),\"Object\") [slot 7]",
+            "QName(PackageNamespace(\"\"),\"String\") [slot 9]",
+        ));
+        // A missing id on either side is a real layout difference.
+        assert!(!is_slot_renumber_only("no layout", "[slot 9]"));
+        assert!(!is_slot_renumber_only("[slot 7]", "no layout"));
     }
 }

@@ -126,6 +126,10 @@ pub(in crate::diff) struct PackEntry {
     pub structure: BTreeMap<String, String>,
     pub units: BTreeMap<UnitKey, MethodEntry>,
     pub frame_events: FrameEvents,
+    /// Structure keys of this pack's instance `slot`/`const` traits. Their automatic slot
+    /// ids follow the declaration order, so a renumbering there is layout noise rather
+    /// than a semantic change.
+    pub instance_slot_keys: BTreeSet<String>,
 }
 
 pub(in crate::diff) struct PackStub {
@@ -1130,6 +1134,7 @@ fn build_pack(abc: &Abc, u_state: &UniqueAbcState, stub: &PackStub, strict: bool
             structure: BTreeMap::new(),
             units: BTreeMap::new(),
             frame_events: FrameEvents::Registered(BTreeMap::new()),
+            instance_slot_keys: BTreeSet::new(),
         },
         pending_methods: Vec::new(),
     };
@@ -1438,6 +1443,9 @@ impl<'a> PackBuilder<'a> {
         while self.entry.structure.contains_key(&field) {
             duplicate += 1;
             field = format!("trait {display} ({}) #{duplicate}", t.kind_name());
+        }
+        if class.is_some() && !is_static && matches!(t.data, TraitData::Slot { .. } | TraitData::Const { .. }) {
+            self.entry.instance_slot_keys.insert(field.clone());
         }
         self.entry.structure.insert(
             field.clone(),

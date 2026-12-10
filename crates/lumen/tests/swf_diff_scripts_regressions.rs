@@ -1,7 +1,7 @@
 use lumen::abc::{ns_kind, pool, Abc, Class, Exception, Instance, MethodBody, MethodInfo, Script, Trait, TraitData};
 use lumen::diff::{
     diff_swfs, write_stat, write_unified, AbcMetaChange, CodeViewKind, DiffKind, DiffLine, DiffOptions,
-    DiffReport, ScriptChange, ScriptMode,
+    DiffReport, ScriptChange, ScriptMode, SemanticVerdict,
 };
 use lumen::export::Kind;
 use lumen::tags::code;
@@ -1727,4 +1727,161 @@ fn deep_nested_define_sprite_reports_incomplete() {
             .any(|i| i.reason.contains("DefineSprite")),
         "{report:#?}"
     );
+}
+
+// -- Cosmetic folding: implicit receiver and instance slot renumbering -----------------------
+
+/// A class whose `readState` method reads the instance field `state` either through the
+/// implicit receiver (`getlex`) or through `getlocal0; getproperty` (the shape a rebuild
+/// produces). Both name the same instance slot trait.
+fn receiver_abc(implicit: bool) -> Swf {
+    let mut abc = Abc::empty();
+    let script_init = method(&mut abc, &[0x47]);
+    let cinit = method(&mut abc, &[0x47]);
+    let iinit = method(&mut abc, &[0x47]);
+    let package = pool::ns(&mut abc, ns_kind::PACKAGE, "demo");
+    let cls_qname = pool::qname(&mut abc, package, "Demo");
+    let field_name = pool::qname(&mut abc, package, "state");
+    // getlex <state>; returnvalue  vs  getlocal0; getproperty <state>; returnvalue
+    let body = if implicit {
+        vec![0x60, field_name as u8, 0x48]
+    } else {
+        vec![0xd0, 0x66, field_name as u8, 0x48]
+    };
+    let read = method(&mut abc, &body);
+    let read_name = pool::qname(&mut abc, package, "readState");
+    abc.instances.push(Instance {
+        name: cls_qname,
+        super_name: 0,
+        flags: 0,
+        protected_ns: 0,
+        interfaces: vec![],
+        iinit,
+        traits: vec![
+            Trait {
+                name: field_name,
+                attrs: 0,
+                data: TraitData::Slot { slot_id: 0, type_name: 0, value: None },
+                metadata: vec![],
+            },
+            Trait {
+                name: read_name,
+                attrs: 0,
+                data: TraitData::Method { disp_id: 0, method: read },
+                metadata: vec![],
+            },
+        ],
+    });
+    abc.classes.push(Class { cinit, traits: vec![] });
+    abc.scripts.push(Script {
+        init: script_init,
+        traits: vec![Trait {
+            name: cls_qname,
+            attrs: 0,
+            data: TraitData::Class { slot_id: 0, class: 0 },
+            metadata: vec![],
+        }],
+    });
+    abc_swf(0, "main", &abc)
+}
+
+fn changed_body(report: &DiffReport) -> bool {
+    report.scripts.iter().any(|script| match &script.change {
+        ScriptChange::Modified { units, .. } | ScriptChange::Renamed { units, .. } => units.iter().any(
+            |unit| matches!(unit.verdict, SemanticVerdict::Changed { body: true, .. }),
+        ),
+        _ => false,
+    })
+}
+
+#[test]
+fn implicit_receiver_is_cosmetic_and_symmetric() {
+    let implicit = receiver_abc(true);
+    let explicit = receiver_abc(false);
+    // Default mode and --show-cosmetic prune the AST-equivalent receiver; --semantic-strict
+    // and --strict keep the body difference verbatim by design.
+    let report = diff_swfs(&implicit, &explicit, &scripts()).unwrap();
+    assert!(!report.has_differences(), "{report:#?}");
+    assert!(report.summary.cosmetic_suppressed >= 1, "{report:#?}");
+    let reverse = diff_swfs(&explicit, &implicit, &scripts()).unwrap();
+    assert!(!reverse.has_differences(), "{reverse:#?}");
+    assert!(reverse.summary.cosmetic_suppressed >= 1, "{reverse:#?}");
+
+    // --show-cosmetic keeps the unit, annotated.
+    let shown = diff_swfs(&implicit, &explicit, &DiffOptions { show_cosmetic: true, ..scripts() }).unwrap();
+    assert!(shown.has_differences(), "{shown:#?}");
+    let casual = shown.scripts.iter().any(|script| match &script.change {
+        ScriptChange::Modified { units, .. } => units.iter().any(|unit| unit.verdict == SemanticVerdict::CosmeticOnly),
+        _ => false,
+    });
+    assert!(casual, "{shown:#?}");
+
+    // --strict and --semantic-strict keep the body difference verbatim.
+    for opts in [
+        DiffOptions { strict: true, ..scripts() },
+        DiffOptions { semantic_strict: true, ..scripts() },
+    ] {
+        let reported = diff_swfs(&implicit, &explicit, &opts).unwrap();
+        assert!(reported.has_differences(), "{reported:#?}");
+        assert!(changed_body(&reported), "{reported:#?}");
+        let reverse = diff_swfs(&explicit, &implicit, &opts).unwrap();
+        assert!(changed_body(&reverse), "{reverse:#?}");
+    }
+}
+
+#[test]
+fn instance_auto_slot_renumber_is_folded_layout_noise() {
+    // Same two instance fields declared in the other order: the automatic ids swap, the
+    // member definitions do not. Bodies never reference the ids here.
+    let make = |first: &str, second: &str| {
+        single_class_abc("Example", 0, &[0x47], 0, 2, vec![], |abc| {
+            let a = slot_trait(abc, first, 0);
+            let b = slot_trait(abc, second, 0);
+            abc.classes[0].traits.clear();
+            abc.instances[0].traits.extend([a, b]);
+        })
+    };
+    let old = abc_swf(0, "main", &make("Alpha", "Beta"));
+    let new = abc_swf(0, "main", &make("Beta", "Alpha"));
+
+    for opts in [scripts(), DiffOptions { semantic_strict: true, ..scripts() }] {
+        let report = diff_swfs(&old, &new, &opts).unwrap();
+        assert!(!report.has_differences(), "{report:#?}");
+        assert!(report.summary.cosmetic_suppressed >= 1, "{report:#?}");
+        let reverse = diff_swfs(&new, &old, &opts).unwrap();
+        assert!(!reverse.has_differences(), "{reverse:#?}");
+        assert!(reverse.summary.cosmetic_suppressed >= 1, "{reverse:#?}");
+    }
+
+    // --show-cosmetic keeps both fields, labelled.
+    let shown = diff_swfs(&old, &new, &DiffOptions { show_cosmetic: true, ..scripts() }).unwrap();
+    assert!(shown.has_differences(), "{shown:#?}");
+    let labelled: Vec<_> = shown
+        .scripts
+        .iter()
+        .flat_map(|script| match &script.change {
+            ScriptChange::Modified { structure, .. } => structure
+                .iter()
+                .filter(|field| field.field.contains("(cosmetic)"))
+                .map(|field| field.field.clone())
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect();
+    assert_eq!(labelled.len(), 2, "{shown:#?}");
+    assert!(labelled.iter().any(|field| field.contains("Alpha")), "{labelled:?}");
+
+    // --strict reports the ids verbatim and never adds the cosmetic suffix.
+    let strict = diff_swfs(&old, &new, &DiffOptions { strict: true, ..scripts() }).unwrap();
+    assert!(strict.has_differences(), "{strict:#?}");
+    let fields: Vec<_> = strict
+        .scripts
+        .iter()
+        .flat_map(|script| match &script.change {
+            ScriptChange::Modified { structure, .. } => structure.iter().map(|field| field.field.clone()).collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect();
+    assert!(fields.iter().any(|field| field == "trait Alpha (slot)"), "{fields:?}");
+    assert!(fields.iter().all(|field| !field.contains("(cosmetic)")), "{fields:?}");
 }
