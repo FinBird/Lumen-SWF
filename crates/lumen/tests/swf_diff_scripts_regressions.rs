@@ -2062,3 +2062,35 @@ fn exact_numeric_default_is_folded_as_cosmetic() {
     assert!(fields.iter().any(|field| field.contains("ballId")), "{fields:?}");
     assert!(fields.iter().all(|field| !field.contains("(cosmetic)")), "{fields:?}");
 }
+
+#[test]
+fn verdict_only_reports_keep_counts_and_drop_hunks() {
+    let old = abc_swf(0, "main", &single_class_abc("Example", 2, &[0xd1, 0xd2, 0xa0, 0x48], 0, 2, vec![], |_| {}));
+    let new = abc_swf(0, "main", &single_class_abc("Example", 2, &[0xd1, 0xd2, 0xc5, 0x48], 0, 2, vec![], |_| {}));
+
+    // `semantic_strict` makes add vs add_i a real body change.
+    let with_hunks = DiffOptions { semantic_strict: true, ..scripts() };
+    let full = diff_swfs(&old, &new, &with_hunks).unwrap();
+    assert!(full.has_differences(), "{full:#?}");
+    assert!(full.include_hunks);
+    let ScriptChange::Modified { units, .. } = &full.scripts[0].change else {
+        panic!("{full:#?}");
+    };
+    assert!(!units[0].views.is_empty() && !units[0].views[0].hunks.is_empty(), "{units:#?}");
+
+    // Hunks off: the same verdict, counts, and summary with no rendered text at all.
+    let verdict_only = DiffOptions { include_hunks: false, ..with_hunks.clone() };
+    let lean = diff_swfs(&old, &new, &verdict_only).unwrap();
+    assert!(!lean.include_hunks);
+    assert!(lean.has_differences(), "{lean:#?}");
+    assert_eq!(lean.summary.modified, full.summary.modified, "{lean:#?}");
+    assert_eq!(lean.semantic_summary(0), full.semantic_summary(0), "the summary must not depend on hunks");
+    let ScriptChange::Modified { units, .. } = &lean.scripts[0].change else {
+        panic!("{lean:#?}");
+    };
+    assert!(units.iter().all(|unit| unit.views.is_empty()), "{units:#?}");
+
+    // A self-diff stays empty in the verdict-only mode.
+    let same = diff_swfs(&old, &old, &verdict_only).unwrap();
+    assert!(!same.has_differences(), "{same:#?}");
+}

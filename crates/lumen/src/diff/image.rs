@@ -70,11 +70,17 @@ pub fn render_visual_diffs(old: &Swf, new: &Swf, report: &DiffReport) -> Vec<Vis
         let AssetChange::Modified {
             old_id: Some(old_id),
             new_id: Some(new_id),
+            image,
             ..
         } = &asset.change
         else {
             continue;
         };
+        // A pure re-encode has no visual change worth three PNGs: the report already records
+        // `pixel_equal`, so the export stays for genuinely different pixels or dimensions.
+        if image.as_ref().is_some_and(|image| image.pixel_equal) {
+            continue;
+        }
         let (Some(old_tag), Some(new_tag)) = (find_image(old, *old_id), find_image(new, *new_id)) else {
             continue;
         };
@@ -229,6 +235,7 @@ mod tests {
         assert_eq!(image.changed_pixels, Some(1), "{report:#?}");
         assert_eq!(image.total_pixels, Some(2), "{report:#?}");
         assert_eq!(image.changed_ratio_bps, Some(5_000), "{report:#?}");
+        assert_eq!(render_visual_diffs(&old, &new, &report).len(), 1, "{report:#?}");
 
         let mut text = Vec::new();
         write_unified(&report, &mut text).unwrap();
@@ -250,6 +257,8 @@ mod tests {
         assert!(image.pixel_equal, "{report:#?}");
         assert_eq!(image.changed_pixels, Some(0), "{report:#?}");
         assert_eq!(image.changed_ratio_bps, Some(0), "{report:#?}");
+        // A re-encode produces no PNG triple: there is no visual change to show.
+        assert!(render_visual_diffs(&old, &new, &report).is_empty(), "{report:#?}");
         let mut text = Vec::new();
         write_unified(&report, &mut text).unwrap();
         let text = String::from_utf8(text).unwrap();

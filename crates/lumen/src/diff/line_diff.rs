@@ -102,15 +102,33 @@ fn myers(old: &[u32], new: &[u32]) -> Option<Vec<Edit>> {
 }
 
 pub(super) fn diff_lines(old: &[String], new: &[String], context_lines: usize, header_note: Option<String>) -> Vec<TextHunk> {
-    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
-    let suffix = old[prefix..]
+    diff_lines_by_key(old, new, old, new, context_lines, header_note)
+}
+
+/// Like [`diff_lines`], but pairs lines on separate comparison keys. The emitted text always
+/// comes from `old`/`new`; only the equality test that drives Myers sees the keys, so a
+/// cosmetic rewrite (`this.x` vs `x`, `x = x - 1;` vs `--x;`) lines up as context instead of
+/// a `- / +` pair. Callers must pass exactly one key per line; equal context renders the new
+/// side's spelling.
+pub(super) fn diff_lines_by_key(
+    old: &[String],
+    new: &[String],
+    old_keys: &[String],
+    new_keys: &[String],
+    context_lines: usize,
+    header_note: Option<String>,
+) -> Vec<TextHunk> {
+    assert_eq!(old.len(), old_keys.len(), "one old key per old line");
+    assert_eq!(new.len(), new_keys.len(), "one new key per new line");
+    let prefix = old_keys.iter().zip(new_keys).take_while(|(a, b)| a == b).count();
+    let suffix = old_keys[prefix..]
         .iter()
         .rev()
-        .zip(new[prefix..].iter().rev())
+        .zip(new_keys[prefix..].iter().rev())
         .take_while(|(a, b)| a == b)
         .count();
-    let old_middle = &old[prefix..old.len() - suffix];
-    let new_middle = &new[prefix..new.len() - suffix];
+    let old_middle = &old_keys[prefix..old_keys.len() - suffix];
+    let new_middle = &new_keys[prefix..new_keys.len() - suffix];
     if old_middle.is_empty() && new_middle.is_empty() {
         return Vec::new();
     }
@@ -168,7 +186,7 @@ pub(super) fn diff_lines(old: &[String], new: &[String], context_lines: usize, h
                     Edit::Equal => {
                         x += 1;
                         y += 1;
-                        DiffLine::Context(old[x - 1].clone())
+                        DiffLine::Context(new[y - 1].clone())
                     }
                     Edit::Delete => {
                         x += 1;
@@ -261,5 +279,34 @@ mod tests {
                 assert_eq!((i, j, equal), (old.len(), new.len(), lcs[old.len()][new.len()]));
             }
         }
+    }
+
+    #[test]
+    fn keyed_equality_folds_rewritten_lines_into_context() {
+        // Textual rewrites the caller considers equivalent get equal keys, so Myers aligns
+        // them as context and only the genuine edit stays a - / + pair.
+        let old = lines("if(a) {\n  x = x - 1;\n  real();\n}");
+        let new = lines("if(this.a) {\n  --this.x;\n  other();\n}");
+        let old_keys = lines("if(a) {\n  dec(x);\n  real();\n}");
+        let new_keys = lines("if(a) {\n  dec(x);\n  other();\n}");
+        let hunks = diff_lines_by_key(&old, &new, &old_keys, &new_keys, 0, None);
+        let [hunk] = hunks.as_slice() else {
+            panic!("expected one hunk: {hunks:?}")
+        };
+        assert_eq!(
+            hunk.lines,
+            vec![
+                DiffLine::Delete("  real();".into()),
+                DiffLine::Insert("  other();".into()),
+            ]
+        );
+        // Without keys the same inputs keep their spelling noise.
+        let plain = diff_lines(&old, &new, 0, None);
+        assert!(
+            plain.iter().flat_map(|hunk| &hunk.lines).any(|line| {
+                matches!(line, DiffLine::Delete(text) if text.contains("x = x - 1"))
+            }),
+            "{plain:?}"
+        );
     }
 }

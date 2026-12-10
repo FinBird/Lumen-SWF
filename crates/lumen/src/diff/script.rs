@@ -16,7 +16,7 @@ use super::index::scripts::{
     self as script_index, AlignedAs3, As2Entry, As3PairIndex, MethodEntry, PackEntry, PackKey, UnitKey,
 };
 use super::index::{IdMap, Side};
-use super::line_diff::diff_lines;
+use super::line_diff::{diff_lines, diff_lines_by_key};
 use super::match_::{self, Pair, ScriptFingerprint};
 use super::pcode_norm::{as2_fingerprint, format_as2_pcode, pcode_similarity_bps, CanonEncoder};
 use super::{
@@ -189,6 +189,12 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
     for (pair, plan) in pairs.iter().zip(&plans) {
         let (a, b) = pair.keys();
         cosmetic_count += plan.cosmetic;
+        // An added or removed script is reported as one `ScriptChange::Added`/`Removed` entry
+        // whose body is only ever rendered into that entry's hunks. Without hunks the request
+        // buys nothing, so the pack is not decompiled or disassembled at all.
+        if !opts.include_hunks && matches!(pair, AlignedAs3::Added(_) | AlignedAs3::Removed(_)) {
+            continue;
+        }
         for unit in &plan.units {
             if let Some(ak) = a.filter(|key| index.old_packs[*key].units.contains_key(&unit.key)) {
                 old_requests.entry(ak.clone()).or_default().insert(unit.key.clone());
@@ -971,29 +977,55 @@ fn compare_unit(
         None
     };
     *fallback_to_pcode += usize::from(fallback.is_some());
+    if !opts.include_hunks {
+        // Verdict-only run (`--format stat` / `json-stat`): the counts and the flow above are
+        // untouched, but no source text is rendered or diffed.
+        return Some(UnitDiff { name, verdict, views: Vec::new() });
+    }
     let views = kinds
         .into_iter()
         .map(|kind| {
             let raw_source = opts.strict || cosmetic;
             let a = old.map_or_else(Vec::new, |unit| unit.lines(kind, raw_source));
             let b = new.map_or_else(Vec::new, |unit| unit.lines(kind, raw_source));
-            let pcode_similarity_bps = if kind == CodeViewKind::As && a != b && !a.is_empty() && !b.is_empty() {
-                let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-                let suffix = a[prefix..]
+            // The default semantic view folds the same `this.` receiver and standalone update
+            // spellings the verdict already ignores, so a hunk inside a method that also has
+            // a real change shows only the real change. Strict/cosmetic modes and p-code
+            // views keep the raw lines.
+            let fold = (kind == CodeViewKind::As
+                && !opts.strict
+                && !opts.semantic_strict
+                && !opts.show_cosmetic
+                && !a.is_empty()
+                && !b.is_empty())
+                .then(|| {
+                    let mut shadowed = old.map_or_else(BTreeSet::new, |unit| declared_identifiers(unit.signature, &a));
+                    if let Some(unit) = new {
+                        shadowed.extend(declared_identifiers(unit.signature, &b));
+                    }
+                    (canonical_lines(&a, &shadowed), canonical_lines(&b, &shadowed))
+                });
+            let (sim_a, sim_b): (&Vec<String>, &Vec<String>) = match fold.as_ref() {
+                Some((old_keys, new_keys)) => (old_keys, new_keys),
+                None => (&a, &b),
+            };
+            let pcode_similarity_bps = if kind == CodeViewKind::As && sim_a != sim_b && !sim_a.is_empty() && !sim_b.is_empty() {
+                let prefix = sim_a.iter().zip(sim_b).take_while(|(x, y)| x == y).count();
+                let suffix = sim_a[prefix..]
                     .iter()
                     .rev()
-                    .zip(b[prefix..].iter().rev())
+                    .zip(sim_b[prefix..].iter().rev())
                     .take_while(|(x, y)| x == y)
                     .count();
                 let trivial_overlap = prefix + suffix;
-                let max_len = a.len().max(b.len());
+                let max_len = sim_a.len().max(sim_b.len());
                 let guaranteed_ok = (trivial_overlap as u64 * 10_000) / (max_len as u64) >= 7500;
                 if guaranteed_ok {
                     None
                 } else {
-                    let min_len = a.len().min(b.len());
+                    let min_len = sim_a.len().min(sim_b.len());
                     let max_possible = (min_len as u64 * 10_000) / (max_len as u64);
-                    let as_low = max_possible < 7500 || pcode_similarity_bps(&a, &b) < 7500;
+                    let as_low = max_possible < 7500 || pcode_similarity_bps(sim_a, sim_b) < 7500;
                     if as_low {
                         old.zip(new).and_then(|(a, b)| {
                             let (a, b) = if opts.strict {
@@ -1011,11 +1043,22 @@ fn compare_unit(
             } else {
                 None
             };
+            let mut hunks = match fold.as_ref() {
+                Some((old_keys, new_keys)) => {
+                    diff_lines_by_key(&a, &b, old_keys, new_keys, opts.context_lines, None)
+                }
+                None => diff_lines(&a, &b, opts.context_lines, None),
+            };
+            if fold.is_some() && hunks.is_empty() && a != b {
+                // The keys folded every line while the text still differs (for example two
+                // spellings of one update): never hide that, fall back to the raw alignment.
+                hunks = diff_lines(&a, &b, opts.context_lines, None);
+            }
             CodeViewDiff {
                 kind,
                 fallback,
                 pcode_similarity_bps,
-                hunks: diff_lines(&a, &b, opts.context_lines, None),
+                hunks,
             }
         })
         .collect();
@@ -1023,6 +1066,9 @@ fn compare_unit(
 }
 
 fn pack_hunks(structure: Vec<FieldChange>, units: Vec<UnitDiff>, added: bool, opts: &DiffOptions) -> Vec<TextHunk> {
+    if !opts.include_hunks {
+        return Vec::new();
+    }
     let lines: Vec<_> = structure
         .into_iter()
         .map(|field| format!("{}: {}", field.field, if added { field.new } else { field.old }))
@@ -1436,6 +1482,16 @@ fn strip_implicit_this(line: &str, shadowed: &BTreeSet<String>) -> String {
     out
 }
 
+/// The comparison keys of one rendered view: the implicit receiver folded and every
+/// standalone update spelled as its canonical marker. Used only as alignment keys, never as
+/// output text.
+fn canonical_lines(lines: &[String], shadowed: &BTreeSet<String>) -> Vec<String> {
+    lines
+        .iter()
+        .map(|line| canonicalize_update(&strip_implicit_this(line, shadowed)))
+        .collect()
+}
+
 /// Symmetric AST-text equality modulo the implicit receiver. Declared locals/parameters are
 /// collected from both signatures and both bodies, so a name that is shadowed anywhere is
 /// never stripped.
@@ -1744,7 +1800,10 @@ mod frame_event_tests {
 
 #[cfg(test)]
 mod cosmetic_tests {
-    use super::{as_lines_eq_ignoring_this, is_slot_renumber_only};
+    use std::collections::BTreeSet;
+
+    use super::{as_lines_eq_ignoring_this, canonical_lines, diff_lines_by_key, is_slot_renumber_only};
+    use crate::diff::DiffLine;
 
     fn lines(values: &[&str]) -> Vec<String> {
         values.iter().copied().map(str::to_owned).collect()
@@ -1842,6 +1901,28 @@ mod cosmetic_tests {
         // A missing id on either side is a real layout difference.
         assert!(!is_slot_renumber_only("no layout", "[slot 9]"));
         assert!(!is_slot_renumber_only("[slot 7]", "no layout"));
+    }
+
+    #[test]
+    fn canonical_keys_fold_in_hunk_noise_but_keep_real_edits() {
+        let old = lines(&["  if (x.id == _data.id) {", "    effectnm = effectnm - 1;", "  }"]);
+        let new = lines(&[
+            "  if (x.id == this._data.id) {",
+            "    --this.effectnm;",
+            "    trace(1);",
+            "  }",
+        ]);
+        let shadowed = BTreeSet::new();
+        let old_keys = canonical_lines(&old, &shadowed);
+        let new_keys = canonical_lines(&new, &shadowed);
+        let hunks = diff_lines_by_key(&old, &new, &old_keys, &new_keys, 0, None);
+        let shown: Vec<_> = hunks.iter().flat_map(|hunk| &hunk.lines).collect();
+        // Only the inserted statement survives; the receiver and update spellings are context.
+        assert_eq!(shown.len(), 1, "{hunks:?}");
+        assert!(
+            matches!(shown[0], DiffLine::Insert(text) if text.contains("trace(1)")),
+            "{hunks:?}"
+        );
     }
 }
 

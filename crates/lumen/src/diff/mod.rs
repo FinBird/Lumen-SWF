@@ -72,6 +72,15 @@ pub enum ScriptMode {
     Both,
 }
 
+/// The phase a report was produced in, recorded in the `--format json` envelope so a
+/// consumer knows whether script verdicts are semantic (AST-gated) or raw p-code verbatim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReportMode {
+    Semantic,
+    Pcode,
+}
+
 /// Configuration for comparing two SWFs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffOptions {
@@ -93,6 +102,10 @@ pub struct DiffOptions {
     pub filter: Option<String>,
     /// Unified diff context lines around each hunk (default `3`).
     pub context_lines: usize,
+    /// Whether line hunks are computed and retained. Reports that only need verdicts and
+    /// counts (`--format stat`, `--format json-stat`) set this to `false`: the verdict logic
+    /// is untouched, the `views`/`hunks` vectors stay empty, and no source text is printed.
+    pub include_hunks: bool,
 }
 
 impl Default for DiffOptions {
@@ -107,6 +120,7 @@ impl Default for DiffOptions {
             rename_threshold_bps: 7500,
             filter: None,
             context_lines: 3,
+            include_hunks: true,
         }
     }
 }
@@ -135,6 +149,12 @@ fn compare(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool) -> Result<D
         scripts: Vec::new(),
         warnings: Vec::new(),
         incomplete: Vec::new(),
+        mode: if opts.strict && opts.script_mode == ScriptMode::Pcode {
+            ReportMode::Pcode
+        } else {
+            ReportMode::Semantic
+        },
+        include_hunks: opts.include_hunks,
     };
     let id_map = index::diff_assets(old, new, opts, parallel, &mut report);
     if includes(opts, DiffKind::Swf) {
@@ -376,7 +396,7 @@ pub fn write_stat_with_limit(report: &DiffReport, out: &mut dyn Write, summary_l
 
 /// Schema version of the `--format json` envelope. A change here is a breaking change for
 /// consumers; additive fields within the same version are not.
-pub const JSON_SCHEMA_VERSION: u32 = 1;
+pub const JSON_SCHEMA_VERSION: u32 = 2;
 
 /// Machine-readable report: the whole [`DiffReport`], the semantic summary, and the
 /// envelope version. The report data is always complete; only the summary entries obey
@@ -406,6 +426,14 @@ pub struct DiffReport {
     /// silently reading as "unchanged"; raw-byte equality is recorded when both sides carry
     /// bytes.
     pub incomplete: Vec<ScriptIncomplete>,
+    /// The phase the report was produced in. Skipped in the report body; the JSON envelope
+    /// surfaces it as `mode`.
+    #[serde(skip)]
+    pub mode: ReportMode,
+    /// Whether hunks were computed for this run. Skipped in the report body; the JSON
+    /// envelope surfaces it as `include_hunks`.
+    #[serde(skip)]
+    pub include_hunks: bool,
 }
 
 impl DiffReport {
@@ -560,8 +588,10 @@ pub enum AssetChange {
         old_bytes: usize,
         new_bytes: usize,
         /// Decoded metadata changes (dimensions, codec, sample rate, glyph count, etc.).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         details: Vec<FieldChange>,
         /// Optional line hunks for textual assets (e.g. static/edit text, SVG).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         text_hunks: Vec<TextHunk>,
         /// Decoded pixel comparison of two changed bitmap payloads (`Kind::Images` only).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -607,6 +637,7 @@ pub struct FrameEventShift {
     pub new_frame: i32,
     /// Both sides' root frame rate in 8.8 fixed point (`u16`/256 fps), `Some` only when
     /// equal and non-zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_frame_rate: Option<u16>,
 }
 
@@ -636,14 +667,18 @@ pub enum ScriptLanguage {
 #[serde(tag = "status", rename_all = "kebab-case")]
 pub enum ScriptChange {
     Added {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         hunks: Vec<TextHunk>,
     },
     Removed {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         hunks: Vec<TextHunk>,
     },
     Modified {
         /// Class/script-level structural changes (extends, implements, traits, metadata).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         structure: Vec<FieldChange>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         units: Vec<UnitDiff>,
     },
     Renamed {
@@ -651,7 +686,9 @@ pub enum ScriptChange {
         new_key: String,
         /// Similarity score in basis points (`0..=10_000`).
         similarity_bps: u16,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         structure: Vec<FieldChange>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         units: Vec<UnitDiff>,
     },
 }
@@ -695,15 +732,19 @@ pub struct UnitDiff {
     pub name: String,
     pub verdict: SemanticVerdict,
     /// One view in `Auto`/`As`/`Pcode` mode; up to two views in `Both` mode.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub views: Vec<CodeViewDiff>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CodeViewDiff {
     pub kind: CodeViewKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<FallbackReason>,
     /// Populated in basis points (`0..=10_000`) when `.as` diverges heavily while p-code stays close.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pcode_similarity_bps: Option<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hunks: Vec<TextHunk>,
 }
 
@@ -714,6 +755,7 @@ pub struct TextHunk {
     pub old_lines: usize,
     pub new_start: usize,
     pub new_lines: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header_note: Option<String>,
     pub lines: Vec<DiffLine>,
 }

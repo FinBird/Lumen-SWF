@@ -8,13 +8,16 @@ use super::{
     SemanticSummary, SemanticVerdict, TextHunk, UnitDiff,
 };
 
-/// The `--format json` envelope: the version tag first, then the derived semantic summary,
-/// then every field of the report flattened beside them. Flattening keeps the report's own
-/// field names (`summary`, `header`, `swf`, `bindings`, `abc`, `assets`, `scripts`,
-/// `warnings`, `incomplete`) so consumers can address parts directly.
+/// The `--format json` envelope: the version tag first, then the run's mode and whether
+/// hunks were computed, the derived semantic summary, then every field of the report
+/// flattened beside them. Flattening keeps the report's own field names (`summary`,
+/// `header`, `swf`, `bindings`, `abc`, `assets`, `scripts`, `warnings`, `incomplete`) so
+/// consumers can address parts directly.
 #[derive(Serialize)]
 struct JsonEnvelope<'a> {
     schema_version: u32,
+    mode: super::ReportMode,
+    include_hunks: bool,
     semantic_summary: SemanticSummary,
     #[serde(flatten)]
     report: &'a DiffReport,
@@ -23,6 +26,8 @@ struct JsonEnvelope<'a> {
 pub(super) fn format_json(report: &DiffReport, out: &mut dyn Write, summary_limit: usize) -> io::Result<()> {
     let envelope = JsonEnvelope {
         schema_version: super::JSON_SCHEMA_VERSION,
+        mode: report.mode,
+        include_hunks: report.include_hunks,
         semantic_summary: report.semantic_summary(summary_limit),
         report,
     };

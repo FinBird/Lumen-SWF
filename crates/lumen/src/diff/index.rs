@@ -1740,11 +1740,16 @@ fn compare_pair<'a>(
     let old_meta = metadata_fields(old.tag, &old.companions);
     let new_meta = metadata_fields(new.tag, &new.companions);
     let details = field_changes(&old_meta, &new_meta);
-    let old_text = lazy_text_lines(old, "old", old_swf, old_renderer, &mut report.warnings);
-    let new_text = lazy_text_lines(new, "new", new_swf, new_renderer, &mut report.warnings);
-    let text_hunks = match (&old_text, &new_text) {
-        (Some(a), Some(b)) if a != b => diff_lines(a, b, opts.context_lines, None),
-        _ => Vec::new(),
+    let text_hunks = if opts.include_hunks {
+        let old_text = lazy_text_lines(old, "old", old_swf, old_renderer, &mut report.warnings);
+        let new_text = lazy_text_lines(new, "new", new_swf, new_renderer, &mut report.warnings);
+        match (&old_text, &new_text) {
+            (Some(a), Some(b)) if a != b => diff_lines(a, b, opts.context_lines, None),
+            _ => Vec::new(),
+        }
+    } else {
+        // Verdict-only run: no asset text is rendered or diffed.
+        Vec::new()
     };
     // Decoding happens only here: the hashes differ, the asset is an image, and both sides
     // parsed. A format that cannot be decoded leaves the comparison out and warns instead
@@ -2317,6 +2322,8 @@ mod tests {
             scripts: Vec::new(),
             warnings: Vec::new(),
             incomplete: Vec::new(),
+            mode: super::super::ReportMode::Semantic,
+            include_hunks: true,
         }
     }
 

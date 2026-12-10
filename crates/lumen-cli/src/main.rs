@@ -35,11 +35,14 @@ With a Flex SDK (FLEX_HOME, or +flexlib=<sdk>/frameworks) the SDK's flex-config.
     /// Compare the headers, assets, and scripts of two SWFs
     #[command(after_help = "Examples:
   lumen-swf-cli diff old.swf new.swf
-  lumen-swf-cli diff old.swf new.swf --kinds scripts,shapes --mode pcode
+  lumen-swf-cli diff old.swf new.swf --kinds scripts --pcode
   lumen-swf-cli diff old.swf new.swf --format stat --summary-limit 10
+  lumen-swf-cli diff old.swf new.swf --format json-stat --out report.json
 
---mode auto decompiles changed scripts to ActionScript when both bodies are healthy and
-falls back to normalized p-code otherwise; as/pcode force one view, both emits both.")]
+The default mode decompiles changed scripts to ActionScript when both bodies are healthy and
+falls back to normalized p-code otherwise; --pcode compares raw p-code verbatim instead.
+--format json is complete; json-stat drops line hunks and keeps counts, verdicts, and the
+semantic summary.")]
     Diff(DiffArgs),
     /// Print the header and any parse warnings
     #[command(after_help = "Examples:
@@ -857,31 +860,22 @@ struct DiffArgs {
     /// Comma-separated categories to compare (see the list below; default: all)
     #[arg(long, value_delimiter = ',')]
     kinds: Vec<String>,
-    /// Script view to emit
-    #[arg(long, value_enum, default_value = "auto")]
-    mode: DiffMode,
     /// Script FQN or asset key prefix, or a glob containing * or ?
     #[arg(long)]
     filter: Option<String>,
     /// Minimum rename similarity in percent (0 disables rename pairing)
     #[arg(long, default_value_t = 75.0)]
     rename_threshold: f64,
-    /// Show cosmetic changes (ID shifts, position metadata, implicit this, slot renumbering)
+    /// Compare raw p-code verbatim instead of semantic ActionScript (skips decompilation)
     #[arg(long)]
-    show_cosmetic: bool,
-    /// Compare script registers, offsets, and debug instructions verbatim
-    #[arg(long)]
-    strict: bool,
-    /// Disable heuristic AST equivalence pruning for script diffs
-    #[arg(long)]
-    semantic_strict: bool,
+    pcode: bool,
     /// Context lines around each changed hunk
     #[arg(short = 'U', long, default_value_t = 3)]
     context: usize,
     /// Representative entries per semantic summary group (0 shows all)
     #[arg(long, default_value_t = lumen::diff::DEFAULT_SUMMARY_LIMIT)]
     summary_limit: usize,
-    /// Output format: unified diff, stat summary, or machine-readable JSON
+    /// Output format: unified diff, stat summary, full JSON, or summary-only JSON (json-stat)
     #[arg(long, value_enum, default_value = "unified")]
     format: DiffFormat,
     /// Export `<key>.old.png`, `<key>.new.png`, and `<key>.diff.png` for changed images (requires images)
@@ -899,18 +893,11 @@ struct DiffArgs {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
-enum DiffMode {
-    Auto,
-    As,
-    Pcode,
-    Both,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
 enum DiffFormat {
     Unified,
     Stat,
     Json,
+    JsonStat,
 }
 
 fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
@@ -937,26 +924,26 @@ fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
     }
     let opts = DiffOptions {
         kinds: args.kinds.iter().map(|k| DiffKind::parse(k).ok_or_else(|| anyhow!("unknown diff kind '{k}'; valid kinds are {}", DiffKind::canonical_names().join(", ")))).collect::<Result<_>>()?,
-        script_mode: match args.mode {
-            DiffMode::Auto => ScriptMode::Auto,
-            DiffMode::As => ScriptMode::As,
-            DiffMode::Pcode => ScriptMode::Pcode,
-            DiffMode::Both => ScriptMode::Both,
-        },
+        // Two modes only: semantic ActionScript (default) and raw p-code verbatim.
+        script_mode: if args.pcode { ScriptMode::Pcode } else { ScriptMode::Auto },
         deobfuscate,
-        strict: args.strict,
-        semantic_strict: args.semantic_strict,
-        show_cosmetic: args.show_cosmetic,
+        strict: args.pcode,
+        semantic_strict: args.pcode,
+        show_cosmetic: false,
         rename_threshold_bps: (args.rename_threshold * 100.0).round() as u16,
         filter: args.filter,
         context_lines: args.context,
+        // `stat` and `json-stat` report verdicts and counts only: no line text is rendered.
+        include_hunks: matches!(args.format, DiffFormat::Unified | DiffFormat::Json),
     };
-    if args.export_visuals.is_some()
-        && !opts.kinds.is_empty()
-        && !opts.kinds.contains(&DiffKind::Export(lumen::export::Kind::Images))
-    {
-        eprintln!("warning: --export-visuals has no effect when --kinds excludes images");
+    let images_enabled = opts.kinds.is_empty()
+        || opts.kinds.contains(&DiffKind::Export(lumen::export::Kind::Images));
+    if args.export_visuals.is_some() && !images_enabled {
+        eprintln!("warning: --export-visuals skipped because --kinds excludes images");
     }
+    // Only a run that will actually write PNGs keeps the parsed models alive; every other
+    // run releases them before the report is written.
+    let export_visuals_dir = args.export_visuals.filter(|_| images_enabled);
     let old = Input::open(&args.old)?;
     let new = Input::open(&args.new)?;
     // Only the open handles stay alive after parsing, except when `--export-visuals` asks
@@ -981,9 +968,9 @@ fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
         Some(pool) => diff::diff_swfs_with_pool(pool, &old_swf, &new_swf, &opts)?,
         None => diff::diff_swfs(&old_swf, &new_swf, &opts)?,
     };
-    // The parsed models are needed again only when `--export-visuals` asks for the decoded
-    // image tags. Without it they are released right here, matching the parse comment.
-    let models = match args.export_visuals {
+    // The parsed models are needed again only when `--export-visuals` will actually write
+    // PNGs. Without that they are released right here, matching the parse comment.
+    let models = match export_visuals_dir.as_ref() {
         Some(_) => Some((old_swf, new_swf)),
         None => {
             drop(old_swf);
@@ -995,7 +982,7 @@ fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
         match args.format {
             DiffFormat::Unified => diff::write_unified_with_limit(&report, out, args.summary_limit)?,
             DiffFormat::Stat => diff::write_stat_with_limit(&report, out, args.summary_limit)?,
-            DiffFormat::Json => diff::write_json_with_limit(&report, out, args.summary_limit)?,
+            DiffFormat::Json | DiffFormat::JsonStat => diff::write_json_with_limit(&report, out, args.summary_limit)?,
         }
         out.flush()
     };
@@ -1005,7 +992,7 @@ fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
     } else {
         write_report(&mut io::stdout().lock()).context("writing diff to stdout")?;
     }
-    if let (Some(models), Some(dir)) = (models.as_ref(), args.export_visuals.as_ref()) {
+    if let (Some(models), Some(dir)) = (models.as_ref(), export_visuals_dir.as_ref()) {
         export_visuals(dir, &models.0, &models.1, &report)?;
     }
     // An incomplete verdict is an error for a caller that asked for a machine-readable one:
