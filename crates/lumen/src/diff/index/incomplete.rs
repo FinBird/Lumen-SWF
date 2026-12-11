@@ -57,6 +57,46 @@ pub(in crate::diff) fn parse_or_block_reason(view: &AbcView<'_>) -> Option<Strin
     None
 }
 
+/// One greedy pairing pass: for every still-unpaired old entry, take the chosen unused new
+/// entry that matches, preferring the first in new-side order or the smallest location so a
+/// swapped pair reports the same pairing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pick {
+    First,
+    MinLocation,
+}
+
+fn pair_pass(
+    old_side: &[IncompleteAbc],
+    new_side: &[IncompleteAbc],
+    used_old: &mut [bool],
+    used_new: &mut [bool],
+    pairs: &mut Vec<(Option<usize>, Option<usize>)>,
+    pick: Pick,
+    matches: impl Fn(&IncompleteAbc, &IncompleteAbc) -> bool,
+) {
+    for (oi, a) in old_side.iter().enumerate() {
+        if used_old[oi] {
+            continue;
+        }
+        let candidates = new_side
+            .iter()
+            .enumerate()
+            .filter(|&(ni, b)| !used_new[ni] && matches(a, b));
+        let hit = match pick {
+            Pick::First => candidates.map(|(ni, _)| ni).next(),
+            Pick::MinLocation => candidates
+                .min_by(|&(_, b1), &(_, b2)| b1.location.cmp(&b2.location))
+                .map(|(ni, _)| ni),
+        };
+        if let Some(ni) = hit {
+            used_old[oi] = true;
+            used_new[ni] = true;
+            pairs.push((Some(oi), Some(ni)));
+        }
+    }
+}
+
 pub(in crate::diff) fn pair_incomplete_list(
     old_side: &[IncompleteAbc],
     new_side: &[IncompleteAbc],
@@ -66,98 +106,23 @@ pub(in crate::diff) fn pair_incomplete_list(
     let mut used_new = vec![false; new_side.len()];
     let mut pairs: Vec<(Option<usize>, Option<usize>)> = Vec::new();
 
-    // Pass 0: exact (raw_hash, location) matches first so identical corrupt entries align symmetrically.
-    for (oi, a) in old_side.iter().enumerate() {
-        if used_old[oi] {
-            continue;
-        }
-        if let Some(ni) = new_side
-            .iter()
-            .enumerate()
-            .find(|&(ni, b)| !used_new[ni] && b.raw_hash == a.raw_hash && b.location == a.location)
-            .map(|(ni, _)| ni)
-        {
-            used_old[oi] = true;
-            used_new[ni] = true;
-            pairs.push((Some(oi), Some(ni)));
-        }
-    }
-
-    // Pass 1: remaining exact raw_hash matches (ordered symmetrically by location).
-    for (oi, a) in old_side.iter().enumerate() {
-        if used_old[oi] {
-            continue;
-        }
-        let hit = new_side
-            .iter()
-            .enumerate()
-            .filter(|&(ni, b)| !used_new[ni] && b.raw_hash == a.raw_hash)
-            .min_by(|&(_, b1), &(_, b2)| b1.location.cmp(&b2.location))
-            .map(|(ni, _)| ni);
-        if let Some(ni) = hit {
-            used_old[oi] = true;
-            used_new[ni] = true;
-            pairs.push((Some(oi), Some(ni)));
-        }
-    }
-
-    // Pass 2a: exact (non-empty DoABC2 name, location) match.
-    for (oi, a) in old_side.iter().enumerate() {
-        if used_old[oi] {
-            continue;
-        }
-        let Some(name) = a.doabc2_name.as_deref() else {
-            continue;
-        };
-        if let Some(ni) = new_side
-            .iter()
-            .enumerate()
-            .find(|&(ni, b)| !used_new[ni] && b.doabc2_name.as_deref() == Some(name) && b.location == a.location)
-            .map(|(ni, _)| ni)
-        {
-            used_old[oi] = true;
-            used_new[ni] = true;
-            pairs.push((Some(oi), Some(ni)));
-        }
-    }
-
-    // Pass 2b: remaining non-empty DoABC2 name match.
-    for (oi, a) in old_side.iter().enumerate() {
-        if used_old[oi] {
-            continue;
-        }
-        let Some(name) = a.doabc2_name.as_deref() else {
-            continue;
-        };
-        let hit = new_side
-            .iter()
-            .enumerate()
-            .filter(|&(ni, b)| !used_new[ni] && b.doabc2_name.as_deref() == Some(name))
-            .min_by(|&(_, b1), &(_, b2)| b1.location.cmp(&b2.location))
-            .map(|(ni, _)| ni);
-        if let Some(ni) = hit {
-            used_old[oi] = true;
-            used_new[ni] = true;
-            pairs.push((Some(oi), Some(ni)));
-        }
-    }
-
-    // Pass 3: exact tag_path location match.
-    for (oi, a) in old_side.iter().enumerate() {
-        if used_old[oi] {
-            continue;
-        }
-        if let Some(ni) = new_side
-            .iter()
-            .enumerate()
-            .find(|&(ni, b)| !used_new[ni] && b.location == a.location)
-            .map(|(ni, _)| ni)
-        {
-            used_old[oi] = true;
-            used_new[ni] = true;
-            pairs.push((Some(oi), Some(ni)));
-        }
-    }
+    // Five passes, most specific first, so identical corrupt entries align symmetrically:
+    // exact (hash, location), exact hash, exact (name, location), exact name, exact location.
+    pair_pass(old_side, new_side, &mut used_old, &mut used_new, &mut pairs, Pick::First, |a, b| {
+        a.raw_hash == b.raw_hash && b.location == a.location
+    });
+    pair_pass(old_side, new_side, &mut used_old, &mut used_new, &mut pairs, Pick::MinLocation, |a, b| {
+        a.raw_hash == b.raw_hash
+    });
+    pair_pass(old_side, new_side, &mut used_old, &mut used_new, &mut pairs, Pick::First, |a, b| {
+        a.doabc2_name.is_some() && b.doabc2_name == a.doabc2_name && b.location == a.location
+    });
+    pair_pass(old_side, new_side, &mut used_old, &mut used_new, &mut pairs, Pick::MinLocation, |a, b| {
+        a.doabc2_name.is_some() && b.doabc2_name == a.doabc2_name
+    });
+    pair_pass(old_side, new_side, &mut used_old, &mut used_new, &mut pairs, Pick::First, |a, b| {
+        b.location == a.location
+    });
 
     // Remaining unpaired entries.
     for (oi, &used) in used_old.iter().enumerate() {

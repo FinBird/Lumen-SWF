@@ -66,6 +66,8 @@ pub(in crate::diff) struct MethodEntry {
     pub name: String,
     pub signature: String,
     pub metadata: String,
+    /// The comparison form: equal exactly when only compiler position values moved.
+    pub drift_key: String,
     pub has_body: bool,
 }
 
@@ -73,6 +75,9 @@ pub(in crate::diff) struct PackEntry {
     pub id: PackId,
     pub unique_idx: usize,
     pub structure: BTreeMap<String, String>,
+    /// The semantic half of every `"{field} metadata"` structure entry: the same
+    /// rendering with compiler position markers dropped.
+    pub structure_drift_key: BTreeMap<String, String>,
     pub units: BTreeMap<UnitKey, MethodEntry>,
     pub frame_events: FrameEvents,
     /// Structure keys of this pack's instance `slot`/`const` traits. Their automatic slot
@@ -582,6 +587,7 @@ fn build_pack(abc: &Abc, u_state: &UniqueAbcState, stub: &PackStub, strict: bool
             id: stub.id,
             unique_idx: stub.unique_idx,
             structure: BTreeMap::new(),
+            structure_drift_key: BTreeMap::new(),
             units: BTreeMap::new(),
             frame_events: FrameEvents::Registered(BTreeMap::new()),
             instance_slot_keys: BTreeSet::new(),
@@ -595,7 +601,7 @@ fn build_pack(abc: &Abc, u_state: &UniqueAbcState, stub: &PackStub, strict: bool
             Owner::Script { script: stub.script },
             script.init,
             String::new(),
-            String::new(),
+            RenderedMetadata { raw: String::new(), drift_key: String::new() },
         );
     }
     if !stub.is_simple && stub.traits.is_empty() {
@@ -637,7 +643,7 @@ impl<'a> PackBuilder<'a> {
         owner: Owner,
         index: usize,
         mut signature: String,
-        metadata: String,
+        meta: RenderedMetadata,
     ) {
         if !signature.is_empty() {
             signature.push(' ');
@@ -651,7 +657,8 @@ impl<'a> PackBuilder<'a> {
                 index,
                 name,
                 signature,
-                metadata,
+                metadata: meta.raw,
+                drift_key: meta.drift_key,
                 has_body,
             },
         );
@@ -692,7 +699,7 @@ impl<'a> PackBuilder<'a> {
             format!("{local} [{safe_ns}]")
         };
         let display = format!("{prefix}{scope}{accessor}{qualified_local}").replace(':', "_");
-        let metadata = metadata(self.abc, t);
+        let meta = metadata(self.abc, t);
         let mut field = format!("trait {display} ({})", t.kind_name());
         let mut duplicate = 1;
         while self.entry.structure.contains_key(&field) {
@@ -706,8 +713,11 @@ impl<'a> PackBuilder<'a> {
             field.clone(),
             format!("{} {signature}", self.names.multiname(self.abc, t.name, !self.strict)),
         );
-        if !metadata.is_empty() {
-            self.entry.structure.insert(format!("{field} metadata"), metadata);
+        if !meta.raw.is_empty() {
+            self.entry.structure.insert(format!("{field} metadata"), meta.raw);
+            self.entry
+                .structure_drift_key
+                .insert(format!("{field} metadata"), meta.drift_key);
         }
     }
 
@@ -724,7 +734,7 @@ impl<'a> PackBuilder<'a> {
                 .as_ref()
                 .map_or((-1, ""), |(index, prefix)| (*index as i32, prefix.as_str()));
             let signature = pm.signature;
-            let metadata = metadata(self.abc, pm.t);
+            let meta = metadata(self.abc, pm.t);
             let mut key = UnitKey::Trait {
                 class: prefix.into(),
                 is_static: pm.is_static,
@@ -765,7 +775,7 @@ impl<'a> PackBuilder<'a> {
                 ordinal: pm.ordinal,
                 is_static: pm.is_static,
             });
-            self.method(key, display, owner, pm.method_idx, signature, metadata);
+            self.method(key, display, owner, pm.method_idx, signature, meta);
         }
     }
 
@@ -802,7 +812,7 @@ impl<'a> PackBuilder<'a> {
             },
             c.cinit,
             String::new(),
-            String::new(),
+            RenderedMetadata { raw: String::new(), drift_key: String::new() },
         );
         // Gap 1.17: always inspect interface `iinit` signature/flags even when bodyless.
         self.method(
@@ -814,7 +824,7 @@ impl<'a> PackBuilder<'a> {
             },
             i.iinit,
             String::new(),
-            String::new(),
+            RenderedMetadata { raw: String::new(), drift_key: String::new() },
         );
         for (is_static, traits) in [(true, &c.traits), (false, &i.traits)] {
             let slots = effective_slots(traits);

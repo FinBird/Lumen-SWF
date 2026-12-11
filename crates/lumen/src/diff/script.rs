@@ -285,7 +285,8 @@ fn compare_bodies(index: &As3PairIndex<'_>, old: Option<&PackEntry>, new: Option
         let b = new.and_then(|p| p.units.get(key));
         let mut body = BodyChange::default();
         if let Some((a, b)) = a.zip(b) {
-            body.metadata_drift = !opts.strict && is_compiler_position_metadata_drift(&a.metadata, &b.metadata);
+            body.metadata_drift =
+                !opts.strict && a.metadata != b.metadata && a.drift_key == b.drift_key;
             let declaration_changed = a.signature != b.signature
                 || (a.metadata != b.metadata && !body.metadata_drift)
                 || a.has_body != b.has_body;

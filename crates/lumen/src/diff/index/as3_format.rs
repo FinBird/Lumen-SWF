@@ -194,19 +194,45 @@ pub(in crate::diff) fn owner_trait<'a>(abc: &'a Abc, owner: &Owner) -> Option<&'
     traits.get(owner.ordinal)
 }
 
-pub(in crate::diff) fn metadata(abc: &Abc, t: &Trait) -> String {
-    t.metadata
-        .iter()
-        .map(|&index| {
-            let Some(m) = abc.metadata.get(index) else {
-                return format!("<missing metadata {index}>");
-            };
-            let keys: Vec<_> = m.keys.iter().map(|&i| string_text(abc, i)).collect();
-            let values: Vec<_> = m.values.iter().map(|&i| string_text(abc, i)).collect();
-            format!("{} keys={keys:?} values={values:?}", string_text(abc, m.name))
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+/// One trait's metadata rendered twice. `raw` is the report text, byte for byte what it has
+/// always been. `drift_key` is the comparison form: identical exactly when two renderings
+/// differ only in the positions a rebuild stamps onto a trait, so no caller has to re-parse
+/// the text to tell an address shift from a real metadata edit.
+///
+/// A position marker contributes its name and keys but not its values; anything else
+/// contributes the whole entry. That is what keeps a changed key set, an added or removed
+/// entry, and a marker whose name or keys cannot be resolved fully semantic.
+pub(in crate::diff) struct RenderedMetadata {
+    pub raw: String,
+    pub drift_key: String,
+}
+
+pub(in crate::diff) fn metadata(abc: &Abc, t: &Trait) -> RenderedMetadata {
+    let mut raw = Vec::new();
+    let mut drift = Vec::new();
+    for &index in &t.metadata {
+        let Some(m) = abc.metadata.get(index) else {
+            let missing = format!("<missing metadata {index}>");
+            raw.push(missing.clone());
+            drift.push(missing);
+            continue;
+        };
+        let keys: Vec<_> = m.keys.iter().map(|&i| string_text(abc, i)).collect();
+        let values: Vec<_> = m.values.iter().map(|&i| string_text(abc, i)).collect();
+        let name = string_text(abc, m.name);
+        let entry = format!("{name} keys={keys:?} values={values:?}");
+        // The whitelist only ever sees resolvable text: an unknown name or key stays semantic.
+        let position = abc
+            .constants
+            .string(m.name)
+            .zip(m.keys.iter().map(|&k| abc.constants.string(k)).collect::<Option<Vec<_>>>())
+            .is_some_and(|(resolved, resolved_keys)| {
+                crate::abc::metadata::classify_metadata(resolved, &resolved_keys).is_compiler_location()
+            });
+        drift.push(if position { format!("{name} keys={keys:?}") } else { entry.clone() });
+        raw.push(entry);
+    }
+    RenderedMetadata { raw: raw.join(" "), drift_key: drift.join(" ") }
 }
 
 pub(in crate::diff) fn trait_signature(
@@ -359,7 +385,7 @@ pub(in crate::diff) fn activation_traits<'a>(abc: &'a Abc, pools: &AbcFastPools,
             "activation {} {} {}",
             names.multiname(abc, t.name, !strict),
             signature,
-            metadata(abc, t)
+            metadata(abc, t).raw
         );
         if let TraitData::Class { class, .. } = t.data {
             if let Some(inst) = abc.instances.get(class) {

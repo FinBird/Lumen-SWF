@@ -10,145 +10,6 @@ use std::collections::BTreeSet;
 
 use super::*;
 
-/// One parsed `{name} keys=[..] values=[..]` entry of the rendered trait metadata text.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct MetadataEntry<'a> {
-    name: &'a str,
-    keys: Vec<&'a str>,
-    values: Vec<&'a str>,
-}
-
-/// Splits the rendered metadata text (joined entries of `{name} keys={keys:?} values={values:?}`)
-/// into entries. List items are rendered pool strings (an escaped quoted literal, `null`, or
-/// `UnknownString(N)`). Anything that does not fit that shape parses as `None`, and every
-/// caller treats unparsable text as semantic.
-pub(super) fn parse_metadata_entries(text: &str) -> Option<Vec<MetadataEntry<'_>>> {
-    let mut entries = Vec::new();
-    let mut rest = text;
-    while !rest.is_empty() {
-        let (name, after) = rest.split_once(" keys=[")?;
-        let (keys, after) = scan_string_list(after)?;
-        let after = after.strip_prefix(" values=[")?;
-        let (values, after) = scan_string_list(after)?;
-        entries.push(MetadataEntry { name, keys, values });
-        rest = if after.is_empty() { after } else { after.strip_prefix(' ')? };
-    }
-    Some(entries)
-}
-
-/// Scans one rendered `Debug` string list *after its opening bracket*, returning the raw item
-/// tokens and the remainder. Tokens are compared verbatim by the caller: the rendering is
-/// injective (each token kind and escape is unambiguous), so raw token equality is exactly
-/// parsed-value equality.
-pub(super) fn scan_string_list(mut rest: &str) -> Option<(Vec<&str>, &str)> {
-    let mut items = Vec::new();
-    if let Some(after) = rest.strip_prefix(']') {
-        return Some((items, after));
-    }
-    loop {
-        let (item, after) = scan_pool_text(rest)?;
-        items.push(item);
-        if let Some(next) = after.strip_prefix(',') {
-            rest = next.strip_prefix(' ')?;
-        } else {
-            return Some((items, after.strip_prefix(']')?));
-        }
-    }
-}
-
-/// Scans one rendered pool-string token: a quoted `escape_as` literal (escapes are ASCII, so
-/// a byte scan cannot split a multi-byte character or miss the closing quote), the implicit
-/// `null`, or `UnknownString(N)` for an out-of-bounds index.
-pub(super) fn scan_pool_text(rest: &str) -> Option<(&str, &str)> {
-    if let Some(after) = rest.strip_prefix('"') {
-        let bytes = after.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'\\' => i += 2,
-                b'"' => return Some((&rest[..i + 2], &after[i + 1..])),
-                _ => i += 1,
-            }
-        }
-        None
-    } else if let Some(after) = rest.strip_prefix("null") {
-        Some((&rest[..4], after))
-    } else if let Some(after) = rest.strip_prefix("UnknownString(") {
-        let end = after.find(')')? + 1;
-        Some((&rest[..rest.len() - after.len() + end], &after[end..]))
-    } else {
-        None
-    }
-}
-
-/// Resolves one rendered pool-string token back to its text. The rendering is two layers:
-/// `escape_as` quotes every pool string (and escapes `\` and `"` inside), and the key/value
-/// lists wrap those literals in `Debug` quotes. `null` decodes to the empty text. `None`
-/// means the token could not be cleanly decoded, which every caller treats as semantic.
-pub(super) fn unquote_pool_text(token: &str) -> Option<String> {
-    if token == "null" {
-        return Some(String::new());
-    }
-    let body = token.strip_prefix('"')?.strip_suffix('"')?;
-    // A Debug-wrapped literal starts and ends with an escaped quote; the bare escape_as
-    // rendering used for the entry name does not.
-    let inner = if body.starts_with("\\\"") && body.ends_with("\\\"") {
-        body.strip_prefix("\\\"")?.strip_suffix("\\\"")?
-    } else {
-        body
-    };
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => match chars.next()? {
-                '\\' => out.push('\\'),
-                '"' => out.push('"'),
-                // Any other escape cannot be inverted cheaply here.
-                _ => return None,
-            },
-            '"' => return None,
-            c => out.push(c),
-        }
-    }
-    Some(out)
-}
-
-/// Whether two rendered trait-metadata texts differ only by compiler position noise: both
-/// sides hold the same compiler-location entries (`classify_metadata`), under the same name
-/// and keys, and only the value strings differ. Entry adds/removes, other names or keys,
-/// mixed metadata, and unparsable text stay fully semantic. The check is a pure equality
-/// comparison, so old/new results mirror.
-pub(super) fn is_compiler_position_metadata_drift(old: &str, new: &str) -> bool {
-    let (Some(old), Some(new)) = (parse_metadata_entries(old), parse_metadata_entries(new)) else {
-        return false;
-    };
-    if old.len() != new.len() {
-        return false;
-    }
-    let mut drifted = false;
-    for (a, b) in old.iter().zip(&new) {
-        if a.name != b.name || a.keys != b.keys {
-            return false;
-        }
-        // Both sides agree here, so one decode per field suffices; an undecodable name or
-        // key leaves the entry semantic.
-        let Some(name) = unquote_pool_text(a.name) else {
-            return false;
-        };
-        let keys: Option<Vec<String>> = a.keys.iter().map(|k| unquote_pool_text(k)).collect();
-        let Some(keys) = keys else {
-            return false;
-        };
-        let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
-        if !crate::abc::metadata::classify_metadata(&name, &key_refs).is_compiler_location() {
-            return false;
-        }
-        drifted |= a.values != b.values;
-    }
-    drifted
-}
-
 /// Whether a one-sided-matched structure pair is layout noise: compiler position metadata
 /// drift, an instance slot id that merely moved with the declaration order, or the same
 /// exact integer default spelled in another number domain.
@@ -159,8 +20,17 @@ pub(super) fn is_cosmetic_structure_change(
     a: Option<&PackEntry>,
     b: Option<&PackEntry>,
 ) -> bool {
-    if key.ends_with(" metadata") && is_compiler_position_metadata_drift(old, new) {
-        return true;
+    if key.ends_with(" metadata") {
+        let semantic = |pack: Option<&PackEntry>| {
+            pack.and_then(|pack| pack.structure_drift_key.get(key))
+                .cloned()
+                .unwrap_or_default()
+        };
+        // A one-sided entry never reaches here (`old.zip(new)` is required), so both packs
+        // carry the same field. Equal semantic halves mean only position markers moved.
+        if semantic(a) == semantic(b) {
+            return true;
+        }
     }
     let is_instance_slot = a.is_some_and(|pack| pack.instance_slot_keys.contains(key))
         && b.is_some_and(|pack| pack.instance_slot_keys.contains(key));
