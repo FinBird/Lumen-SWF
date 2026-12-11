@@ -22,10 +22,210 @@ pub(super) fn diff_swf_meta(
     _opts: &DiffOptions,
     report: &mut DiffReport,
 ) {
-    let changes = diff_field_maps(&collect_swf_meta_fields(old), &collect_swf_meta_fields(new));
+    let old = collect_swf_meta_fields(old);
+    let new = collect_swf_meta_fields(new);
+    let mut changes = diff_field_maps(&old, &new);
+    // An RDF metadata tag carries a whole XML document, so the raw field is one enormous string
+    // that hides which value actually moved. When both sides hold the same element tree, one
+    // field per changed leaf replaces it; anything else keeps the raw field, so a structural
+    // difference can never disappear.
+    if let Some(leaves) = expand_rdf_metadata(&old, &new) {
+        changes.retain(|change| !is_metadata_field(&change.field));
+        changes.extend(leaves);
+    }
     // One `FieldChange` per changed field; mirror that in the summary.
     report.summary.modified += changes.len();
     report.swf.extend(changes);
+}
+
+/// Whether a field key belongs to the `metadata` tag family (`metadata`, `metadata #2`, ...).
+fn is_metadata_field(key: &str) -> bool {
+    key == "metadata" || key.starts_with("metadata #")
+}
+
+/// One `metadata.<leaf>` field per changed leaf of the two RDF documents, or `None` when they
+/// cannot be compared leaf by leaf.
+///
+/// XMP metadata is a whole XML document inside one tag, so a raw comparison is a single
+/// 700-character value that hides which date or generator actually moved. Comparing the same
+/// element tree leaf by leaf keeps the interesting value on its own line. Any structural
+/// difference — a different tree, changed attributes, text mixed into an inner element —
+/// returns `None` and the raw field stays, exactly as before.
+fn expand_rdf_metadata(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -> Option<Vec<FieldChange>> {
+    let (key, old_xml) = old.iter().find(|(key, value)| is_metadata_field(key) && value.contains("<rdf:RDF"))?;
+    let new_xml = new.get(key)?;
+    if !new_xml.contains("<rdf:RDF") {
+        return None;
+    }
+    let old = RdfDocument::parse(old_xml)?;
+    let new = RdfDocument::parse(new_xml)?;
+    if old.shape != new.shape {
+        return None;
+    }
+    let leaves: Vec<FieldChange> = old
+        .leaves
+        .iter()
+        .filter_map(|(label, old_text)| {
+            let new_text = new.leaves.get(label)?;
+            (old_text != new_text).then(|| FieldChange {
+                field: format!("{key}.{label}"),
+                old: old_text.clone(),
+                new: new_text.clone(),
+            })
+        })
+        .collect();
+    // An empty expansion would drop a difference the raw text still shows (indentation, say):
+    // keep the raw field instead of reporting nothing at all.
+    (!leaves.is_empty()).then_some(leaves)
+}
+
+/// One side's RDF metadata reduced to what a diff can address: the text of every leaf element
+/// keyed by its label, and the element tree both sides must share for the comparison to mean
+/// anything.
+struct RdfDocument {
+    leaves: BTreeMap<String, String>,
+    shape: Vec<String>,
+}
+
+/// One element still open while parsing.
+struct RdfElement {
+    name: String,
+    path: String,
+    text: String,
+    children: usize,
+}
+
+impl RdfDocument {
+    /// Parses the XML a metadata tag holds: elements, attributes, text, comments, and the XML
+    /// declaration.
+    ///
+    /// `None` for anything the leaf comparison cannot describe faithfully — unbalanced or
+    /// misnested tags, several roots, text outside the root, text mixed into an element that
+    /// also has children. The caller then keeps the raw field, so nothing is hidden.
+    fn parse(xml: &str) -> Option<Self> {
+        let mut shape: Vec<String> = Vec::new();
+        let mut open: Vec<RdfElement> = Vec::new();
+        let mut leaves: Vec<(String, String, String)> = Vec::new();
+        let mut roots = 0usize;
+        let mut rest = xml;
+        loop {
+            let next = match rest.find('<') {
+                Some(at) => {
+                    push_text(&mut open, &rest[..at])?;
+                    &rest[at..]
+                }
+                None => {
+                    push_text(&mut open, rest)?;
+                    break;
+                }
+            };
+            if let Some(after) = next.strip_prefix("</") {
+                let name = element_name(after[..after.find('>')?].trim())?;
+                let element = open.pop()?;
+                if element.name != name {
+                    return None;
+                }
+                if element.children == 0 {
+                    leaves.push((element.path, element.name, element.text.trim().to_owned()));
+                } else if !element.text.trim().is_empty() {
+                    return None;
+                }
+                rest = &after[after.find('>')? + 1..];
+            } else if let Some(after) = next.strip_prefix("<!--") {
+                rest = &after[after.find("-->")? + 3..];
+            } else if let Some(after) = next.strip_prefix("<?") {
+                rest = &after[after.find("?>")? + 2..];
+            } else if next.starts_with("<!") {
+                rest = &next[next.find('>')? + 1..];
+            } else {
+                let body = &next[1..];
+                let end = tag_end(body)?;
+                let tag = body[..end].trim();
+                let self_closing = tag.ends_with('/');
+                let (name, attrs) = split_tag(tag.strip_suffix('/').unwrap_or(tag).trim())?;
+                let name = element_name(name)?;
+                shape.push(format!("{}|{name}|{attrs}", open.len()));
+                if open.is_empty() {
+                    roots += 1;
+                    if roots > 1 {
+                        return None;
+                    }
+                }
+                let path = open.last().map_or_else(|| name.clone(), |parent| format!("{}/{}", parent.path, name));
+                if let Some(parent) = open.last_mut() {
+                    parent.children += 1;
+                }
+                if self_closing {
+                    leaves.push((path, name, String::new()));
+                } else {
+                    open.push(RdfElement { name, path, text: String::new(), children: 0 });
+                }
+                rest = &body[end + 1..];
+            }
+        }
+        if !open.is_empty() || roots != 1 {
+            return None;
+        }
+        // A leaf name that repeats needs its path to stay addressable; a unique one is short
+        // enough to be the field name on its own.
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for (_, name, _) in &leaves {
+            *counts.entry(name.clone()).or_insert(0) += 1;
+        }
+        let leaves = leaves
+            .into_iter()
+            .map(|(path, name, text)| {
+                let label = if counts.get(&name) == Some(&1) { name } else { path };
+                (label, text)
+            })
+            .collect();
+        Some(Self { leaves, shape })
+    }
+}
+
+/// Appends element text, refusing non-blank text outside any element.
+fn push_text(open: &mut [RdfElement], text: &str) -> Option<()> {
+    match open.last_mut() {
+        Some(element) => {
+            element.text.push_str(text);
+            Some(())
+        }
+        None if text.trim().is_empty() => Some(()),
+        None => None,
+    }
+}
+
+/// The element name a field label uses: the qualified name with at most one namespace prefix,
+/// so `dc:date` stays `dc:date` while a doubly qualified name collapses to its last two
+/// segments. `None` for anything that is not a bare name.
+fn element_name(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        return None;
+    }
+    let segments: Vec<&str> = name.split(':').collect();
+    let keep = segments.len().min(2);
+    Some(segments[segments.len() - keep..].join(":"))
+}
+
+/// The name and the attribute text of a start tag, split at the first whitespace.
+fn split_tag(tag: &str) -> Option<(&str, &str)> {
+    let name = tag.split_whitespace().next()?;
+    Some((name, tag[name.len()..].trim()))
+}
+
+/// The index of the `>` closing a tag, skipping angle brackets inside quoted attribute values.
+fn tag_end(text: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    for (at, c) in text.char_indices() {
+        match (quote, c) {
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(open), c) if c == open => quote = None,
+            (None, '>') => return Some(at),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// One side's SWF metadata control tags, flattened into string fields.
@@ -198,10 +398,51 @@ fn parse_product_info(out: &mut TagFields, r: &mut Reader, tag: &Tag) {
             out.set(format!("{prefix}.edition"), edition.to_string());
             out.set(format!("{prefix}.version"), format!("{major}.{minor}"));
             out.set(format!("{prefix}.build"), build.to_string());
-            out.set(format!("{prefix}.compile_date"), date.to_string());
+            out.set(format!("{prefix}.compile_date"), compile_date(date));
         }
         Err(_) => out.set_truncated(prefix, &tag.body),
     }
+}
+
+/// The largest epoch-millisecond compile stamp rendered as a date: 2100-01-01T00:00:00Z.
+/// Anything later keeps the bare number rather than inventing a date for it.
+const COMPILE_DATE_MAX_MS: u64 = 4_102_444_800_000;
+
+/// `ms (iso_utc)` for a plausible epoch-millisecond compile stamp, or the bare number when it
+/// is outside [`COMPILE_DATE_MAX_MS`]. The stamp is written in UTC by the compiler, which is
+/// exactly what the trailing `Z` claims.
+fn compile_date(ms: u64) -> String {
+    if ms > COMPILE_DATE_MAX_MS {
+        return ms.to_string();
+    }
+    let seconds = (ms / 1000) as i64;
+    let (year, month, day) = civil_from_days(seconds / 86_400);
+    let second_of_day = seconds % 86_400;
+    format!(
+        "{ms} ({year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z)",
+        second_of_day / 3600,
+        (second_of_day / 60) % 60,
+        second_of_day % 60
+    )
+}
+
+/// `(year, month, day)` of a day count since 1970-01-01, by Howard Hinnant's `civil_from_days`.
+///
+/// Pure integer arithmetic: the era shift keeps every intermediate non-negative, so the 400-year
+/// leap rule is evaluated exactly without a calendar crate.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let shifted = days + 719_468;
+    let era = if shifted >= 0 { shifted } else { shifted - 146_096 } / 146_097;
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    // March is month 0 in this formulation; `month_index` 0..=11 comes back out as 3..=12, 1..=2.
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 { month_index + 3 } else { month_index - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    (year, month as u32, day as u32)
 }
 
 fn parse_debug_id(out: &mut TagFields, tag: &Tag) {
@@ -1232,5 +1473,71 @@ mod tests {
         assert_eq!(report2.abc.len(), 1, "{report2:#?}");
         assert!(matches!(report2.abc[0].change, AbcMetaChange::Removed { .. }), "{report2:#?}");
         assert_eq!(report2.abc[0].location, "[0]", "{report2:#?}");
+    }
+
+    #[test]
+    fn compile_date_is_rendered_with_an_iso_timestamp() {
+        // `1718961065576` ms is 2024-06-21T09:11:05Z: the day count is 19 895 and the remaining
+        // 33 065 seconds of that day are 09:11:05.
+        assert_eq!(compile_date(1_718_961_065_576), "1718961065576 (2024-06-21T09:11:05Z)");
+        assert_eq!(compile_date(0), "0 (1970-01-01T00:00:00Z)");
+        // A stamp outside the plausible range keeps the bare number instead of a wrong date.
+        assert_eq!(compile_date(u64::MAX), u64::MAX.to_string());
+    }
+
+    #[test]
+    fn rdf_metadata_diffs_one_field_per_changed_leaf() {
+        let doc = |date: &str, creator: &str| {
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n  <rdf:Description rdf:about=\"\">\n    <dc:date>{date}</dc:date>\n    <dc:creator>{creator}</dc:creator>\n  </rdf:Description>\n</rdf:RDF>\0"
+            )
+            .into_bytes()
+        };
+        let old = make_swf(vec![Tag::new(code::METADATA, doc("2024-6-21", "tool-a"))]);
+        let new = make_swf(vec![Tag::new(code::METADATA, doc("2026-10-30", "tool-a"))]);
+        let report = diff_swfs(
+            &old,
+            &new,
+            &DiffOptions {
+                kinds: [DiffKind::Swf].into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report.swf.len(), 1, "{report:#?}");
+        assert_eq!(report.swf[0].field, "metadata.dc:date", "{report:#?}");
+        assert_eq!(
+            (report.swf[0].old.as_str(), report.swf[0].new.as_str()),
+            ("2024-6-21", "2026-10-30")
+        );
+    }
+
+    #[test]
+    fn rdf_metadata_keeps_the_raw_field_when_the_element_tree_differs() {
+        let doc = |date: &str, extra: &str| {
+            format!(
+                "<rdf:RDF><rdf:Description><dc:date>{date}</dc:date>{extra}</rdf:Description></rdf:RDF>\0"
+            )
+            .into_bytes()
+        };
+        let old = make_swf(vec![Tag::new(code::METADATA, doc("2024-6-21", ""))]);
+        let new = make_swf(vec![Tag::new(
+            code::METADATA,
+            doc("2024-6-21", "<dc:creator>tool-b</dc:creator>"),
+        )]);
+        let report = diff_swfs(
+            &old,
+            &new,
+            &DiffOptions {
+                kinds: [DiffKind::Swf].into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // One side has an element the other does not: the whole document stays the field, so the
+        // added element cannot vanish from the report.
+        assert_eq!(report.swf.len(), 1, "{report:#?}");
+        assert_eq!(report.swf[0].field, "metadata", "{report:#?}");
+        assert!(report.swf[0].new.contains("dc:creator"), "{report:#?}");
     }
 }

@@ -551,9 +551,15 @@ fn summary_groups_limit_and_help_list_all_kinds() {
     assert!(text.contains("changed methods (1)"), "{text}");
     // The representative entry names the script and the unit.
     assert!(text.contains("demo.Example static run"), "{text}");
-    // The trusted AS3 label gets a copy-pasteable p-code hint with placeholder inputs.
+    // The section names one copy-pasteable command for the changed method, with the real input
+    // files: p-code mode never falls back, so no per-unit hint is printed and the footer is it.
     assert!(
-        text.contains("lumen-swf-cli pcode OLD.swf \"demo.Example\" --method \"static run\""),
+        text.contains("# Tip: inspect bytecode with: lumen-swf-cli pcode old.swf \"demo.Example\" --method \"static run\""),
+        "{text}"
+    );
+    // The new side is named too, since the caller passed both real paths.
+    assert!(
+        text.contains("(new side: lumen-swf-cli pcode new.swf \"demo.Example\" --method \"static run\")"),
         "{text}"
     );
     // The unified format starts with the same header block the stat format emits.
@@ -602,6 +608,38 @@ fn summary_groups_limit_and_help_list_all_kinds() {
     assert!(bad_text.contains("unknown diff kind"), "{bad:?}");
     // The error lists the canonical kinds, generated from the same source as the help.
     assert!(bad_text.contains("valid kinds are header, swf, bindings, abc, images"), "{bad:?}");
+}
+
+#[test]
+fn color_flag_controls_ansi_escapes_and_auto_keeps_piped_output_plain() {
+    let root = TempDir::new("cli-diff-color");
+    let root = root.path();
+    register_movie(&root.join("old.swf"), 1);
+    register_movie(&root.join("new.swf"), 2);
+
+    // `always` colorizes the section header, the summary line, and the diff lines.
+    let always = diff(root, &["old.swf", "new.swf", "--pcode", "--color", "always"]);
+    assert_eq!(always.status.code(), Some(0), "{always:?}");
+    let text = String::from_utf8(always.stdout).unwrap();
+    assert!(text.contains("\u{1b}[1m# Summary:"), "{text:?}");
+    assert!(text.contains("\u{1b}[1;36m[scripts]\u{1b}[0m"), "{text:?}");
+    assert!(text.contains("\u{1b}[32m+"), "{text:?}");
+
+    // `never` emits none, and neither does `auto` on a pipe or when writing to `--out`.
+    let never = diff(root, &["old.swf", "new.swf", "--pcode", "--color", "never"]);
+    assert_eq!(never.status.code(), Some(0), "{never:?}");
+    let never_text = String::from_utf8(never.stdout).unwrap();
+    assert!(!never_text.contains('\u{1b}'), "{never_text:?}");
+    let piped = diff(root, &["old.swf", "new.swf", "--pcode"]);
+    assert!(!String::from_utf8(piped.stdout).unwrap().contains('\u{1b}'), "a pipe is not a terminal");
+    let redirected = diff(root, &["old.swf", "new.swf", "--pcode", "--out", "report.txt"]);
+    assert_eq!(redirected.status.code(), Some(0), "{redirected:?}");
+    let written = std::fs::read_to_string(root.join("report.txt")).unwrap();
+    assert!(!written.contains('\u{1b}'), "{written:?}");
+
+    // Unknown values are rejected by the parser rather than silently ignored.
+    let bad = diff(root, &["old.swf", "new.swf", "--color", "sometimes"]);
+    assert_eq!(bad.status.code(), Some(2), "{bad:?}");
 }
 
 #[test]

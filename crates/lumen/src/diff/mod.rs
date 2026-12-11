@@ -268,11 +268,14 @@ impl DiffReport {
         SemanticSummary { groups }
     }
 
-    /// `field: old -> new` for every changed field.
+    /// `field: old -> new` for every changed field, with each value clamped to
+    /// [`SUMMARY_VALUE_LIMIT`] characters. The report keeps the full values — `--format json`
+    /// publishes them verbatim — but a summary line has to stay readable, and an RDF metadata
+    /// value or a descriptor list is easily hundreds of characters long.
     fn field_entries(fields: &[FieldChange]) -> Vec<String> {
         fields
             .iter()
-            .map(|f| format!("{}: {} -> {}", f.field, f.old, f.new))
+            .map(|f| format!("{}: {} -> {}", f.field, clamp_value(&f.old), clamp_value(&f.new)))
             .collect()
     }
 
@@ -354,6 +357,21 @@ impl DiffReport {
     }
 }
 
+/// Longest `old`/`new` value a semantic-summary entry shows before it is cut on a character
+/// boundary and marked with an ellipsis. Everything in the report itself stays untouched.
+pub const SUMMARY_VALUE_LIMIT: usize = 120;
+
+/// Clamps one rendered value to [`SUMMARY_VALUE_LIMIT`] characters, keeping it on a character
+/// boundary and flagging the cut with `…` so a truncated value never reads as the whole one.
+fn clamp_value(value: &str) -> String {
+    let mut chars = value.chars();
+    let head: String = chars.by_ref().take(SUMMARY_VALUE_LIMIT).collect();
+    if chars.next().is_none() {
+        return head;
+    }
+    format!("{head}…")
+}
+
 /// Appends one summary group unless it is empty, truncating the representative entries to
 /// `limit` (`0` keeps them all).
 fn push_group(groups: &mut Vec<SemanticGroup>, label: &str, mut entries: Vec<String>, limit: usize) {
@@ -367,6 +385,26 @@ fn push_group(groups: &mut Vec<SemanticGroup>, label: &str, mut entries: Vec<Str
     groups.push(SemanticGroup { label: label.to_owned(), total, entries });
 }
 
+/// Presentation options for the unified text renderer.
+///
+/// Everything here changes how the report is printed and nothing changes what it contains:
+/// color never reaches `--format json`, the labels only name the inputs in copy-pasteable
+/// hints, and the summary limit is the same knob `--summary-limit` exposes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderOptions {
+    pub summary_limit: usize,
+    pub color: bool,
+    /// How the old/new inputs are named in copy-pasteable hints.
+    pub old_label: Option<String>,
+    pub new_label: Option<String>,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self { summary_limit: DEFAULT_SUMMARY_LIMIT, color: false, old_label: None, new_label: None }
+    }
+}
+
 /// Deterministic plain-text unified `+ / -` formatter (default summary limit).
 pub fn write_unified(report: &DiffReport, out: &mut dyn Write) -> std::io::Result<()> {
     write_unified_with_limit(report, out, DEFAULT_SUMMARY_LIMIT)
@@ -375,6 +413,11 @@ pub fn write_unified(report: &DiffReport, out: &mut dyn Write) -> std::io::Resul
 /// Like [`write_unified`], with an explicit semantic-summary entry cap (`0` shows all).
 pub fn write_unified_with_limit(report: &DiffReport, out: &mut dyn Write, summary_limit: usize) -> std::io::Result<()> {
     render::format_unified(report, out, summary_limit)
+}
+
+/// Like [`write_unified`], with color, input labels, and the summary limit taken from `opts`.
+pub fn write_unified_with_options(report: &DiffReport, out: &mut dyn Write, opts: &RenderOptions) -> std::io::Result<()> {
+    render::format_unified_with_options(report, out, opts)
 }
 
 /// Deterministic plain-text summary/stat formatter (default summary limit).

@@ -1,4 +1,4 @@
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
@@ -884,12 +884,34 @@ struct DiffArgs {
     /// Write to this file instead of stdout
     #[arg(short, long)]
     out: Option<PathBuf>,
-    /// Number of large-stack worker threads
+    /// Number of large-stack worker threads (default: the machine's core count, capped at 8)
     #[arg(long)]
     threads: Option<usize>,
+    /// Colorize the unified output: auto (only when writing to a terminal), always, or never
+    #[arg(long, value_enum, default_value_t = ColorChoice::Auto)]
+    color: ColorChoice,
     /// Return 0 for identical, 1 for differences, or 2 on error
     #[arg(long)]
     exit_code: bool,
+}
+
+/// When the unified output is colorized. `auto` keeps escapes out of pipes, files, and the
+/// output of any tool reading this command, which is why it is the default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ColorChoice {
+    Auto,
+    Always,
+    Never,
+}
+
+impl std::fmt::Display for ColorChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Never => "never",
+        })
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -949,11 +971,17 @@ fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
     // Only the open handles stay alive after parsing, except when `--export-visuals` asks
     // for the decoded image tags again: then the parsed models live until the export is
     // written. The report owns no bytes from either model.
-    let pool = match args.threads {
-        Some(threads) => Some(lumen::abc::decomp::BigStackPool::new(threads, 32 << 20)?),
-        None => None,
+    //
+    // An omitted `--threads` means "use the machine": the interpreter diff is the expensive
+    // part of a run, and serial default behavior left every core idle. `--threads 1` stays
+    // strictly single-threaded, and the parsed models are still released right below.
+    let threads = args.threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |count| count.get().min(8)));
+    let pool = if threads > 1 {
+        Some(lumen::abc::decomp::BigStackPool::new(threads, 32 << 20)?)
+    } else {
+        None
     };
-    let (old_swf, new_swf) = if args.threads.is_some_and(|threads| threads > 1) {
+    let (old_swf, new_swf) = if threads > 1 {
         std::thread::scope(|s| {
             let old_handle = s.spawn(|| old.parse());
             let new_res = new.parse();
@@ -978,9 +1006,23 @@ fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
             None
         }
     };
+    // `auto` only colorizes a terminal: a redirected `--out` file and a piped stdout both stay
+    // plain, so the bytes a script or a diff tool reads never carry escapes. The labels are the
+    // real input paths, which is what makes the closing hint copy-pasteable.
+    let color = match args.color {
+        ColorChoice::Always => true,
+        ColorChoice::Never => false,
+        ColorChoice::Auto => args.out.is_none() && std::io::stdout().is_terminal(),
+    };
+    let render = diff::RenderOptions {
+        summary_limit: args.summary_limit,
+        color,
+        old_label: Some(args.old.display().to_string()),
+        new_label: Some(args.new.display().to_string()),
+    };
     let write_report = |out: &mut dyn Write| {
         match args.format {
-            DiffFormat::Unified => diff::write_unified_with_limit(&report, out, args.summary_limit)?,
+            DiffFormat::Unified => diff::write_unified_with_options(&report, out, &render)?,
             DiffFormat::Stat => diff::write_stat_with_limit(&report, out, args.summary_limit)?,
             DiffFormat::Json | DiffFormat::JsonStat => diff::write_json_with_limit(&report, out, args.summary_limit)?,
         }
