@@ -18,9 +18,9 @@ use super::index::scripts::{
 use super::index::{IdMap, Side};
 use super::line_diff::{diff_lines, diff_lines_by_key};
 mod as2;
-mod cosmetic;
 mod frame_shift;
-use self::{as2::*, cosmetic::*, frame_shift::*};
+mod normalize;
+use self::{as2::*, frame_shift::*, normalize::*};
 use super::align::{self, Pair, ScriptFingerprint};
 use super::pcode_norm::{as2_fingerprint, format_as2_pcode, pcode_similarity_bps, CanonEncoder};
 use super::{

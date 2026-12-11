@@ -1,10 +1,13 @@
-//! Cosmetic folding: which rendered differences do not change program behaviour.
+//! Display and structure normalization: which rendered differences do not change program
+//! behaviour.
 //!
 //! Every heuristic here answers one question for a single rendered line or declaration:
 //! would this difference survive a re-compile of the same source? The implicit `this`
 //! receiver, standalone `++`/`--` spellings, exact numeric default equivalence, instance slot
 //! renumbering, and compiler position metadata are all rebuild noise; everything else is
-//! semantic. The predicates are pure and symmetric, so a swapped pair folds the same way.
+//! semantic. The predicates and the canonical forms are pure and symmetric, so a swapped pair
+//! normalizes the same way. This is the AS3 counterpart of `pcode_norm`, which normalizes the
+//! p-code views.
 
 use std::collections::BTreeSet;
 
