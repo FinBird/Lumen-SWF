@@ -4,7 +4,10 @@
 //! Written against the library's public API only; the coordinator moves this file into the
 //! test tree and runs it against the final `index.rs`.
 
-use lumen::diff::{diff_swfs, AssetChange, BindingChange, BindingKind, DiffKind, DiffOptions};
+use lumen::diff::{
+    diff_swfs, write_unified, write_unified_with_options, AssetChange, BindingChange, BindingKind, DiffKind, DiffOptions,
+    RenderOptions,
+};
 use lumen::export::Kind;
 use lumen::tags::code;
 use lumen::types::Rect;
@@ -1359,5 +1362,219 @@ fn dangling_reference_disambiguation_never_breaks_the_timeline_gate() {
     assert!(
         matches!(frames[0], AssetChange::Modified { .. }),
         "a dangling reference becoming a live one is a real timeline change: {report:#?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// P1-5: an anonymous asset that gains a symbol/export name keeps its identity.
+// ---------------------------------------------------------------------------
+
+/// Parent sprite `5` places a child sprite whose character id is `child_id`, and the child
+/// places the leaf binary `3`. `named` adds the `SymbolClass` and `ExportAssets` entries that
+/// give the child a key on one side only; the child's bytes never change.
+fn rekey_fixture(child_id: u16, named: bool) -> Swf {
+    let child = sprite(
+        child_id,
+        vec![
+            place2(1, 3),
+            Tag::new(code::SHOW_FRAME, vec![]),
+            Tag::new(code::END, vec![]),
+        ],
+    );
+    let mut tags = vec![binary(3, b"leaf"), child, placed_sprite(5, 1, child_id)];
+    if named {
+        let mut symbol = export_name(child_id, "assets.Child");
+        symbol.code = code::SYMBOL_CLASS;
+        tags.push(symbol);
+        tags.push(export_name(child_id, "assets.Child"));
+    }
+    swf(10, tags)
+}
+
+/// The real regression: an asset that is anonymous on the old side and carries a symbol name
+/// on the new side, with identical bytes and an identical character id, used to be reported as
+/// a `Removed` + `Added` pair. Because the two halves then never shared a `CanonicalId`, every
+/// parent sprite that referenced the asset hashed differently per side and surfaced as a false
+/// `Modified` timeline. One `Renamed` must replace the pair, and `sprites:5` must vanish.
+#[test]
+fn anonymous_sprite_that_gains_a_symbol_name_is_one_rename() {
+    let old = rekey_fixture(7, false);
+    let new = rekey_fixture(7, true);
+    let opts = assets_only(&[DiffKind::Export(Kind::Sprites)]);
+    let report = diff_swfs(&old, &new, &opts).unwrap();
+    assert!(report.warnings.is_empty(), "{report:#?}");
+    assert_eq!(
+        report.assets.len(),
+        1,
+        "the parent timeline must not turn into a second entry: {report:#?}"
+    );
+    assert!(
+        asset(&report, "sprites:5").is_none(),
+        "a parent of a renamed child must not be reported as Modified: {report:#?}"
+    );
+    assert_eq!(report.assets[0].kind, Kind::Sprites);
+    let AssetChange::Renamed {
+        old_key,
+        new_key,
+        old_id,
+        new_id,
+        hash,
+        bytes,
+    } = &report.assets[0].change
+    else {
+        unreachable!("expected exactly one rename: {report:#?}");
+    };
+    assert_eq!(old_key.as_str(), "sprites:7");
+    assert_eq!(new_key.as_str(), "assets.Child");
+    assert_eq!((*old_id, *new_id), (Some(7), Some(7)));
+    assert_eq!(hash.len(), 64, "the full blake3 digest is kept on the entry: {hash}");
+    assert!(hash.chars().all(|c| c.is_ascii_hexdigit()), "{hash}");
+    assert!(*bytes > 0);
+    assert_eq!(
+        (
+            report.summary.renamed,
+            report.summary.added,
+            report.summary.removed,
+            report.summary.modified
+        ),
+        (1, 0, 0, 0),
+        "{report:#?}"
+    );
+
+    // Symmetry: the reverse run reports the same single rename with the keys swapped.
+    let reverse = diff_swfs(&new, &old, &opts).unwrap();
+    assert_eq!(reverse.summary, report.summary, "{reverse:#?}");
+    assert_eq!(reverse.assets.len(), 1, "{reverse:#?}");
+    assert!(asset(&reverse, "sprites:5").is_none(), "{reverse:#?}");
+    let AssetChange::Renamed {
+        old_key: rev_old,
+        new_key: rev_new,
+        old_id: rev_old_id,
+        new_id: rev_new_id,
+        hash: rev_hash,
+        bytes: rev_bytes,
+    } = &reverse.assets[0].change
+    else {
+        unreachable!("expected exactly one rename: {reverse:#?}");
+    };
+    assert_eq!(
+        (rev_old.as_str(), rev_new.as_str()),
+        ("assets.Child", "sprites:7")
+    );
+    assert_eq!((*rev_old_id, *rev_new_id), (Some(7), Some(7)));
+    assert_eq!((rev_hash, rev_bytes), (hash, bytes), "the payload is identical both ways");
+}
+
+/// A rename that also moved the character id keeps the same shape, and the rendered line spells
+/// both ids out (`id 7 -> 70`) while a same-id rename keeps the single `id 7`.
+#[test]
+fn renamed_sprite_that_also_moved_its_id_stays_one_rename() {
+    let old = rekey_fixture(7, false);
+    let new = rekey_fixture(70, true);
+    let opts = assets_only(&[DiffKind::Export(Kind::Sprites)]);
+    let report = diff_swfs(&old, &new, &opts).unwrap();
+    assert_eq!(report.assets.len(), 1, "{report:#?}");
+    assert!(
+        asset(&report, "sprites:5").is_none(),
+        "the parent timeline follows the renumbered child: {report:#?}"
+    );
+    let AssetChange::Renamed {
+        old_key,
+        new_key,
+        old_id,
+        new_id,
+        ..
+    } = &report.assets[0].change
+    else {
+        unreachable!("expected exactly one rename: {report:#?}");
+    };
+    assert_eq!(old_key.as_str(), "sprites:7");
+    assert_eq!(new_key.as_str(), "assets.Child");
+    assert_eq!((*old_id, *new_id), (Some(7), Some(70)));
+    assert_eq!(
+        (report.summary.renamed, report.summary.added, report.summary.removed),
+        (1, 0, 0),
+        "{report:#?}"
+    );
+
+    let reverse = diff_swfs(&new, &old, &opts).unwrap();
+    assert_eq!(reverse.summary, report.summary, "{reverse:#?}");
+    assert_eq!(reverse.assets.len(), 1, "{reverse:#?}");
+    let AssetChange::Renamed {
+        old_key: rev_old,
+        new_key: rev_new,
+        old_id: rev_old_id,
+        new_id: rev_new_id,
+        ..
+    } = &reverse.assets[0].change
+    else {
+        unreachable!("expected exactly one rename: {reverse:#?}");
+    };
+    assert_eq!(
+        (rev_old.as_str(), rev_new.as_str()),
+        ("assets.Child", "sprites:7")
+    );
+    assert_eq!((*rev_old_id, *rev_new_id), (Some(70), Some(7)));
+
+    let mut buf: Vec<u8> = Vec::new();
+    write_unified(&report, &mut buf).unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("> sprites "))
+        .unwrap_or_else(|| panic!("the rename needs one arrow line: {text}"));
+    assert!(line.ends_with(" id 7 -> 70)"), "{line}");
+}
+
+/// The rename gets its own semantic-summary group (`renamed sprites (1)`) and renders as a
+/// single `>` line with both keys, the shared digest, and no escape sequence when color is off.
+#[test]
+fn renamed_assets_get_their_own_summary_group_and_one_arrow_line() {
+    let old = rekey_fixture(7, false);
+    let new = rekey_fixture(7, true);
+    let report = diff_swfs(&old, &new, &DiffOptions::default()).unwrap();
+
+    let group = report
+        .semantic_summary(0)
+        .groups
+        .into_iter()
+        .find(|group| group.label == "renamed sprites")
+        .unwrap_or_else(|| panic!("the rename needs its own group: {report:#?}"));
+    assert_eq!(group.total, 1);
+    assert_eq!(group.entries, ["assets.Child"]);
+
+    let AssetChange::Renamed { hash, bytes, .. } = &report.assets[0].change else {
+        unreachable!("expected exactly one rename: {report:#?}");
+    };
+    let expected = format!(
+        "> sprites sprites:7 -> assets.Child ({bytes} bytes, blake3 {}, id 7)",
+        &hash[..12]
+    );
+
+    let mut buf: Vec<u8> = Vec::new();
+    write_unified(&report, &mut buf).unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    assert!(!text.contains('\u{1b}'), "plain output must stay escape free: {text}");
+    assert!(text.contains("\n[assets]\n"), "{text}");
+    assert_eq!(
+        text.lines().find(|line| line.starts_with("> sprites ")),
+        Some(expected.as_str()),
+        "{text}"
+    );
+
+    let mut colored_buf: Vec<u8> = Vec::new();
+    write_unified_with_options(
+        &report,
+        &mut colored_buf,
+        &RenderOptions {
+            color: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let colored = String::from_utf8(colored_buf).unwrap();
+    assert!(
+        colored.contains(&format!("\u{1b}[1;33m{expected}\u{1b}[0m")),
+        "a rename line is painted like every other `>` line: {colored}"
     );
 }

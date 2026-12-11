@@ -221,6 +221,29 @@ pub(super) fn format_unified_with_options(report: &DiffReport, out: &mut dyn Wri
             AssetChange::IdShifted { old_id, new_id, hash } => {
                 writeln!(styled, "~ {kind} {key} (id {old_id} -> {new_id}, blake3 {})", short_hash(&plain(hash)))?;
             }
+            AssetChange::Renamed {
+                old_key,
+                new_key,
+                old_id,
+                new_id,
+                hash,
+                bytes,
+            } => {
+                // One line, both keys: the payload is byte-identical, so a two-line
+                // `-`/`+` pair would only restate the same digest twice.
+                let id_text = if old_id == new_id {
+                    id(*old_id)
+                } else {
+                    format!("{} -> {}", id(*old_id), id(*new_id))
+                };
+                writeln!(
+                    styled,
+                    "> {kind} {} -> {} ({bytes} bytes, blake3 {}, id {id_text})",
+                    plain(old_key),
+                    plain(new_key),
+                    short_hash(&plain(hash))
+                )?;
+            }
         }
     }
     if !report.scripts.is_empty() {

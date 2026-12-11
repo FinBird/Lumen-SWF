@@ -287,7 +287,10 @@ impl DiffReport {
                 AssetChange::Added { .. } => (0, "added"),
                 AssetChange::Removed { .. } => (1, "removed"),
                 AssetChange::Modified { .. } => (2, "modified"),
-                AssetChange::IdShifted { .. } => (3, "id-shifted"),
+                // A rename sits between a real edit and a pure renumbering: the bytes are
+                // unchanged, but the key a consumer addresses the asset by is not.
+                AssetChange::Renamed { .. } => (4, "renamed"),
+                AssetChange::IdShifted { .. } => (5, "id-shifted"),
             };
             let group = groups
                 .entry((asset.kind as u8, ordinal))
@@ -664,6 +667,16 @@ pub enum AssetChange {
     },
     /// Byte-identical asset whose character_id shifted (emitted only when `show_non_semantic` is true).
     IdShifted { old_id: u16, new_id: u16, hash: String },
+    /// The same payload (identical stripped hash) under a different key: an anonymous asset that
+    /// gained a symbol/export name, or a rename that kept the bytes. Ids may also have moved.
+    Renamed {
+        old_key: String,
+        new_key: String,
+        old_id: Option<u16>,
+        new_id: Option<u16>,
+        hash: String,
+        bytes: usize,
+    },
 }
 
 /// Script-level diff (AS3 pack or AS1/2 script source).

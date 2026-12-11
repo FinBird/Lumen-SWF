@@ -151,6 +151,7 @@ pub(super) fn pair_assets<'a>(
         if !a_unnamed.is_empty() || !b_unnamed.is_empty() {
             pair_unnamed(a_unnamed, b_unnamed, &mut stage_pairs, &mut outcomes);
         }
+        pair_rekeyed_payloads(&mut outcomes, &mut stage_pairs);
         assign_stage_canonicals(stage_pairs, &mut next_canonical, &mut id_map, &mut outcomes);
     }
 
@@ -207,6 +208,7 @@ pub(super) fn pair_assets<'a>(
         // Convergence is judged on the pairing itself (both sides' ids), not on hashes:
         // canonical ids are deterministic in the pairing, and digests settle one round after
         // the pairing does.
+        pair_rekeyed_payloads(&mut round_outcomes, &mut stage_pairs);
         let mut pair_key: Vec<(String, String)> = stage_pairs
             .iter()
             .map(|(a, b)| {
@@ -480,6 +482,110 @@ pub(super) fn pair_unnamed<'a>(
     }
 }
 
+/// Whether two leftovers with the same `Kind` and digest may be re-paired as one renamed asset.
+/// Everything that reached this point already shares the kind and the payload; the one
+/// exclusion is a pair that carries a *different* name on each side. Those are two distinct
+/// named substitutions, not one asset under a new key, and keep the `Removed` / `Added`
+/// report they get today.
+fn rekeyable(a: &AssetEntry<'_>, b: &AssetEntry<'_>) -> bool {
+    match (&a.name, &b.name) {
+        (Some(a_name), Some(b_name)) => a_name == b_name,
+        _ => true,
+    }
+}
+
+/// Re-pairs the leftovers that no same-name, same-id or same-payload stage claimed but whose
+/// payloads are byte identical: an asset that was anonymous on one side and carries a
+/// symbol/export name on the other. Operates on the `Outcome::Removed` / `Outcome::Added`
+/// halves `pair_named` and `pair_unnamed` produced, before `assign_stage_canonicals`, so both
+/// halves of a match receive one `CanonicalId` and every composite referencing the asset hashes
+/// the same on both sides (otherwise a purely renamed child would turn each of its parents
+/// into a false `Modified`).
+///
+/// Symmetric and deterministic: buckets are keyed by `(Kind, digest)`, so differently sized or
+/// differently hashed assets can never meet; within a bucket entries are matched in
+/// `(id, walk order)` order, preferring an equal character id first, exactly like
+/// `pair_unnamed`. Swapping the two inputs only swaps which half of a match is the old one.
+pub(super) fn pair_rekeyed_payloads<'a>(
+    outcomes: &mut Vec<Outcome<'a>>,
+    stage_pairs: &mut Vec<(AssetEntry<'a>, AssetEntry<'a>)>,
+) {
+    let mut old_left: Vec<AssetEntry<'a>> = Vec::new();
+    let mut new_left: Vec<AssetEntry<'a>> = Vec::new();
+    for outcome in std::mem::take(outcomes) {
+        match outcome {
+            Outcome::Removed(entry) => old_left.push(*entry),
+            Outcome::Added(entry) => new_left.push(*entry),
+            paired => outcomes.push(paired),
+        }
+    }
+    if old_left.is_empty() || new_left.is_empty() {
+        outcomes.extend(old_left.into_iter().map(|entry| Outcome::Removed(Box::new(entry))));
+        outcomes.extend(new_left.into_iter().map(|entry| Outcome::Added(Box::new(entry))));
+        return;
+    }
+
+    let mut old_hash: BTreeMap<(Kind, String), Vec<AssetEntry<'a>>> = BTreeMap::new();
+    for entry in old_left {
+        old_hash
+            .entry((entry.kind, entry.hash.clone()))
+            .or_default()
+            .push(entry);
+    }
+    let mut new_hash: BTreeMap<(Kind, String), Vec<AssetEntry<'a>>> = BTreeMap::new();
+    for entry in new_left {
+        new_hash
+            .entry((entry.kind, entry.hash.clone()))
+            .or_default()
+            .push(entry);
+    }
+    let hash_keys: BTreeSet<(Kind, String)> =
+        old_hash.keys().chain(new_hash.keys()).cloned().collect();
+    for key in hash_keys {
+        let mut a = old_hash.remove(&key).unwrap_or_default();
+        let mut b = new_hash.remove(&key).unwrap_or_default();
+        sort_entries(&mut a);
+        sort_entries(&mut b);
+        let mut a_left = Vec::new();
+        let mut b_left: VecDeque<AssetEntry<'a>> = VecDeque::new();
+        let mut a_it = a.into_iter().peekable();
+        let mut b_it = b.into_iter().peekable();
+        // An equal character id first: a rename that kept the id is the common case (a
+        // SymbolClass/ExportAssets entry added to an already placed character), and it must not
+        // be decided by walk order while an equal-id partner is still available.
+        while let (Some(ae), Some(be)) = (a_it.peek(), b_it.peek()) {
+            if ae.id.is_some() && ae.id == be.id {
+                let ae = a_it.next().unwrap();
+                let be = b_it.next().unwrap();
+                if rekeyable(&ae, &be) {
+                    record_pair(stage_pairs, ae, be);
+                } else {
+                    a_left.push(ae);
+                    b_left.push_back(be);
+                }
+            } else if ae.id <= be.id {
+                a_left.push(a_it.next().unwrap());
+            } else {
+                b_left.push_back(b_it.next().unwrap());
+            }
+        }
+        a_left.extend(a_it);
+        b_left.extend(b_it);
+
+        for entry in a_left {
+            match b_left.pop_front() {
+                Some(other) if rekeyable(&entry, &other) => record_pair(stage_pairs, entry, other),
+                Some(other) => {
+                    outcomes.push(Outcome::Removed(Box::new(entry)));
+                    outcomes.push(Outcome::Added(Box::new(other)));
+                }
+                None => outcomes.push(Outcome::Removed(Box::new(entry))),
+            }
+        }
+        outcomes.extend(b_left.into_iter().map(|entry| Outcome::Added(Box::new(entry))));
+    }
+}
+
 pub(super) fn normalize_entry(entry: &mut AssetEntry<'_>, version: u8, side: Side, id_map: &IdMap) {
     let hash = match entry.kind {
         Kind::Sprites => {
@@ -618,6 +724,12 @@ pub(super) fn compare_pair<'a>(
 ) {
     let kind = old.kind;
     if old.hash == new.hash {
+        // A rename must be decided before the id check: an anonymous asset that gained a
+        // symbol name keeps its character id, so `old.id == new.id` would swallow the change.
+        if old.name != new.name {
+            record_renamed(kind, old, new, key, report);
+            return;
+        }
         if old.id == new.id {
             return;
         }
@@ -698,6 +810,31 @@ pub(super) fn record_id_shifted(
     } else {
         report.summary.non_semantic_suppressed += 1;
     }
+}
+
+/// Emits one `Renamed` entry for a pair whose payload is byte identical but whose key moved.
+/// Both keys are kept because `key` alone is the new side's: a reader has to see what the asset
+/// used to be addressed by to recognise the rename.
+pub(super) fn record_renamed(
+    kind: Kind,
+    old: &AssetEntry<'_>,
+    new: &AssetEntry<'_>,
+    key: String,
+    report: &mut DiffReport,
+) {
+    report.assets.push(AssetDiff {
+        kind,
+        key,
+        change: AssetChange::Renamed {
+            old_key: base_key(old),
+            new_key: base_key(new),
+            old_id: old.id,
+            new_id: new.id,
+            hash: new.hash.clone(),
+            bytes: new.bytes,
+        },
+    });
+    report.summary.renamed += 1;
 }
 
 pub(super) fn record_removed(entry: &AssetEntry<'_>, key: String, report: &mut DiffReport) {
