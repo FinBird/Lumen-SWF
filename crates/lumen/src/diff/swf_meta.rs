@@ -502,6 +502,11 @@ fn same_raw_abc_container(a: &AbcContainer<'_>, b: &AbcContainer<'_>) -> bool {
     a.tag.code == b.tag.code && a.tag.body == b.tag.body
 }
 
+/// The lookup key of one unnamed ABC container: its digest, its code bytes' length, and the
+/// exact bytes. The digest only buckets candidates; the exact bytes establish identity, so a
+/// digest collision cannot pair different containers.
+type AbcCandidateKey<'a> = ([u8; 32], u16, &'a [u8]);
+
 /// Pairs unnamed containers by exact raw bytes first, then by original order so
 /// added/removed entries stay on the side and path where they actually occurred.
 fn pair_unnamed_abc<'a>(
@@ -510,7 +515,7 @@ fn pair_unnamed_abc<'a>(
 ) -> Vec<(Option<AbcContainer<'a>>, Option<AbcContainer<'a>>)> {
     // The digest only buckets candidates; the exact code and body slice in the key
     // establish identity, so a digest collision cannot pair different containers.
-    let mut new_by_key: BTreeMap<([u8; 32], u16, &'a [u8]), VecDeque<usize>> = BTreeMap::new();
+    let mut new_by_key: BTreeMap<AbcCandidateKey<'a>, VecDeque<usize>> = BTreeMap::new();
     for (i, new_c) in new.iter().enumerate() {
         new_by_key
             .entry(abc_candidate_key(new_c))

@@ -115,6 +115,10 @@ fn sorted_multiset(values: &[u128]) -> Option<Vec<u128>> {
     Some(sorted)
 }
 
+/// One scored old/new rename candidate: the score and both tie-breakers (each compared
+/// descending) followed by the two keys, which keep the row order deterministic.
+type ScoredCandidate<'a, K> = (Reverse<u16>, Reverse<u16>, Reverse<u16>, &'a K, &'a K);
+
 /// Order key for a candidate pair that is invariant under swapping old/new:
 /// the unordered `{a, b}`. The two sides passed to [`pair_renames`] are disjoint
 /// key sets, so `(a, b)` and `(b, a)` can never both be candidates and the key
@@ -214,7 +218,7 @@ fn pair_renames<'a, K: Ord + Sync>(
     let score_row = |&(a, old_features): &(&'a K, &ScriptFingerprint)| {
         let old_units = old_unit_order.get(a).map(Vec::as_slice).unwrap_or(&[]);
         let old_immediates = old_immediate_order.get(a).map(Vec::as_slice).unwrap_or(&[]);
-        let mut row: Vec<(Reverse<u16>, Reverse<u16>, Reverse<u16>, &'a K, &'a K)> = Vec::new();
+        let mut row: Vec<ScoredCandidate<'a, K>> = Vec::new();
         for &(b, new_features) in &new_list {
             if !compatible(a, b) {
                 continue;

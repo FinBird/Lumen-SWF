@@ -324,8 +324,7 @@ fn resolve_pools(list: &ActionList) -> Vec<Option<&[String]>> {
                 if let Some(sizes) = action.container_sizes() {
                     let is_try = matches!(action.op, Op::Try(_));
                     let mut cursor = fallthrough;
-                    let mut section = 0usize;
-                    for size in sizes {
+                    for (section, size) in sizes.into_iter().enumerate() {
                         if size != 0 {
                             if let Some(&j) = addr_to_index.get(&cursor) {
                                 // Exception edges can enter catch/finally after any pool change
@@ -335,7 +334,6 @@ fn resolve_pools(list: &ActionList) -> Vec<Option<&[String]>> {
                             }
                         }
                         cursor = cursor.saturating_add(size);
-                        section += 1;
                     }
                     // Execution resumes after the whole container. A `Try` block's handlers and
                     // a `With` body may have changed the pool by then, so abstain unless the

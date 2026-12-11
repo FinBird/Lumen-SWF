@@ -114,10 +114,10 @@ fn has_as2_tags(swf: &Swf) -> bool {
                 | code::DO_INIT_ACTION
                 | code::DEFINE_BUTTON
                 | code::DEFINE_BUTTON2 => return true,
-                code::PLACE_OBJECT2 | code::PLACE_OBJECT3 | code::PLACE_OBJECT4 => {
-                    if tag.body.first().is_some_and(|&f1| f1 & 0x80 != 0) {
-                        return true;
-                    }
+                code::PLACE_OBJECT2 | code::PLACE_OBJECT3 | code::PLACE_OBJECT4
+                    if tag.body.first().is_some_and(|&f1| f1 & 0x80 != 0) =>
+                {
+                    return true;
                 }
                 _ => {}
             }
