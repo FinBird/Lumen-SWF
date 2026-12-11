@@ -509,7 +509,7 @@ fn semantic_strict_catches_bytecode_differences_suppressed_by_ast_first() {
     );
     let default_report = diff_swfs(&old_add, &new_add_i, &scripts()).unwrap();
     assert!(!default_report.has_differences(), "{default_report:#?}");
-    assert_eq!(default_report.summary.cosmetic_suppressed, 1, "{default_report:#?}");
+    assert_eq!(default_report.summary.non_semantic_suppressed, 1, "{default_report:#?}");
     let strict_report = diff_swfs(&old_add, &new_add_i, &strict_opts).unwrap();
     assert_eq!(strict_report.summary.modified, 1, "{strict_report:#?}");
     let ScriptChange::Modified { units, .. } = &strict_report.scripts[0].change else {
@@ -902,8 +902,8 @@ fn abc_tag(flags: u32, name: &str, abc: &Abc) -> Tag {
 //
 // A compiler rebuild stamps `__go_to_definition_help` position markers into trait metadata.
 // Only the `pos` value (a line:column string) moves; the program is otherwise identical, so
-// the drift must fold into the cosmetic channel in default mode and stay visible under
-// --show-cosmetic and --strict. Any other metadata difference stays fully semantic.
+// the drift must fold into the non-semantic channel in default mode and stay visible under
+// `show_non_semantic` and --strict. Any other metadata difference stays fully semantic.
 
 /// Appends a `__go_to_definition_help` metadata pool entry to the ABC and attaches it to the
 /// class's `run` method trait. `attrs` must gain `trait_attr::METADATA` for the indices to
@@ -937,7 +937,7 @@ fn position_movie(position: &str, extra: Option<(&str, &str)>) -> Swf {
 }
 
 #[test]
-fn position_metadata_drift_folds_into_cosmetic() {
+fn position_metadata_drift_folds_into_non_semantic() {
     // a) Unit path: the changed position marker sits on a method trait, so the unit's
     //    declaration metadata changes while the body is identical.
     let old = position_movie("12:5", None);
@@ -945,34 +945,34 @@ fn position_metadata_drift_folds_into_cosmetic() {
 
     let default = diff_swfs(&old, &new, &scripts()).unwrap();
     assert_eq!(default.summary.modified, 0, "{default:#?}");
-    assert_eq!(default.summary.cosmetic_suppressed, 1, "{default:#?}");
+    assert_eq!(default.summary.non_semantic_suppressed, 1, "{default:#?}");
     assert!(default.scripts.is_empty(), "{default:#?}");
     assert!(!default.has_differences(), "default mode must stay silent: {default:#?}");
     let mut stat = Vec::new();
     write_stat(&default, &mut stat).unwrap();
     let stat = String::from_utf8(stat).unwrap();
-    assert!(stat.contains("1 cosmetic suppressed"), "{stat}");
+    assert!(stat.contains("1 non-semantic suppressed"), "{stat}");
     assert!(!stat.contains("metadata only"), "folded drift must not read as metadata only: {stat}");
 
-    let show = DiffOptions { show_cosmetic: true, ..scripts() };
+    let show = DiffOptions { show_non_semantic: true, ..scripts() };
     let forward = diff_swfs(&old, &new, &show).unwrap();
     assert!(forward.has_differences(), "{forward:#?}");
     let ScriptChange::Modified { units, .. } = &forward.scripts[0].change else {
         panic!("{forward:#?}");
     };
     assert_eq!(units.len(), 1, "{forward:#?}");
-    assert_eq!(units[0].verdict, lumen::diff::SemanticVerdict::CosmeticOnly, "{forward:#?}");
+    assert_eq!(units[0].verdict, lumen::diff::SemanticVerdict::NonSemantic, "{forward:#?}");
     // The metadata line itself carries the drift in the rendered view.
     let text = hunk_text(&forward);
     assert!(text.contains("__go_to_definition_help") && text.contains("12:5") && text.contains("13:9"), "{text}");
 
     let reverse = diff_swfs(&new, &old, &show).unwrap();
-    assert_eq!(reverse.summary.modified, 1, "a cosmetic unit still counts as one modified script: {reverse:#?}");
-    assert_eq!(reverse.summary.cosmetic_suppressed, 0, "{reverse:#?}");
+    assert_eq!(reverse.summary.modified, 1, "a non-semantic unit still counts as one modified script: {reverse:#?}");
+    assert_eq!(reverse.summary.non_semantic_suppressed, 0, "{reverse:#?}");
     let ScriptChange::Modified { units, .. } = &reverse.scripts[0].change else {
         panic!("{reverse:#?}");
     };
-    assert_eq!(units[0].verdict, lumen::diff::SemanticVerdict::CosmeticOnly, "{reverse:#?}");
+    assert_eq!(units[0].verdict, lumen::diff::SemanticVerdict::NonSemantic, "{reverse:#?}");
     let reverse_text = hunk_text(&reverse);
     assert!(reverse_text.contains("13:9") && reverse_text.contains("12:5"), "{reverse_text}");
 
@@ -986,12 +986,12 @@ fn position_metadata_drift_folds_into_cosmetic() {
     // --semantic-strict keeps the fold: the program text is still equivalent.
     let semantic_strict = diff_swfs(&old, &new, &DiffOptions { semantic_strict: true, ..scripts() }).unwrap();
     assert!(!semantic_strict.has_differences(), "{semantic_strict:#?}");
-    assert_eq!(semantic_strict.summary.cosmetic_suppressed, 1, "{semantic_strict:#?}");
+    assert_eq!(semantic_strict.summary.non_semantic_suppressed, 1, "{semantic_strict:#?}");
 
     // Mirror of the default verdict in both directions.
     let reverse_default = diff_swfs(&new, &old, &scripts()).unwrap();
     assert_eq!(reverse_default.summary.modified, 0, "{reverse_default:#?}");
-    assert_eq!(reverse_default.summary.cosmetic_suppressed, 1, "{reverse_default:#?}");
+    assert_eq!(reverse_default.summary.non_semantic_suppressed, 1, "{reverse_default:#?}");
     assert!(!reverse_default.has_differences(), "{reverse_default:#?}");
 }
 
@@ -1015,14 +1015,14 @@ fn non_position_metadata_differences_stay_semantic() {
         });
         abc_swf(0, "main", &abc)
     };
-    for opts in [scripts(), DiffOptions { show_cosmetic: true, ..scripts() }, DiffOptions { strict: true, ..scripts() }] {
+    for opts in [scripts(), DiffOptions { show_non_semantic: true, ..scripts() }, DiffOptions { strict: true, ..scripts() }] {
         let report = diff_swfs(&old, &other_name, &opts).unwrap();
         assert_eq!(report.summary.modified, 1, "name change must stay semantic: {report:#?}");
     }
 
     // An extra non-pos key on the same name.
     let extra_key = position_movie("12:5", Some(("file", "Example.as")));
-    for opts in [scripts(), DiffOptions { show_cosmetic: true, ..scripts() }, DiffOptions { strict: true, ..scripts() }] {
+    for opts in [scripts(), DiffOptions { show_non_semantic: true, ..scripts() }, DiffOptions { strict: true, ..scripts() }] {
         let report = diff_swfs(&old, &extra_key, &opts).unwrap();
         assert_eq!(report.summary.modified, 1, "non-pos key must stay semantic: {report:#?}");
     }
@@ -1032,14 +1032,14 @@ fn non_position_metadata_differences_stay_semantic() {
         let abc = single_class_abc("Example", 0, &[0x24, 0x07, 0x48], 0, 2, vec![], |_| {});
         abc_swf(0, "main", &abc)
     };
-    for opts in [scripts(), DiffOptions { show_cosmetic: true, ..scripts() }] {
+    for opts in [scripts(), DiffOptions { show_non_semantic: true, ..scripts() }] {
         let report = diff_swfs(&old, &no_metadata, &opts).unwrap();
         assert_eq!(report.summary.modified, 1, "entry add must stay semantic: {report:#?}");
     }
 }
 
 #[test]
-fn structure_position_metadata_drift_folds_into_cosmetic() {
+fn structure_position_metadata_drift_folds_into_non_semantic() {
     // c) Structure path: the position marker sits on a slot/const trait, so the drift shows
     //    up as a "{trait} metadata" FieldChange.
     let make = |position: &str| {
@@ -1090,11 +1090,11 @@ fn structure_position_metadata_drift_folds_into_cosmetic() {
 
     let default = diff_swfs(&old, &new, &scripts()).unwrap();
     assert_eq!(default.summary.modified, 0, "{default:#?}");
-    assert_eq!(default.summary.cosmetic_suppressed, 1, "{default:#?}");
-    assert!(default.scripts.is_empty(), "a purely cosmetic script must not appear: {default:#?}");
+    assert_eq!(default.summary.non_semantic_suppressed, 1, "{default:#?}");
+    assert!(default.scripts.is_empty(), "a purely non-semantic script must not appear: {default:#?}");
     assert!(!default.has_differences(), "{default:#?}");
 
-    let show = DiffOptions { show_cosmetic: true, ..scripts() };
+    let show = DiffOptions { show_non_semantic: true, ..scripts() };
     let forward = diff_swfs(&old, &new, &show).unwrap();
     assert!(forward.has_differences(), "{forward:#?}");
     let ScriptChange::Modified { structure, units } = &forward.scripts[0].change else {
@@ -1102,7 +1102,7 @@ fn structure_position_metadata_drift_folds_into_cosmetic() {
     };
     assert!(units.is_empty(), "{forward:#?}");
     let metadata_field = structure.iter().find(|f| f.field.contains("metadata")).expect("metadata field");
-    assert!(metadata_field.field.contains("(cosmetic)"), "{structure:?}");
+    assert!(metadata_field.field.contains("(non-semantic)"), "{structure:?}");
     assert!(metadata_field.old.contains("7:1") && metadata_field.new.contains("9:4"), "{metadata_field:?}");
 
     let reverse = diff_swfs(&new, &old, &show).unwrap();
@@ -1119,7 +1119,7 @@ fn structure_position_metadata_drift_folds_into_cosmetic() {
         panic!("{strict_report:#?}");
     };
     let metadata_field = structure.iter().find(|f| f.field.contains("metadata")).expect("metadata field");
-    assert!(!metadata_field.field.contains("(cosmetic)"), "{structure:?}");
+    assert!(!metadata_field.field.contains("(non-semantic)"), "{structure:?}");
     assert!(metadata_field.old.contains("7:1") && metadata_field.new.contains("9:4"), "{metadata_field:?}");
 }
 
@@ -1147,7 +1147,7 @@ fn position_drift_alongside_a_body_change_stays_a_changed_method() {
     };
     let report = diff_swfs(&old, &new_body, &scripts()).unwrap();
     assert_eq!(report.summary.modified, 1, "{report:#?}");
-    assert_eq!(report.summary.cosmetic_suppressed, 0, "{report:#?}");
+    assert_eq!(report.summary.non_semantic_suppressed, 0, "{report:#?}");
     let ScriptChange::Modified { units, .. } = &report.scripts[0].change else {
         panic!("{report:#?}");
     };
@@ -1553,7 +1553,7 @@ fn constant_pool_reordering_is_clean_and_changed_views_never_emit_empty_hunks() 
         scripts(),
         DiffOptions { semantic_strict: true, ..scripts() },
         DiffOptions { strict: true, ..scripts() },
-        DiffOptions { show_cosmetic: true, ..scripts() },
+        DiffOptions { show_non_semantic: true, ..scripts() },
     ] {
         let report = diff_swfs(&old, &reordered, &opts).unwrap();
         assert!(report.is_complete(), "{report:#?}");
@@ -1729,7 +1729,7 @@ fn deep_nested_define_sprite_reports_incomplete() {
     );
 }
 
-// -- Cosmetic folding: implicit receiver and instance slot renumbering -----------------------
+// -- Non-semantic folding: implicit receiver and instance slot renumbering -----------------------
 
 /// A class whose `readState` method reads the instance field `state` either through the
 /// implicit receiver (`getlex`) or through `getlocal0; getproperty` (the shape a rebuild
@@ -1795,23 +1795,23 @@ fn changed_body(report: &DiffReport) -> bool {
 }
 
 #[test]
-fn implicit_receiver_is_cosmetic_and_symmetric() {
+fn implicit_receiver_is_non_semantic_and_symmetric() {
     let implicit = receiver_abc(true);
     let explicit = receiver_abc(false);
-    // Default mode and --show-cosmetic prune the AST-equivalent receiver; --semantic-strict
+    // Default mode and `show_non_semantic` prune the AST-equivalent receiver; --semantic-strict
     // and --strict keep the body difference verbatim by design.
     let report = diff_swfs(&implicit, &explicit, &scripts()).unwrap();
     assert!(!report.has_differences(), "{report:#?}");
-    assert!(report.summary.cosmetic_suppressed >= 1, "{report:#?}");
+    assert!(report.summary.non_semantic_suppressed >= 1, "{report:#?}");
     let reverse = diff_swfs(&explicit, &implicit, &scripts()).unwrap();
     assert!(!reverse.has_differences(), "{reverse:#?}");
-    assert!(reverse.summary.cosmetic_suppressed >= 1, "{reverse:#?}");
+    assert!(reverse.summary.non_semantic_suppressed >= 1, "{reverse:#?}");
 
-    // --show-cosmetic keeps the unit, annotated.
-    let shown = diff_swfs(&implicit, &explicit, &DiffOptions { show_cosmetic: true, ..scripts() }).unwrap();
+    // `show_non_semantic` keeps the unit, annotated.
+    let shown = diff_swfs(&implicit, &explicit, &DiffOptions { show_non_semantic: true, ..scripts() }).unwrap();
     assert!(shown.has_differences(), "{shown:#?}");
     let casual = shown.scripts.iter().any(|script| match &script.change {
-        ScriptChange::Modified { units, .. } => units.iter().any(|unit| unit.verdict == SemanticVerdict::CosmeticOnly),
+        ScriptChange::Modified { units, .. } => units.iter().any(|unit| unit.verdict == SemanticVerdict::NonSemantic),
         _ => false,
     });
     assert!(casual, "{shown:#?}");
@@ -1847,14 +1847,14 @@ fn instance_auto_slot_renumber_is_folded_layout_noise() {
     for opts in [scripts(), DiffOptions { semantic_strict: true, ..scripts() }] {
         let report = diff_swfs(&old, &new, &opts).unwrap();
         assert!(!report.has_differences(), "{report:#?}");
-        assert!(report.summary.cosmetic_suppressed >= 1, "{report:#?}");
+        assert!(report.summary.non_semantic_suppressed >= 1, "{report:#?}");
         let reverse = diff_swfs(&new, &old, &opts).unwrap();
         assert!(!reverse.has_differences(), "{reverse:#?}");
-        assert!(reverse.summary.cosmetic_suppressed >= 1, "{reverse:#?}");
+        assert!(reverse.summary.non_semantic_suppressed >= 1, "{reverse:#?}");
     }
 
-    // --show-cosmetic keeps both fields, labelled.
-    let shown = diff_swfs(&old, &new, &DiffOptions { show_cosmetic: true, ..scripts() }).unwrap();
+    // `show_non_semantic` keeps both fields, labelled.
+    let shown = diff_swfs(&old, &new, &DiffOptions { show_non_semantic: true, ..scripts() }).unwrap();
     assert!(shown.has_differences(), "{shown:#?}");
     let labelled: Vec<_> = shown
         .scripts
@@ -1862,7 +1862,7 @@ fn instance_auto_slot_renumber_is_folded_layout_noise() {
         .flat_map(|script| match &script.change {
             ScriptChange::Modified { structure, .. } => structure
                 .iter()
-                .filter(|field| field.field.contains("(cosmetic)"))
+                .filter(|field| field.field.contains("(non-semantic)"))
                 .map(|field| field.field.clone())
                 .collect::<Vec<_>>(),
             _ => Vec::new(),
@@ -1871,7 +1871,7 @@ fn instance_auto_slot_renumber_is_folded_layout_noise() {
     assert_eq!(labelled.len(), 2, "{shown:#?}");
     assert!(labelled.iter().any(|field| field.contains("Alpha")), "{labelled:?}");
 
-    // --strict reports the ids verbatim and never adds the cosmetic suffix.
+    // --strict reports the ids verbatim and never adds the non-semantic suffix.
     let strict = diff_swfs(&old, &new, &DiffOptions { strict: true, ..scripts() }).unwrap();
     assert!(strict.has_differences(), "{strict:#?}");
     let fields: Vec<_> = strict
@@ -1883,7 +1883,7 @@ fn instance_auto_slot_renumber_is_folded_layout_noise() {
         })
         .collect();
     assert!(fields.iter().any(|field| field == "trait Alpha (slot)"), "{fields:?}");
-    assert!(fields.iter().all(|field| !field.contains("(cosmetic)")), "{fields:?}");
+    assert!(fields.iter().all(|field| !field.contains("(non-semantic)")), "{fields:?}");
 }
 
 /// A class with an instance `effectnm` field and one `tick` method that decrements it. The
@@ -2008,24 +2008,24 @@ fn structure_field_names(report: &DiffReport) -> Vec<String> {
 }
 
 #[test]
-fn standalone_update_statement_is_folded_as_cosmetic() {
+fn standalone_update_statement_is_folded_as_non_semantic() {
     let old = counter_abc(false);
     let new = counter_abc(true);
     let report = diff_swfs(&old, &new, &scripts()).unwrap();
     assert!(!report.has_differences(), "{report:#?}");
-    assert!(report.summary.cosmetic_suppressed >= 1, "{report:#?}");
+    assert!(report.summary.non_semantic_suppressed >= 1, "{report:#?}");
     let reverse = diff_swfs(&new, &old, &scripts()).unwrap();
     assert!(!reverse.has_differences(), "{reverse:#?}");
-    assert!(reverse.summary.cosmetic_suppressed >= 1, "{reverse:#?}");
+    assert!(reverse.summary.non_semantic_suppressed >= 1, "{reverse:#?}");
 
-    // --show-cosmetic keeps the unit, annotated.
-    let shown = diff_swfs(&old, &new, &DiffOptions { show_cosmetic: true, ..scripts() }).unwrap();
+    // `show_non_semantic` keeps the unit, annotated.
+    let shown = diff_swfs(&old, &new, &DiffOptions { show_non_semantic: true, ..scripts() }).unwrap();
     assert!(shown.has_differences(), "{shown:#?}");
-    let cosmetic = shown.scripts.iter().any(|script| match &script.change {
-        ScriptChange::Modified { units, .. } => units.iter().any(|unit| unit.verdict == SemanticVerdict::CosmeticOnly),
+    let non_semantic = shown.scripts.iter().any(|script| match &script.change {
+        ScriptChange::Modified { units, .. } => units.iter().any(|unit| unit.verdict == SemanticVerdict::NonSemantic),
         _ => false,
     });
-    assert!(cosmetic, "{shown:#?}");
+    assert!(non_semantic, "{shown:#?}");
 
     // The verbatim modes keep the spelling difference.
     for opts in [
@@ -2039,20 +2039,20 @@ fn standalone_update_statement_is_folded_as_cosmetic() {
 }
 
 #[test]
-fn exact_numeric_default_is_folded_as_cosmetic() {
+fn exact_numeric_default_is_folded_as_non_semantic() {
     let as_double = numeric_default_abc(true);
     let as_int = numeric_default_abc(false);
     let report = diff_swfs(&as_double, &as_int, &scripts()).unwrap();
     assert!(!report.has_differences(), "{report:#?}");
-    assert!(report.summary.cosmetic_suppressed >= 1, "{report:#?}");
+    assert!(report.summary.non_semantic_suppressed >= 1, "{report:#?}");
     let reverse = diff_swfs(&as_int, &as_double, &scripts()).unwrap();
     assert!(!reverse.has_differences(), "{reverse:#?}");
-    assert!(reverse.summary.cosmetic_suppressed >= 1, "{reverse:#?}");
+    assert!(reverse.summary.non_semantic_suppressed >= 1, "{reverse:#?}");
 
-    let shown = diff_swfs(&as_double, &as_int, &DiffOptions { show_cosmetic: true, ..scripts() }).unwrap();
+    let shown = diff_swfs(&as_double, &as_int, &DiffOptions { show_non_semantic: true, ..scripts() }).unwrap();
     assert!(shown.has_differences(), "{shown:#?}");
     assert!(
-        structure_field_names(&shown).iter().any(|field| field.contains("ballId") && field.contains("(cosmetic)")),
+        structure_field_names(&shown).iter().any(|field| field.contains("ballId") && field.contains("(non-semantic)")),
         "{shown:#?}"
     );
 
@@ -2060,7 +2060,7 @@ fn exact_numeric_default_is_folded_as_cosmetic() {
     assert!(strict.has_differences(), "{strict:#?}");
     let fields = structure_field_names(&strict);
     assert!(fields.iter().any(|field| field.contains("ballId")), "{fields:?}");
-    assert!(fields.iter().all(|field| !field.contains("(cosmetic)")), "{fields:?}");
+    assert!(fields.iter().all(|field| !field.contains("(non-semantic)")), "{fields:?}");
 }
 
 #[test]

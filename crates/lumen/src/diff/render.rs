@@ -39,8 +39,8 @@ pub(super) fn format_stat(report: &DiffReport, out: &mut dyn Write, summary_limi
     let s = &report.summary;
     writeln!(
         out,
-        "# Summary: {} added, {} removed, {} modified, {} renamed, {} cosmetic suppressed, {} p-code fallbacks",
-        s.added, s.removed, s.modified, s.renamed, s.cosmetic_suppressed, s.fallback_to_pcode
+        "# Summary: {} added, {} removed, {} modified, {} renamed, {} non-semantic suppressed, {} p-code fallbacks",
+        s.added, s.removed, s.modified, s.renamed, s.non_semantic_suppressed, s.fallback_to_pcode
     )?;
     if !report.incomplete.is_empty() {
         writeln!(out, "# Incomplete: {} uncomparable script{}", report.incomplete.len(), if report.incomplete.len() == 1 { "" } else { "s" })?;
@@ -260,7 +260,7 @@ pub(super) fn format_unified(report: &DiffReport, out: &mut dyn Write, summary_l
             match unit.verdict {
                 SemanticVerdict::Added => write!(out, "added")?,
                 SemanticVerdict::Removed => write!(out, "removed")?,
-                SemanticVerdict::CosmeticOnly => write!(out, "cosmetic")?,
+                SemanticVerdict::NonSemantic => write!(out, "non-semantic")?,
                 SemanticVerdict::Changed { signature, metadata, body } => {
                     let changed = [(signature, "signature"), (metadata, "metadata"), (body, "body")];
                     write!(

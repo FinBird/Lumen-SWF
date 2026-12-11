@@ -16,7 +16,7 @@ use super::*;
 /// Whether a one-sided-matched structure pair is layout noise: compiler position metadata
 /// drift, an instance slot id that merely moved with the declaration order, or the same
 /// exact integer default spelled in another number domain.
-pub(super) fn is_cosmetic_structure_change(
+pub(super) fn is_non_semantic_structure_change(
     key: &str,
     old: &str,
     new: &str,
@@ -313,7 +313,7 @@ pub(super) fn canonical_lines(lines: &[String], shadowed: &BTreeSet<String>) -> 
 /// Standalone `++x`/`x++`/`--x`/`x--`/`x += 1`/`x = x + 1` statements are canonicalized so
 /// their prefix/postfix/compound spellings compare equal **at the same position**. The
 /// comparison stays positional: that is what proves the bytecode order is unchanged (a
-/// statement moved across a branch is a real difference, not cosmetic noise).
+/// statement moved across a branch is a real difference, not non-semantic noise).
 pub(super) fn as_lines_eq_ignoring_this(a_signature: &str, b_signature: &str, a: &[String], b: &[String]) -> bool {
     if a.len() != b.len() || a.is_empty() {
         return false;
@@ -463,7 +463,7 @@ pub(super) fn structural_eq(a_lines: &[String], b_lines: &[String]) -> bool {
 }
 
 #[cfg(test)]
-mod cosmetic_tests {
+mod non_semantic_tests {
     use std::collections::BTreeSet;
 
     use super::{as_lines_eq_ignoring_this, canonical_lines, diff_lines_by_key, is_slot_renumber_only};

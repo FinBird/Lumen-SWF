@@ -283,11 +283,11 @@ fn register_renumbering_exit_codes_agree_in_stat_and_unified() {
     register_movie(&root.join("new.swf"), 2);
 
     for (flags, exit, summary) in [
-        (&[][..], 0, "0 modified, 0 renamed, 1 cosmetic suppressed"),
+        (&[][..], 0, "0 modified, 0 renamed, 1 non-semantic suppressed"),
         (
             &["--pcode"][..],
             1,
-            "1 modified, 0 renamed, 0 cosmetic suppressed",
+            "1 modified, 0 renamed, 0 non-semantic suppressed",
         ),
     ] {
         let run = |format| {
@@ -302,7 +302,7 @@ fn register_renumbering_exit_codes_agree_in_stat_and_unified() {
         let unified = run("unified");
         assert_eq!(stat.lines().next(), unified.lines().next());
         assert!(stat.contains(summary), "{flags:?}: {stat}");
-        assert!(!unified.contains("(cosmetic)"), "{unified}");
+        assert!(!unified.contains("(non-semantic)"), "{unified}");
     }
 }
 
@@ -405,7 +405,7 @@ fn pcode_flag_exits_1_and_emits_raw_pcode() {
     abc_op_movie(&root.join("old.swf"), "Example", 0, &[0xd1, 0xd2, 0xa0, 0x48], 2);
     abc_op_movie(&root.join("new.swf"), "Example", 0, &[0xd1, 0xd2, 0xc5, 0x48], 2);
 
-    // Semantic default folds add vs add_i as cosmetic; raw p-code does not.
+    // Semantic default folds add vs add_i as non-semantic; raw p-code does not.
     let default_run = diff(root, &["old.swf", "new.swf", "--exit-code", "--format", "stat"]);
     assert_eq!(default_run.status.code(), Some(0), "{default_run:?}");
     let default_stat = String::from_utf8(default_run.stdout).unwrap();
@@ -707,7 +707,7 @@ fn position_metadata_movie(path: &Path, position: &str) {
 }
 
 #[test]
-fn compiler_position_metadata_drift_is_cosmetic_not_metadata_only() {
+fn compiler_position_metadata_drift_is_non_semantic_not_metadata_only() {
     let root = TempDir::new("cli-diff-pos-metadata");
     let root = root.path();
     position_metadata_movie(&root.join("old.swf"), "12:5");
@@ -723,7 +723,7 @@ fn compiler_position_metadata_drift_is_cosmetic_not_metadata_only() {
     let stat = diff(root, &["old.swf", "new.swf", "--exit-code", "--format", "stat"]);
     let text = String::from_utf8(stat.stdout).unwrap();
     assert!(text.contains("0 added, 0 removed, 0 modified"), "{text}");
-    assert!(text.contains("1 cosmetic suppressed"), "{text}");
+    assert!(text.contains("1 non-semantic suppressed"), "{text}");
 
     // --pcode: the position metadata is compared verbatim and reported, exit 1.
     let pcode = diff(root, &["old.swf", "new.swf", "--exit-code", "--pcode"]);
@@ -732,13 +732,13 @@ fn compiler_position_metadata_drift_is_cosmetic_not_metadata_only() {
     assert!(text.contains("metadata changed"), "{text}");
     let pcode_stat = diff(root, &["old.swf", "new.swf", "--pcode", "--format", "stat"]);
     let text = String::from_utf8(pcode_stat.stdout).unwrap();
-    assert!(text.contains("1 modified") && text.contains("0 cosmetic suppressed"), "{text}");
+    assert!(text.contains("1 modified") && text.contains("0 non-semantic suppressed"), "{text}");
 
     // Mirror: the reversed comparison folds the same way.
     let mirror = diff(root, &["new.swf", "old.swf", "--exit-code", "--format", "stat"]);
     assert_eq!(mirror.status.code(), Some(0), "{mirror:?}");
     let text = String::from_utf8(mirror.stdout).unwrap();
-    assert!(text.contains("1 cosmetic suppressed"), "{text}");
+    assert!(text.contains("1 non-semantic suppressed"), "{text}");
 }
 
 /// Minimal zlib stream with stored (uncompressed) blocks: the CLI test crate has no

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use blake3::Hasher;
 
-use super::FieldChange;
+use super::{DiffOptions, FieldChange};
 use crate::digest;
 
 /// Lowercase hex of arbitrary bytes, two characters per byte.
@@ -70,6 +70,42 @@ where
             })
         })
         .collect()
+}
+
+/// Prefix/glob filter on a script FQN or asset key: `None` matches everything, a plain
+/// pattern is a prefix, and `*`/`?` switch to glob matching.
+pub(super) fn matches_filter(opts: &DiffOptions, key: &str) -> bool {
+    let Some(pattern) = opts.filter.as_deref() else {
+        return true;
+    };
+    if !pattern.contains(['*', '?']) {
+        return key.starts_with(pattern);
+    }
+    let pattern: Vec<_> = pattern.chars().collect();
+    let key: Vec<_> = key.chars().collect();
+    let (mut p, mut k) = (0, 0);
+    let mut star = None;
+    while k < key.len() {
+        match pattern.get(p) {
+            Some('*') => {
+                star = Some((p, k));
+                p += 1;
+            }
+            Some(&ch) if ch == '?' || ch == key[k] => {
+                p += 1;
+                k += 1;
+            }
+            _ => {
+                let Some((after, start)) = star else {
+                    return false;
+                };
+                k = start + 1;
+                p = after + 1;
+                star = Some((after, k));
+            }
+        }
+    }
+    pattern[p..].iter().all(|&ch| ch == '*')
 }
 
 #[cfg(test)]

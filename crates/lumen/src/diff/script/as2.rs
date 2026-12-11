@@ -16,8 +16,8 @@ pub(super) fn diff_as2(
 ) {
     let (a, b) = join(
         parallel,
-        || script_index::as2_index(old, Side::Old, id_map, opts.deobfuscate, opts.show_cosmetic),
-        || script_index::as2_index(new, Side::New, id_map, opts.deobfuscate, opts.show_cosmetic),
+        || script_index::as2_index(old, Side::Old, id_map, opts.deobfuscate, opts.show_non_semantic),
+        || script_index::as2_index(new, Side::New, id_map, opts.deobfuscate, opts.show_non_semantic),
     );
     let fingerprint = |entry: &As2Entry, swf: &Swf| {
         let actions = entry.source.actions_with(swf, opts.deobfuscate);
@@ -69,7 +69,7 @@ pub(super) fn diff_as2(
 
     struct As2Outcome {
         diff: Option<ScriptDiff>,
-        cosmetic_suppressed: usize,
+        non_semantic_suppressed: usize,
         fallback_to_pcode: usize,
     }
 
@@ -80,7 +80,7 @@ pub(super) fn diff_as2(
         let b_unit = be.map(|entry| as2_unit(new, entry, &new_names, &new_fields, opts));
         let a_ref = a_unit.as_ref().map(UnitOwned::as_unit);
         let b_ref = b_unit.as_ref().map(UnitOwned::as_unit);
-        let mut cosmetic_suppressed = 0usize;
+        let mut non_semantic_suppressed = 0usize;
         let mut fallback_to_pcode = 0usize;
         let body = BodyChange {
             raw: ae.zip(be).is_some_and(|(a, b)| a.digest != b.digest),
@@ -88,7 +88,7 @@ pub(super) fn diff_as2(
             metadata_drift: false,
         };
         let units: Vec<_> =
-            compare_unit(a_ref.as_ref(), b_ref.as_ref(), body, opts, &mut cosmetic_suppressed, &mut fallback_to_pcode)
+            compare_unit(a_ref.as_ref(), b_ref.as_ref(), body, opts, &mut non_semantic_suppressed, &mut fallback_to_pcode)
                 .into_iter()
                 .collect();
         let key = new_key.or(old_key).expect("aligned script key").display();
@@ -96,7 +96,7 @@ pub(super) fn diff_as2(
             Pair::Same(_) if units.is_empty() => {
                 return As2Outcome {
                     diff: None,
-                    cosmetic_suppressed,
+                    non_semantic_suppressed,
                     fallback_to_pcode,
                 };
             }
@@ -126,7 +126,7 @@ pub(super) fn diff_as2(
                 // AS2 frame events live in the timeline, not in `addFrameScript` calls.
                 frame_event_shifts: Vec::new(),
             }),
-            cosmetic_suppressed,
+            non_semantic_suppressed,
             fallback_to_pcode,
         }
     };
@@ -138,7 +138,7 @@ pub(super) fn diff_as2(
     };
 
     for out in outcomes {
-        report.summary.cosmetic_suppressed += out.cosmetic_suppressed;
+        report.summary.non_semantic_suppressed += out.non_semantic_suppressed;
         report.summary.fallback_to_pcode += out.fallback_to_pcode;
         if let Some(sd) = out.diff {
             // AS2 frame events live in the timeline, not in `addFrameScript` calls, so
@@ -178,7 +178,7 @@ pub(super) fn as2_unit(
         Some(ast::as2_body(&actions, source, uninit, opts))
     };
     let code = Code {
-        raw: if opts.strict || opts.show_cosmetic {
+        raw: if opts.strict || opts.show_non_semantic {
             format_as2_pcode(&actions, true, record)
         } else {
             Vec::new()

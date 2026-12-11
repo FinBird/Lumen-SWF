@@ -23,9 +23,11 @@ mod normalize;
 use self::{as2::*, frame_shift::*, normalize::*};
 use super::align::{self, Pair, ScriptFingerprint};
 use super::pcode_norm::{as2_fingerprint, format_as2_pcode, pcode_similarity_bps, CanonEncoder};
+use super::util::matches_filter;
 use super::{
-    matches_filter, CodeViewDiff, CodeViewKind, DiffOptions, DiffReport, FallbackReason, FieldChange,
-    ScriptChange, ScriptDiff, ScriptLanguage, ScriptMode, SemanticVerdict, TextHunk, UnitDiff,
+    CodeViewDiff, CodeViewKind, DiffOptions, DiffReport, FallbackReason, FieldChange,
+    NON_SEMANTIC_FIELD_SUFFIX, ScriptChange, ScriptDiff, ScriptLanguage, ScriptMode, SemanticVerdict,
+    TextHunk, UnitDiff,
 };
 
 pub(super) fn diff_scripts(
@@ -80,7 +82,7 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
 
     let mut old_requests: BTreeMap<PackKey, BTreeSet<UnitKey>> = BTreeMap::new();
     let mut new_requests: BTreeMap<PackKey, BTreeSet<UnitKey>> = BTreeMap::new();
-    let mut cosmetic_count = 0;
+    let mut non_semantic_count = 0;
     let mut scratch = BodyBuffers::default();
     let prepare = |buffers: &mut BodyBuffers, pair: &AlignedAs3| {
         let (a_key, b_key) = pair.keys();
@@ -95,7 +97,7 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
     };
     for (pair, plan) in pairs.iter().zip(&plans) {
         let (a, b) = pair.keys();
-        cosmetic_count += plan.cosmetic;
+        non_semantic_count += plan.non_semantic;
         // An added or removed script is reported as one `ScriptChange::Added`/`Removed` entry
         // whose body is only ever rendered into that entry's hunks. Without hunks the request
         // buys nothing, so the pack is not decompiled or disassembled at all.
@@ -111,7 +113,7 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
             }
         }
     }
-    report.summary.cosmetic_suppressed += cosmetic_count;
+    report.summary.non_semantic_suppressed += non_semantic_count;
 
     let (mut old_code, mut new_code) = join(
         parallel,
@@ -129,14 +131,14 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
     // Move out per-pair owned data so final unit comparison and Myers diff can run in parallel.
     struct PairOutcome {
         diff: Option<ScriptDiff>,
-        cosmetic_suppressed: usize,
+        non_semantic_suppressed: usize,
         fallback_to_pcode: usize,
     }
 
     struct PairTask {
         pair: AlignedAs3,
         structure: Vec<FieldChange>,
-        structure_cosmetic: usize,
+        structure_non_semantic: usize,
         units: Vec<(Option<UnitOwned>, Option<UnitOwned>, BodyChange)>,
         frame_shifts: Vec<super::FrameEventShift>,
     }
@@ -162,7 +164,7 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
                 units.push((a, b, body));
             }
         }
-        let (structure, structure_cosmetic) = structure_changes(a_pack, b_pack, opts);
+        let (structure, structure_non_semantic) = structure_changes(a_pack, b_pack, opts);
         // A renamed pack participates: the pairing keys on class and handler local names,
         // which a rebuild keeps stable across a rename of the script key itself. Only a
         // fully readable pair of frame-event maps asserts shifts; the root frame rates
@@ -174,17 +176,17 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
             old.frame_rate_8_8(),
             new.frame_rate_8_8(),
         );
-        tasks.push(PairTask { pair, structure, structure_cosmetic, units, frame_shifts: shifts });
+        tasks.push(PairTask { pair, structure, structure_non_semantic, units, frame_shifts: shifts });
     }
 
     let run_pair = |task: PairTask| -> PairOutcome {
-        let mut cosmetic_suppressed = 0usize;
+        let mut non_semantic_suppressed = 0usize;
         let mut fallback_to_pcode = 0usize;
         let mut units = Vec::new();
         for (a, b, body) in task.units {
             let a_ref = a.as_ref().map(UnitOwned::as_unit);
             let b_ref = b.as_ref().map(UnitOwned::as_unit);
-            if let Some(u) = compare_unit(a_ref.as_ref(), b_ref.as_ref(), body, opts, &mut cosmetic_suppressed, &mut fallback_to_pcode) {
+            if let Some(u) = compare_unit(a_ref.as_ref(), b_ref.as_ref(), body, opts, &mut non_semantic_suppressed, &mut fallback_to_pcode) {
                 units.push(u);
             }
         }
@@ -192,18 +194,18 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
         let (old_key, new_key) = task.pair.keys();
         let key = new_key.or(old_key).expect("aligned script key").display();
         let structure = task.structure;
-        let structure_cosmetic = task.structure_cosmetic;
+        let structure_non_semantic = task.structure_non_semantic;
         let frame_shifts = task.frame_shifts;
         let change = match task.pair {
             AlignedAs3::SamePair(_)
                 if structure.is_empty()
                     && units.is_empty()
                     && frame_shifts.is_empty()
-                    && (structure_cosmetic == 0 || !opts.show_cosmetic) =>
+                    && (structure_non_semantic == 0 || !opts.show_non_semantic) =>
             {
                 return PairOutcome {
                     diff: None,
-                    cosmetic_suppressed: cosmetic_suppressed + structure_cosmetic,
+                    non_semantic_suppressed: non_semantic_suppressed + structure_non_semantic,
                     fallback_to_pcode,
                 };
             }
@@ -229,7 +231,7 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
                 change,
                 frame_event_shifts: frame_shifts,
             }),
-            cosmetic_suppressed: cosmetic_suppressed + structure_cosmetic,
+            non_semantic_suppressed: non_semantic_suppressed + structure_non_semantic,
             fallback_to_pcode,
         }
     };
@@ -241,7 +243,7 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
     };
 
     for out in outcomes {
-        report.summary.cosmetic_suppressed += out.cosmetic_suppressed;
+        report.summary.non_semantic_suppressed += out.non_semantic_suppressed;
         report.summary.fallback_to_pcode += out.fallback_to_pcode;
         if let Some(sd) = out.diff {
             record(sd.key, sd.language, sd.change, sd.frame_event_shifts, report);
@@ -271,12 +273,12 @@ struct PlannedUnit {
 
 struct UnitPlan {
     units: Vec<PlannedUnit>,
-    cosmetic: usize,
+    non_semantic: usize,
 }
 
 fn compare_bodies(index: &As3PairIndex<'_>, old: Option<&PackEntry>, new: Option<&PackEntry>, buffers: &mut BodyBuffers, opts: &DiffOptions) -> UnitPlan {
     let keys: BTreeSet<_> = old.into_iter().chain(new).flat_map(|p| p.units.keys()).collect();
-    let mut plan = UnitPlan { units: Vec::new(), cosmetic: 0 };
+    let mut plan = UnitPlan { units: Vec::new(), non_semantic: 0 };
     let sides = old.zip(new).map(|(a, b)| {
         ((index.abc_of_pack(a), index.pools_of_pack(a)), (index.abc_of_pack(b), index.pools_of_pack(b)))
     });
@@ -302,12 +304,12 @@ fn compare_bodies(index: &As3PairIndex<'_>, old: Option<&PackEntry>, new: Option
                     buffers.old != buffers.new
                 };
                 body.raw = changed(true);
-                if body.raw && !opts.strict && !opts.show_cosmetic {
+                if body.raw && !opts.strict && !opts.show_non_semantic {
                     body.normalized = Some(changed(false));
                 }
             }
             if !declaration_changed && (!body.raw || body.normalized == Some(false)) && !body.metadata_drift {
-                plan.cosmetic += usize::from(body.raw);
+                plan.non_semantic += usize::from(body.raw);
                 continue;
             }
         }
@@ -325,7 +327,7 @@ fn structure_changes(
     let b_map = b.map(|pack| &pack.structure);
     let keys: BTreeSet<_> = a_map.into_iter().chain(b_map).flat_map(BTreeMap::keys).collect();
     let mut fields = Vec::new();
-    let mut cosmetic = 0usize;
+    let mut non_semantic = 0usize;
     for key in keys {
         let old = a_map.and_then(|map| map.get(key));
         let new = b_map.and_then(|map| map.get(key));
@@ -337,23 +339,23 @@ fn structure_changes(
             old: old.cloned().unwrap_or_default(),
             new: new.cloned().unwrap_or_default(),
         };
-        // Cosmetic structure drift is folded per mode: dropped (counted cosmetic) by default,
-        // kept annotated under --show-cosmetic, verbatim under --strict. One-sided entries
+        // Non-semantic structure drift is folded per mode: dropped (counted non-semantic) by default,
+        // kept annotated under `show_non_semantic`, verbatim under --strict. One-sided entries
         // (added/removed metadata or a field appearing on one side only) never match.
-        let is_cosmetic = old.zip(new).is_some_and(|(o, n)| is_cosmetic_structure_change(key, o, n, a, b));
-        if is_cosmetic {
+        let is_non_semantic = old.zip(new).is_some_and(|(o, n)| is_non_semantic_structure_change(key, o, n, a, b));
+        if is_non_semantic {
             if opts.strict {
                 fields.push(field(key));
-            } else if opts.show_cosmetic {
-                fields.push(field(&format!("{key} (cosmetic)")));
+            } else if opts.show_non_semantic {
+                fields.push(field(&format!("{key}{NON_SEMANTIC_FIELD_SUFFIX}")));
             } else {
-                cosmetic += 1;
+                non_semantic += 1;
             }
         } else {
             fields.push(field(key));
         }
     }
-    (fields, cosmetic)
+    (fields, non_semantic)
 }
 
 type PackCode = BTreeMap<PackKey, (PackId, BTreeMap<UnitKey, Code>)>;
@@ -365,7 +367,7 @@ fn as3_code(
     opts: &DiffOptions,
     parallel: bool,
 ) -> PackCode {
-    let need_raw = opts.strict || opts.show_cosmetic;
+    let need_raw = opts.strict || opts.show_non_semantic;
     let need_norm = !opts.strict;
     let jobs: Vec<_> = requests.iter().collect();
     let compute = |(name, keys): (&PackKey, &BTreeSet<UnitKey>)| -> (PackKey, (PackId, BTreeMap<UnitKey, Code>)) {
@@ -566,7 +568,7 @@ fn compare_unit(
     new: Option<&Unit<'_>>,
     change: BodyChange,
     opts: &DiffOptions,
-    cosmetic_suppressed: &mut usize,
+    non_semantic_suppressed: &mut usize,
     fallback_to_pcode: &mut usize,
 ) -> Option<UnitDiff> {
     let name = new.or(old)?.name.to_owned();
@@ -587,17 +589,17 @@ fn compare_unit(
                 SemanticVerdict::Changed { signature, metadata, body }
             } else if change.metadata_drift && !opts.strict {
                 // Pure compiler position metadata drift on an otherwise identical unit.
-                if !opts.show_cosmetic {
-                    *cosmetic_suppressed += 1;
+                if !opts.show_non_semantic {
+                    *non_semantic_suppressed += 1;
                     return None;
                 }
-                SemanticVerdict::CosmeticOnly
+                SemanticVerdict::NonSemantic
             } else if change.raw && (!opts.strict || a.code.raw != b.code.raw) {
-                if !opts.show_cosmetic {
-                    *cosmetic_suppressed += 1;
+                if !opts.show_non_semantic {
+                    *non_semantic_suppressed += 1;
                     return None;
                 }
-                SemanticVerdict::CosmeticOnly
+                SemanticVerdict::NonSemantic
             } else {
                 return None;
             }
@@ -606,15 +608,15 @@ fn compare_unit(
         (Some(_), None) => SemanticVerdict::Removed,
         (None, None) => return None,
     };
-    let cosmetic = verdict == SemanticVerdict::CosmeticOnly;
+    let non_semantic = verdict == SemanticVerdict::NonSemantic;
     let body_changed = matches!(verdict, SemanticVerdict::Changed { body: true, .. });
     let degraded_auto = opts.script_mode == ScriptMode::Auto && degradation.is_some();
-    let pcode = if opts.strict || (cosmetic && !degraded_auto) {
+    let pcode = if opts.strict || (non_semantic && !degraded_auto) {
         CodeViewKind::RawPcode
     } else {
         CodeViewKind::NormalizedPcode
     };
-    let needs_raw_view = (opts.strict || cosmetic)
+    let needs_raw_view = (opts.strict || non_semantic)
         && old
             .zip(new)
             .is_some_and(|(a, b)| a.source(true) == b.source(true) && change.raw && !change.metadata_drift);
@@ -623,7 +625,7 @@ fn compare_unit(
         && old
             .zip(new)
             .is_some_and(|(a, b)| a.source(false) == b.source(false));
-    let kinds: Vec<CodeViewKind> = if opts.script_mode == ScriptMode::Auto && cosmetic && degradation.is_none() && change.metadata_drift {
+    let kinds: Vec<CodeViewKind> = if opts.script_mode == ScriptMode::Auto && non_semantic && degradation.is_none() && change.metadata_drift {
         // Position metadata drift shows in the declaration line itself; a p-code view of an
         // identical body would render an empty hunk.
         vec![CodeViewKind::As]
@@ -637,7 +639,7 @@ fn compare_unit(
             ScriptMode::Auto => vec![CodeViewKind::As],
         }
     };
-    let fallback = if opts.script_mode == ScriptMode::Auto && cosmetic && degradation.is_none() && change.metadata_drift {
+    let fallback = if opts.script_mode == ScriptMode::Auto && non_semantic && degradation.is_none() && change.metadata_drift {
         None
     } else if opts.script_mode == ScriptMode::Auto {
         match kinds.first() {
@@ -656,17 +658,17 @@ fn compare_unit(
     let views = kinds
         .into_iter()
         .map(|kind| {
-            let raw_source = opts.strict || cosmetic;
+            let raw_source = opts.strict || non_semantic;
             let a = old.map_or_else(Vec::new, |unit| unit.lines(kind, raw_source));
             let b = new.map_or_else(Vec::new, |unit| unit.lines(kind, raw_source));
             // The default semantic view folds the same `this.` receiver and standalone update
             // spellings the verdict already ignores, so a hunk inside a method that also has
-            // a real change shows only the real change. Strict/cosmetic modes and p-code
+            // a real change shows only the real change. Strict/non-semantic modes and p-code
             // views keep the raw lines.
             let fold = (kind == CodeViewKind::As
                 && !opts.strict
                 && !opts.semantic_strict
-                && !opts.show_cosmetic
+                && !opts.show_non_semantic
                 && !a.is_empty()
                 && !b.is_empty())
                 .then(|| {

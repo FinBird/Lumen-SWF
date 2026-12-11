@@ -15,9 +15,9 @@ use crate::tags::{code, Tag, Timeline};
 use crate::Swf;
 
 use super::tag_slots::{button_slots, button_sound_slots, composite_slots};
-use crate::diff::util::{finalize_hex, update_framed};
+use crate::diff::util::{finalize_hex, matches_filter, update_framed};
 use super::*;
-use crate::diff::{includes, matches_filter, AssetChange, AssetDiff, DiffKind, DiffOptions, DiffReport};
+use crate::diff::{includes, AssetChange, AssetDiff, DiffKind, DiffOptions, DiffReport};
 
 pub(super) fn hash_with_companions(
     (mut hash, mut bytes): (String, usize),

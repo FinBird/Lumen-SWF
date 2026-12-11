@@ -20,6 +20,11 @@ use crate::abc::decomp::BigStackPool;
 use crate::export::Kind;
 use crate::{Result, Swf};
 
+/// Suffix appended to a structure field name that renders a folded non-semantic difference
+/// (`show_non_semantic`). The semantic summary strips it back off so the bare field name is
+/// listed in the non-semantic group.
+pub(super) const NON_SEMANTIC_FIELD_SUFFIX: &str = " (non-semantic)";
+
 /// Top-level categories that can be included or filtered in a diff run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,18 +48,18 @@ impl DiffKind {
     }
 
     pub fn parse(s: &str) -> Option<Self> {
+        const NAMES: [(&str, DiffKind); 4] = [
+            ("header", DiffKind::Header),
+            ("swf", DiffKind::Swf),
+            ("bindings", DiffKind::Bindings),
+            ("abc", DiffKind::Abc),
+        ];
         let s = s.trim();
-        if s.eq_ignore_ascii_case("header") {
-            Some(Self::Header)
-        } else if s.eq_ignore_ascii_case("swf") {
-            Some(Self::Swf)
-        } else if s.eq_ignore_ascii_case("bindings") {
-            Some(Self::Bindings)
-        } else if s.eq_ignore_ascii_case("abc") {
-            Some(Self::Abc)
-        } else {
-            Kind::parse(s).map(Self::Export)
-        }
+        NAMES
+            .iter()
+            .find(|(name, _)| s.eq_ignore_ascii_case(name))
+            .map(|&(_, kind)| kind)
+            .or_else(|| Kind::parse(s).map(Self::Export))
     }
 }
 
@@ -75,9 +80,10 @@ pub enum ScriptMode {
 
 /// The phase a report was produced in, recorded in the `--format json` envelope so a
 /// consumer knows whether script verdicts are semantic (AST-gated) or raw p-code verbatim.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReportMode {
+    #[default]
     Semantic,
     Pcode,
 }
@@ -94,8 +100,8 @@ pub struct DiffOptions {
     pub strict: bool,
     /// Disable heuristic AST equivalence pruning for script diffs.
     pub semantic_strict: bool,
-    /// Retain AST-equivalent cosmetic diffs and pure character-ID shifts.
-    pub show_cosmetic: bool,
+    /// Retain AST-equivalent non-semantic diffs and pure character-ID shifts.
+    pub show_non_semantic: bool,
     /// Fuzzy rename threshold in basis points (`0..=10_000`, e.g. `7500` = 75.00%).
     /// `0` disables fuzzy rename matching.
     pub rename_threshold_bps: u16,
@@ -117,7 +123,7 @@ impl Default for DiffOptions {
             deobfuscate: false,
             strict: false,
             semantic_strict: false,
-            show_cosmetic: false,
+            show_non_semantic: false,
             rename_threshold_bps: 7500,
             filter: None,
             context_lines: 3,
@@ -140,23 +146,7 @@ fn compare(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool) -> Result<D
     if opts.rename_threshold_bps > 10_000 {
         return Err(crate::Error::Other("rename threshold must be in 0..=10000 basis points".into()));
     }
-    let mut report = DiffReport {
-        summary: DiffSummary::default(),
-        header: Vec::new(),
-        swf: Vec::new(),
-        bindings: Vec::new(),
-        abc: Vec::new(),
-        assets: Vec::new(),
-        scripts: Vec::new(),
-        warnings: Vec::new(),
-        incomplete: Vec::new(),
-        mode: if opts.strict && opts.script_mode == ScriptMode::Pcode {
-            ReportMode::Pcode
-        } else {
-            ReportMode::Semantic
-        },
-        include_hunks: opts.include_hunks,
-    };
+    let mut report = DiffReport::new(opts);
     let id_map = index::diff_assets(old, new, opts, parallel, &mut report);
     if includes(opts, DiffKind::Swf) {
         swf_meta::diff_swf_meta(old, new, opts, &mut report);
@@ -170,57 +160,12 @@ fn compare(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool) -> Result<D
     if includes(opts, DiffKind::Export(Kind::Scripts)) {
         script::diff_scripts(old, new, &id_map, opts, parallel, &mut report);
     }
-    report.header.sort_by(|a, b| a.field.cmp(&b.field));
-    report.swf.sort_by(|a, b| a.field.cmp(&b.field));
-    report
-        .bindings
-        .sort_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
-    report.abc.sort_by(|a, b| a.location.cmp(&b.location));
-    report.assets.sort_by(|a, b| (a.kind, &a.key).cmp(&(b.kind, &b.key)));
-    report
-        .scripts
-        .sort_by(|a, b| (&a.key, a.language as u8).cmp(&(&b.key, b.language as u8)));
-    report.warnings.sort();
-    report.warnings.dedup();
+    report.sort();
     Ok(report)
 }
 
 fn includes(opts: &DiffOptions, kind: DiffKind) -> bool {
     opts.kinds.is_empty() || opts.kinds.contains(&kind)
-}
-
-fn matches_filter(opts: &DiffOptions, key: &str) -> bool {
-    let Some(pattern) = opts.filter.as_deref() else {
-        return true;
-    };
-    if !pattern.contains(['*', '?']) {
-        return key.starts_with(pattern);
-    }
-    let pattern: Vec<_> = pattern.chars().collect();
-    let key: Vec<_> = key.chars().collect();
-    let (mut p, mut k) = (0, 0);
-    let mut star = None;
-    while k < key.len() {
-        match pattern.get(p) {
-            Some('*') => {
-                star = Some((p, k));
-                p += 1;
-            }
-            Some(&ch) if ch == '?' || ch == key[k] => {
-                p += 1;
-                k += 1;
-            }
-            _ => {
-                let Some((after, start)) = star else {
-                    return false;
-                };
-                k = start + 1;
-                p = after + 1;
-                star = Some((after, k));
-            }
-        }
-    }
-    pattern[p..].iter().all(|&ch| ch == '*')
 }
 
 /// Default cap on representative entries per semantic summary group (`0` shows all).
@@ -253,51 +198,87 @@ fn method_rank(language: ScriptLanguage, name: &str) -> u8 {
     }
 }
 
+/// Fixed slot order for the script verdict groups of the semantic summary.
+#[repr(u8)]
+#[derive(Clone, Copy)]
+enum ScriptSlot {
+    AddedScript = 0,
+    RemovedScript = 1,
+    AddedMethod = 2,
+    RemovedMethod = 3,
+    ChangedMethod = 4,
+    MetadataOnly = 5,
+    NonSemantic = 6,
+}
+
+impl ScriptSlot {
+    const COUNT: usize = 7;
+
+    const ALL: [(Self, &'static str); Self::COUNT] = [
+        (Self::AddedScript, "added scripts"),
+        (Self::RemovedScript, "removed scripts"),
+        (Self::AddedMethod, "added methods"),
+        (Self::RemovedMethod, "removed methods"),
+        (Self::ChangedMethod, "changed methods"),
+        (Self::MetadataOnly, "metadata only"),
+        (Self::NonSemantic, "non-semantic"),
+    ];
+}
+
 impl DiffReport {
     /// Derives the semantic summary. `limit` caps the representative entries per group
     /// (`0` shows all). Deterministic without extra state: the report vectors are already
     /// sorted by [`crate::diff::compare`], so groups and entries come out in a stable order.
     pub fn semantic_summary(&self, limit: usize) -> SemanticSummary {
-        // Fixed slot order for the script verdict groups.
-        const SCRIPT_LABELS: [&str; 7] = [
-            "added scripts",
-            "removed scripts",
-            "added methods",
-            "removed methods",
-            "changed methods",
-            "metadata only",
-            "cosmetic",
-        ];
-        let mut script_slots: [Vec<(u8, String)>; 7] = Default::default();
-        for script in &self.scripts {
-            match &script.change {
-                ScriptChange::Added { .. } => script_slots[0].push((0, script.key.clone())),
-                ScriptChange::Removed { .. } => script_slots[1].push((0, script.key.clone())),
-                ScriptChange::Modified { structure, units, .. }
-                | ScriptChange::Renamed { structure, units, .. } => {
-                    for unit in units {
-                        // Metadata-only means exactly that: a signature change is a method
-                        // change even when the body is untouched.
-                        let (slot, rank) = match unit.verdict {
-                            SemanticVerdict::Added => (2, method_rank(script.language, &unit.name)),
-                            SemanticVerdict::Removed => (3, method_rank(script.language, &unit.name)),
-                            SemanticVerdict::Changed { signature: false, metadata: true, body: false } => (5, 0),
-                            SemanticVerdict::Changed { .. } => (4, 0),
-                            SemanticVerdict::CosmeticOnly => (6, 0),
-                        };
-                        script_slots[slot].push((rank, format!("{} {}", script.key, unit.name)));
-                    }
-                    // Cosmetic structure drift is folded, so it leaves no unit: its fields are
-                    // listed per script in the cosmetic group instead.
-                    for field in structure.iter().filter(|f| f.field.ends_with(" (cosmetic)")) {
-                        let name = field.field.strip_suffix(" (cosmetic)").unwrap_or(&field.field);
-                        script_slots[6].push((0, format!("{} {name}", script.key)));
-                    }
-                }
-            }
+        let mut groups = Vec::new();
+        push_group(&mut groups, "header changes", Self::field_entries(&self.header), limit);
+        push_group(&mut groups, "swf changes", Self::field_entries(&self.swf), limit);
+        push_group(
+            &mut groups,
+            "binding changes",
+            self.bindings
+                .iter()
+                .map(|b| format!("{} {}", b.kind.short_name(), b.name))
+                .collect(),
+            limit,
+        );
+        push_group(
+            &mut groups,
+            "abc changes",
+            self.abc.iter().map(|a| a.location.clone()).collect(),
+            limit,
+        );
+        for (label, entries) in self.asset_groups() {
+            push_group(&mut groups, &label, entries, limit);
         }
-        // Assets group by (kind, change); the fixed change order keeps the labels stable.
-        let mut asset_groups: BTreeMap<(u8, u8), (String, Vec<String>)> = BTreeMap::new();
+        let mut script_slots = self.script_slots();
+        for (slot, label) in ScriptSlot::ALL {
+            let mut entries = std::mem::take(&mut script_slots[slot as usize]);
+            entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            push_group(
+                &mut groups,
+                label,
+                entries.into_iter().map(|(_, entry)| entry).collect(),
+                limit,
+            );
+        }
+        // Frame-event shifts sit outside the per-unit groups: they summarize constructor
+        // registrations that moved frames, keyed by class and handler.
+        push_group(&mut groups, "shifted frame events", self.frame_shift_entries(), limit);
+        SemanticSummary { groups }
+    }
+
+    /// `field: old -> new` for every changed field.
+    fn field_entries(fields: &[FieldChange]) -> Vec<String> {
+        fields
+            .iter()
+            .map(|f| format!("{}: {} -> {}", f.field, f.old, f.new))
+            .collect()
+    }
+
+    /// Assets grouped by `(kind, change)`; the fixed change order keeps the labels stable.
+    fn asset_groups(&self) -> Vec<(String, Vec<String>)> {
+        let mut groups: BTreeMap<(u8, u8), (String, Vec<String>)> = BTreeMap::new();
         for asset in &self.assets {
             let (ordinal, verb) = match &asset.change {
                 AssetChange::Added { .. } => (0, "added"),
@@ -305,74 +286,85 @@ impl DiffReport {
                 AssetChange::Modified { .. } => (2, "modified"),
                 AssetChange::IdShifted { .. } => (3, "id-shifted"),
             };
-            let group = asset_groups
+            let group = groups
                 .entry((asset.kind as u8, ordinal))
                 .or_insert_with(|| (format!("{verb} {}", asset.kind.dir()), Vec::new()));
             group.1.push(asset.key.clone());
         }
-        let mut groups = Vec::new();
-        let mut push = |label: &str, mut entries: Vec<String>| {
-            if entries.is_empty() {
-                return;
-            }
-            let total = entries.len();
-            if limit != 0 {
-                entries.truncate(limit);
-            }
-            groups.push(SemanticGroup {
-                label: label.to_owned(),
-                total,
-                entries,
-            });
-        };
-        push(
-            "header changes",
-            self.header
-                .iter()
-                .map(|f| format!("{}: {} -> {}", f.field, f.old, f.new))
-                .collect(),
-        );
-        push(
-            "swf changes",
-            self.swf
-                .iter()
-                .map(|f| format!("{}: {} -> {}", f.field, f.old, f.new))
-                .collect(),
-        );
-        push(
-            "binding changes",
-            self.bindings
-                .iter()
-                .map(|b| format!("{} {}", b.kind.short_name(), b.name))
-                .collect(),
-        );
-        push(
-            "abc changes",
-            self.abc.iter().map(|a| a.location.clone()).collect(),
-        );
-        for (_, (label, entries)) in asset_groups {
-            push(&label, entries);
-        }
-        for (slot, label) in SCRIPT_LABELS.iter().enumerate() {
-            let mut entries = std::mem::take(&mut script_slots[slot]);
-            entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            push(label, entries.into_iter().map(|(_, entry)| entry).collect());
-        }
-        // Frame-event shifts sit outside the per-unit groups: they summarize constructor
-        // registrations that moved frames, keyed by class and handler.
-        push(
-            "shifted frame events",
-            self.scripts
-                .iter()
-                .flat_map(|script| {
-                    script.frame_event_shifts.iter().map(move |shift| {
-                        format!("{}: {} ({} -> {})", shift.class, shift.method, shift.old_frame, shift.new_frame)
-                    })
-                })
-                .collect(),
-        );
-        SemanticSummary { groups }
+        groups.into_values().collect()
     }
+
+    /// One bucket per script verdict group, ranked so representative entries prefer
+    /// frame/button scripts, then initializers, then static members.
+    fn script_slots(&self) -> [Vec<(u8, String)>; ScriptSlot::COUNT] {
+        let mut slots: [Vec<(u8, String)>; ScriptSlot::COUNT] = Default::default();
+        for script in &self.scripts {
+            match &script.change {
+                ScriptChange::Added { .. } => {
+                    slots[ScriptSlot::AddedScript as usize].push((0, script.key.clone()));
+                }
+                ScriptChange::Removed { .. } => {
+                    slots[ScriptSlot::RemovedScript as usize].push((0, script.key.clone()));
+                }
+                ScriptChange::Modified { structure, units, .. }
+                | ScriptChange::Renamed { structure, units, .. } => {
+                    for unit in units {
+                        // Metadata-only means exactly that: a signature change is a method
+                        // change even when the body is untouched.
+                        let (slot, rank) = match unit.verdict {
+                            SemanticVerdict::Added => {
+                                (ScriptSlot::AddedMethod, method_rank(script.language, &unit.name))
+                            }
+                            SemanticVerdict::Removed => {
+                                (ScriptSlot::RemovedMethod, method_rank(script.language, &unit.name))
+                            }
+                            SemanticVerdict::Changed { signature: false, metadata: true, body: false } => {
+                                (ScriptSlot::MetadataOnly, 0)
+                            }
+                            SemanticVerdict::Changed { .. } => (ScriptSlot::ChangedMethod, 0),
+                            SemanticVerdict::NonSemantic => (ScriptSlot::NonSemantic, 0),
+                        };
+                        slots[slot as usize].push((rank, format!("{} {}", script.key, unit.name)));
+                    }
+                    // Non-semantic structure drift is folded, so it leaves no unit: its fields
+                    // are listed per script in the non-semantic group instead.
+                    for name in structure
+                        .iter()
+                        .filter_map(|f| f.field.strip_suffix(NON_SEMANTIC_FIELD_SUFFIX))
+                    {
+                        slots[ScriptSlot::NonSemantic as usize]
+                            .push((0, format!("{} {name}", script.key)));
+                    }
+                }
+            }
+        }
+        slots
+    }
+
+    /// One entry per moved frame-event registration, keyed by class and handler.
+    fn frame_shift_entries(&self) -> Vec<String> {
+        self.scripts
+            .iter()
+            .flat_map(|script| {
+                script.frame_event_shifts.iter().map(move |shift| {
+                    format!("{}: {} ({} -> {})", shift.class, shift.method, shift.old_frame, shift.new_frame)
+                })
+            })
+            .collect()
+    }
+}
+
+/// Appends one summary group unless it is empty, truncating the representative entries to
+/// `limit` (`0` keeps them all).
+fn push_group(groups: &mut Vec<SemanticGroup>, label: &str, mut entries: Vec<String>, limit: usize) {
+    if entries.is_empty() {
+        return;
+    }
+    let total = entries.len();
+    if limit != 0 {
+        entries.truncate(limit);
+    }
+    groups.push(SemanticGroup { label: label.to_owned(), total, entries });
 }
 
 /// Deterministic plain-text unified `+ / -` formatter (default summary limit).
@@ -412,7 +404,7 @@ pub fn write_json_with_limit(report: &DiffReport, out: &mut dyn Write, summary_l
 }
 
 /// Complete, deterministic, serializable diff result shared by CLI and GUI callers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct DiffReport {
     pub summary: DiffSummary,
     pub header: Vec<FieldChange>,
@@ -438,6 +430,35 @@ pub struct DiffReport {
 }
 
 impl DiffReport {
+    /// An empty report recording the phase and hunk policy of this run.
+    fn new(opts: &DiffOptions) -> Self {
+        Self {
+            mode: if opts.strict && opts.script_mode == ScriptMode::Pcode {
+                ReportMode::Pcode
+            } else {
+                ReportMode::Semantic
+            },
+            include_hunks: opts.include_hunks,
+            ..Self::default()
+        }
+    }
+
+    /// Canonical section order, so text/JSON output is deterministic regardless of the
+    /// comparison order or parallelism that produced the entries.
+    fn sort(&mut self) {
+        self.header.sort_by(|a, b| a.field.cmp(&b.field));
+        self.swf.sort_by(|a, b| a.field.cmp(&b.field));
+        self.bindings
+            .sort_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
+        self.abc.sort_by(|a, b| a.location.cmp(&b.location));
+        self.assets
+            .sort_by(|a, b| (a.kind, &a.key).cmp(&(b.kind, &b.key)));
+        self.scripts
+            .sort_by(|a, b| (&a.key, a.language as u8).cmp(&(&b.key, b.language as u8)));
+        self.warnings.sort();
+        self.warnings.dedup();
+    }
+
     pub fn has_differences(&self) -> bool {
         !self.header.is_empty()
             || !self.swf.is_empty()
@@ -464,7 +485,7 @@ pub struct DiffSummary {
     pub removed: usize,
     pub modified: usize,
     pub renamed: usize,
-    pub cosmetic_suppressed: usize,
+    pub non_semantic_suppressed: usize,
     pub fallback_to_pcode: usize,
 }
 
@@ -598,7 +619,7 @@ pub enum AssetChange {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         image: Option<ImageDiff>,
     },
-    /// Byte-identical asset whose character_id shifted (emitted only when `show_cosmetic` is true).
+    /// Byte-identical asset whose character_id shifted (emitted only when `show_non_semantic` is true).
     IdShifted { old_id: u16, new_id: u16, hash: String },
 }
 
@@ -705,8 +726,8 @@ pub enum SemanticVerdict {
         metadata: bool,
         body: bool,
     },
-    /// Alpha-equivalent on normalized AST; only emitted when `show_cosmetic` is true.
-    CosmeticOnly,
+    /// Alpha-equivalent on normalized AST; only emitted when `show_non_semantic` is true.
+    NonSemantic,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

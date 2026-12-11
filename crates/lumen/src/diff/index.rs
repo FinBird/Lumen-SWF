@@ -4,7 +4,7 @@
 //! SymbolClass fallback) when available, otherwise by `(Kind, character_id)`. Unnamed assets
 //! whose character id moved across versions are additionally paired by their
 //! character-id-stripped payload hash, so a pure id renumbering is reported as `IdShifted`
-//! (and only when `show_cosmetic` is set).
+//! (and only when `show_non_semantic` is set).
 //!
 //! Script tags are handled by `script.rs`. Container timelines (sprites, buttons, the root
 //! frame timeline) are hashed from their display/frame/audio placement records only: nested
@@ -33,10 +33,10 @@ use crate::Swf;
 use crate::types::Matrix;
 
 use self::hash::*;
-use super::util::{diff_field_maps, finalize_hex, update_framed};
+use super::util::{diff_field_maps, finalize_hex, matches_filter, update_framed};
 use self::pair::*;
 use super::{
-    includes, matches_filter, AssetChange, AssetDiff, DiffKind, DiffOptions, DiffReport,
+    includes, AssetChange, AssetDiff, DiffKind, DiffOptions, DiffReport,
 };
 
 /// Appends header and asset changes, then updates the summary and warnings.
@@ -678,7 +678,7 @@ mod tests {
             (report.header[0].old.as_str(), report.header[0].new.as_str()),
             ("24", "30")
         );
-        assert_eq!(report.summary.cosmetic_suppressed, 1);
+        assert_eq!(report.summary.non_semantic_suppressed, 1);
         assert_eq!(report.assets.len(), 1, "{report:#?}");
         assert_eq!(report.assets[0].key, "payload");
         assert!(matches!(
@@ -692,7 +692,7 @@ mod tests {
 
         let opts = DiffOptions {
             kinds: [DiffKind::Export(Kind::BinaryData)].into(),
-            show_cosmetic: true,
+            show_non_semantic: true,
             ..Default::default()
         };
         let shown = run(&old, &new, &opts);
@@ -887,13 +887,13 @@ mod tests {
 
         let report = run(&old, &new, &DiffOptions::default());
         assert!(report.assets.is_empty(), "{report:#?}");
-        assert_eq!(report.summary.cosmetic_suppressed, 3);
+        assert_eq!(report.summary.non_semantic_suppressed, 3);
 
         let shown = run(
             &old,
             &new,
             &DiffOptions {
-                show_cosmetic: true,
+                show_non_semantic: true,
                 ..Default::default()
             },
         );

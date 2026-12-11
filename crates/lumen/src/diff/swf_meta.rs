@@ -10,9 +10,9 @@ use crate::types::Rgba;
 use crate::Swf;
 
 use super::index::{CanonicalId, IdMap, Side};
-use super::util::{diff_field_maps, finalize_hex, hash_hex, hex_bytes};
+use super::util::{diff_field_maps, finalize_hex, hash_hex, hex_bytes, matches_filter};
 use super::{
-    matches_filter, AbcMetaChange, AbcMetaDiff, BindingChange, BindingDiff, BindingKind,
+    AbcMetaChange, AbcMetaDiff, BindingChange, BindingDiff, BindingKind,
     DiffOptions, DiffReport, FieldChange,
 };
 
@@ -358,7 +358,7 @@ pub(super) fn diff_bindings(
 ///
 /// A target is matched first by exact raw id and then by the canonical asset identity the
 /// pairing resolved: an id that moved with a renumbered asset must not read as a binding
-/// edit, and the raw-id-only change is reported solely under `--show-cosmetic`. Whatever is
+/// edit, and the raw-id-only change is reported solely under ``show_non_semantic``. Whatever is
 /// left pairs by position before one-sided additions and removals are reported.
 fn diff_binding_targets(
     report: &mut DiffReport,
@@ -385,7 +385,7 @@ fn diff_binding_targets(
         match matched {
             Some(position) => {
                 let new_target = new_targets.remove(position).expect("matched target");
-                if old_target.raw != new_target.raw && opts.show_cosmetic {
+                if old_target.raw != new_target.raw && opts.show_non_semantic {
                     record_binding(
                         report,
                         kind,
@@ -1076,7 +1076,7 @@ mod tests {
     }
 
     #[test]
-    fn bindings_diff_suppresses_cosmetic_id_shift_and_tracks_docclass() {
+    fn bindings_diff_suppresses_non_semantic_id_shift_and_tracks_docclass() {
         let old = make_swf(vec![
             binary(7, b"same"),
             symbol_class(&[(0, "OldMain"), (7, "assets.Item")]),
@@ -1097,13 +1097,13 @@ mod tests {
         assert!(report.bindings.iter().any(|b| b.kind == BindingKind::DocumentClass && b.name == "NewMain" && matches!(b.change, BindingChange::Added { .. })));
         assert_eq!((report.summary.added, report.summary.removed, report.summary.modified), (1, 1, 0));
 
-        // With show_cosmetic, the 7 -> 8 shift surfaces on both SymbolClass and ExportAsset.
+        // With show_non_semantic, the 7 -> 8 shift surfaces on both SymbolClass and ExportAsset.
         let shown = diff_swfs(
             &old,
             &new,
             &DiffOptions {
                 kinds: [DiffKind::Bindings].into(),
-                show_cosmetic: true,
+                show_non_semantic: true,
                 ..Default::default()
             },
         )

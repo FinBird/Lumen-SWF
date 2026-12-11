@@ -246,7 +246,7 @@ pub(super) fn pair_assets<'a>(
         .map(|outcome| {
             let suppressed_unnamed_shift = match &outcome {
                 Outcome::Pair(a, b) => {
-                    !opts.show_cosmetic
+                    !opts.show_non_semantic
                         && a.name.is_none()
                         && b.name.is_none()
                         && a.id != b.id
@@ -349,7 +349,7 @@ pub(super) fn pair_named<'a>(
     old_left.extend(old_it);
     new_mid.extend(new_it);
 
-    // Then byte-identical payloads whose id moved: a cosmetic id shift.
+    // Then byte-identical payloads whose id moved: a non-semantic id shift.
     let mut new_by_hash: BTreeMap<String, VecDeque<usize>> = BTreeMap::new();
     let mut new_slots: Vec<Option<AssetEntry<'a>>> = Vec::with_capacity(new_mid.len());
     for (idx, entry) in new_mid.into_iter().enumerate() {
@@ -684,7 +684,7 @@ pub(super) fn record_id_shifted(
     opts: &DiffOptions,
     report: &mut DiffReport,
 ) {
-    if opts.show_cosmetic {
+    if opts.show_non_semantic {
         report.assets.push(AssetDiff {
             kind,
             key,
@@ -696,7 +696,7 @@ pub(super) fn record_id_shifted(
         });
         report.summary.modified += 1;
     } else {
-        report.summary.cosmetic_suppressed += 1;
+        report.summary.non_semantic_suppressed += 1;
     }
 }
 

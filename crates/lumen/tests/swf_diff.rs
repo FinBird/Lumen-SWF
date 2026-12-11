@@ -57,7 +57,7 @@ fn compares_header_and_aligns_binary_assets_by_name_and_content() {
         "{:?}",
         report.header
     );
-    assert_eq!(report.summary.cosmetic_suppressed, 1);
+    assert_eq!(report.summary.non_semantic_suppressed, 1);
     assert_eq!(report.assets.len(), 1);
     assert_eq!(report.assets[0].key, "payload");
     assert!(matches!(
@@ -70,7 +70,7 @@ fn compares_header_and_aligns_binary_assets_by_name_and_content() {
     ));
     let opts = DiffOptions {
         kinds: [DiffKind::Export(Kind::BinaryData)].into(),
-        show_cosmetic: true,
+        show_non_semantic: true,
         ..Default::default()
     };
     let shown = diff_swfs(&old, &new, &opts).unwrap();
@@ -171,24 +171,24 @@ fn skips_relocated_method_indices_and_normalizes_registers_and_offsets() {
     let opts = scripts();
     let same = diff_swfs(&old, &reordered, &opts).unwrap();
     assert!(!same.has_differences(), "{same:#?}");
-    assert_eq!(same.summary.cosmetic_suppressed, 0);
+    assert_eq!(same.summary.non_semantic_suppressed, 0);
 
     let new_code = [0x02, 0x24, 7, 0xd6, 0x10, 1, 0, 0, 0x02, 0xd2, 0x48];
     let new = as3("Test", &new_code, true);
     let hidden = diff_swfs(&old, &new, &opts).unwrap();
     assert!(!hidden.has_differences(), "{hidden:#?}");
-    assert_eq!(hidden.summary.cosmetic_suppressed, 1);
+    assert_eq!(hidden.summary.non_semantic_suppressed, 1);
 
     let shown = diff_swfs(
         &old,
         &new,
         &DiffOptions {
-            show_cosmetic: true,
+            show_non_semantic: true,
             ..opts.clone()
         },
     )
     .unwrap();
-    assert_eq!(only_unit(&shown).verdict, SemanticVerdict::CosmeticOnly);
+    assert_eq!(only_unit(&shown).verdict, SemanticVerdict::NonSemantic);
     assert!(only_unit(&shown).views.iter().any(|view| !view.hunks.is_empty()));
     let strict = diff_swfs(
         &old,
@@ -320,7 +320,7 @@ fn avm1_compares_all_reachable_pools_at_a_branch_merge() {
     };
     let old = movie("alpha");
     let new = movie("bravo");
-    for opts in [scripts(), DiffOptions { semantic_strict: true, ..scripts() }, DiffOptions { strict: true, show_cosmetic: true, ..scripts() }] {
+    for opts in [scripts(), DiffOptions { semantic_strict: true, ..scripts() }, DiffOptions { strict: true, show_non_semantic: true, ..scripts() }] {
         let opts = DiffOptions { script_mode: ScriptMode::Pcode, ..opts };
         let report = diff_swfs(&old, &new, &opts).unwrap();
         let unit = only_unit(&report);
@@ -573,7 +573,7 @@ fn as3_with_exceptions(class: &str, body: &[u8], exceptions: Vec<Exception>) -> 
 }
 
 /// Changing a catch handler's type, variable, bounds, or target is a body change, not a
-/// cosmetic one: the exception table is part of the method's semantics.
+/// non-semantic one: the exception table is part of the method's semantics.
 #[test]
 fn exception_table_edits_are_semantic_changes() {
     use lumen::abc::pool as p;
@@ -677,7 +677,7 @@ fn exception_table_edits_are_semantic_changes() {
 
 /// Two bodies whose only difference is where the shared catch target lands (an inserted
 /// erased `nop` before the handler) normalize to the same text: the catch row's target label
-/// follows the handler, not the raw offset, so the pair reads as a suppressed cosmetic
+/// follows the handler, not the raw offset, so the pair reads as a suppressed non-semantic
 /// difference at most — the inserted nop never surfaces as an exception-table change.
 #[test]
 fn exception_catch_target_label_follows_handler_across_inserted_nops() {
@@ -709,12 +709,12 @@ fn exception_catch_target_label_follows_handler_across_inserted_nops() {
     let report = diff_swfs(&old, &new, &opts).unwrap();
     // The catch row must name the same label on both sides (the handler's normalized
     // position), so the inserted nop does not surface as an exception-table change: the
-    // whole pair normalizes equal and only the suppressed-cosmetic counter moves.
+    // whole pair normalizes equal and only the suppressed-non-semantic counter moves.
     assert!(
         !report.has_differences(),
         "the moved handler surfaced as a difference: {report:#?}"
     );
-    assert_eq!(report.summary.cosmetic_suppressed, 1, "{report:#?}");
+    assert_eq!(report.summary.non_semantic_suppressed, 1, "{report:#?}");
 }
 
 // ---------------------------------------------------------------------------

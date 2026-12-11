@@ -17,7 +17,8 @@ pub(in crate::diff) use super::frame_scan::{FrameClassEvents, FrameEvents, Frame
 pub(in crate::diff) use super::incomplete::record_incomplete_scripts;
 use crate::diff::align::{self, Pair, ScriptFingerprint};
 use crate::diff::pcode_norm::{as3_body_fingerprint, effective_slots, AbcFastPools, CanonEncoder};
-use crate::diff::{matches_filter, DiffOptions};
+use crate::diff::util::matches_filter;
+use crate::diff::DiffOptions;
 
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

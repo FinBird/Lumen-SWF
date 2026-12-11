@@ -48,7 +48,7 @@ pub(in crate::diff) fn as2_index(
     side: Side,
     id_map: &IdMap,
     deobfuscate: bool,
-    show_cosmetic: bool,
+    show_non_semantic: bool,
 ) -> BTreeMap<As2Key, As2Entry> {
     use crate::tags::code::*;
 
@@ -58,7 +58,7 @@ pub(in crate::diff) fn as2_index(
         if let Some(exported) = names.export.get(&id).filter(|s| !s.is_empty()) {
             return exported.clone();
         }
-        if !show_cosmetic && id != 0 {
+        if !show_non_semantic && id != 0 {
             if let Some(CanonicalId(cid)) = id_map.get(side, id) {
                 return format!("{fallback}_canon_{cid}");
             }

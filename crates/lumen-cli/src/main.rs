@@ -929,7 +929,7 @@ fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
         deobfuscate,
         strict: args.pcode,
         semantic_strict: args.pcode,
-        show_cosmetic: false,
+        show_non_semantic: false,
         rename_threshold_bps: (args.rename_threshold * 100.0).round() as u16,
         filter: args.filter,
         context_lines: args.context,

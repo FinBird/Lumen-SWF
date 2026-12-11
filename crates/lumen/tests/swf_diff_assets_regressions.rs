@@ -147,7 +147,7 @@ fn asset<'a>(report: &'a lumen::diff::DiffReport, key: &str) -> Option<&'a lumen
 fn assets_only(kinds: &[DiffKind]) -> DiffOptions {
     DiffOptions {
         kinds: kinds.iter().copied().collect(),
-        show_cosmetic: true,
+        show_non_semantic: true,
         ..Default::default()
     }
 }
@@ -210,7 +210,7 @@ fn font_name_edit_is_a_font_asset_change() {
 
 /// The companion payload is part of the identity hash: a font whose name changed cannot be
 /// reported as byte-identical, and a font whose id moved together with its companion tag stays
-/// an `IdShifted` cosmetic pair (same stripped payload on both sides).
+/// an `IdShifted` non-semantic pair (same stripped payload on both sides).
 #[test]
 fn companion_and_id_shift_together_stay_id_shifted() {
     // Font id 3 -> 9, everything else (glyph payload + companion) byte-identical.
@@ -246,16 +246,16 @@ fn companion_and_id_shift_together_stay_id_shifted() {
                 ..
             }
         ),
-        "same stripped payload with companions: still cosmetic: {report:#?}"
+        "same stripped payload with companions: still non-semantic: {report:#?}"
     );
-    // Without show_cosmetic the shift is suppressed, not misreported as Modified.
+    // Without show_non_semantic the shift is suppressed, not misreported as Modified.
     let plain = DiffOptions {
         kinds: [DiffKind::Export(Kind::BinaryData)].into(),
         ..Default::default()
     };
     let report = diff_swfs(&old, &new, &plain).unwrap();
     assert!(report.assets.is_empty(), "{report:#?}");
-    assert_eq!(report.summary.cosmetic_suppressed, 1, "{report:#?}");
+    assert_eq!(report.summary.non_semantic_suppressed, 1, "{report:#?}");
 }
 
 /// A companion tag whose character is not in the compared set (or absent) becomes a warning,
@@ -354,7 +354,7 @@ fn scaling_grid_follows_sprite_id_shift() {
                 ..
             }
         )),
-        "the sprite with its scaling grid shifts as one cosmetic pair: {report:#?}"
+        "the sprite with its scaling grid shifts as one non-semantic pair: {report:#?}"
     );
     assert!(report.warnings.is_empty(), "{report:#?}");
 }
@@ -399,7 +399,7 @@ fn synchronized_renumbering_keeps_the_frame_timeline_clean() {
         !report.assets.iter().any(|a| a.kind == Kind::Frames),
         "a synchronized renumbering is not a timeline change: {report:#?}"
     );
-    // With show_cosmetic the same run surfaces the renumbering as IdShifted pairs.
+    // With show_non_semantic the same run surfaces the renumbering as IdShifted pairs.
     let report = diff_swfs(
         &old,
         &new,
@@ -629,7 +629,7 @@ fn renumbered_sprite_and_child_keep_timelines_equal() {
     };
     let report = diff_swfs(&old, &new, &opts).unwrap();
     assert!(!report.has_differences(), "{report:#?}");
-    assert_eq!(report.summary.cosmetic_suppressed, 1);
+    assert_eq!(report.summary.non_semantic_suppressed, 1);
 }
 
 #[test]
@@ -652,7 +652,7 @@ fn edited_renumbered_sprite_keeps_its_symbol_name() {
             ..
         }
     ));
-    assert_eq!(report.summary.cosmetic_suppressed, 0);
+    assert_eq!(report.summary.non_semantic_suppressed, 0);
 
     let same_ids = named_sprite_swf(5, 7, 2);
     let same_ids_report = diff_swfs(&old, &same_ids, &opts).unwrap();
@@ -1034,7 +1034,7 @@ fn composite_asset_child_id_shifts_are_suppressed_by_id_map() {
         !report.has_differences(),
         "child id shifts inside DefineShape/DefineText/DefineButton2 must be suppressed: {report:#?}"
     );
-    assert_eq!(report.summary.cosmetic_suppressed, 3, "{report:#?}");
+    assert_eq!(report.summary.non_semantic_suppressed, 3, "{report:#?}");
 }
 
 #[test]
@@ -1118,12 +1118,12 @@ fn nested_unnamed_sprite_chains_pair_without_false_changes() {
         !report.has_differences(),
         "a synchronized renumbering of a nested sprite chain is silent by default: {report:#?}"
     );
-    // With show_cosmetic the renumbering surfaces as IdShifted entries only.
+    // With show_non_semantic the renumbering surfaces as IdShifted entries only.
     let opts = assets_only(&[DiffKind::Export(Kind::Frames), DiffKind::Export(Kind::Sprites)]);
     let report = diff_swfs(&old, &new, &opts).unwrap();
     assert!(
         report.assets.iter().all(|a| matches!(a.change, AssetChange::IdShifted { .. })),
-        "only cosmetic shifts, no real changes: {report:#?}"
+        "only non-semantic shifts, no real changes: {report:#?}"
     );
     assert_eq!(report.assets.len(), 2, "{report:#?}");
     assert!(!report.assets.iter().any(|a| a.kind == Kind::Frames), "{report:#?}");
@@ -1151,7 +1151,7 @@ fn nested_unnamed_sprite_chains_pair_without_false_changes() {
     base_tags.push(export_name(2, "leaf"));
     let old = swf(10, base_tags);
     let new = edited(30, b"edited leaf");
-    // Without cosmetic detail the renumbered enclosing sprites are suppressed and the only
+    // Without non-semantic detail the renumbered enclosing sprites are suppressed and the only
     // visible asset change is the edited leaf; the nested timelines stay clean.
     let plain = DiffOptions {
         kinds: [
@@ -1174,7 +1174,7 @@ fn nested_unnamed_sprite_chains_pair_without_false_changes() {
         !report.assets.iter().any(|a| a.kind == Kind::Frames),
         "the nested timelines must stay clean: {report:#?}"
     );
-    // With cosmetic detail the sprites surface as IdShifted only — never as Modified.
+    // With non-semantic detail the sprites surface as IdShifted only — never as Modified.
     let opts = assets_only(&[
         DiffKind::Export(Kind::Frames),
         DiffKind::Export(Kind::Sprites),
@@ -1184,7 +1184,7 @@ fn nested_unnamed_sprite_chains_pair_without_false_changes() {
     for sprite in report.assets.iter().filter(|a| a.kind == Kind::Sprites) {
         assert!(
             matches!(sprite.change, AssetChange::IdShifted { .. }),
-            "a renumbered sprite with an unchanged timeline is cosmetic: {report:#?}"
+            "a renumbered sprite with an unchanged timeline is non-semantic: {report:#?}"
         );
     }
 }
@@ -1253,7 +1253,7 @@ fn same_id_removal_and_addition_changes_every_composite_reference() {
 }
 
 #[test]
-fn define_button_sound_follows_renumbered_sound_and_stays_a_cosmetic_shift() {
+fn define_button_sound_follows_renumbered_sound_and_stays_a_non_semantic_shift() {
     let make = |b: u16, s1: u16, s2: u16, sh: u16| {
         swf(10, vec![
             solid_shape(sh),
@@ -1274,10 +1274,10 @@ fn define_button_sound_follows_renumbered_sound_and_stays_a_cosmetic_shift() {
     assert!(matches!(noisy.change, AssetChange::IdShifted { old_id: 5, new_id: 15, .. }), "{report:#?}");
     assert_eq!(report.assets.len(), 3, "{report:#?}");
     assert!(report.assets.iter().all(|a| matches!(a.change, AssetChange::IdShifted { .. })), "{report:#?}");
-    let plain = DiffOptions { show_cosmetic: false, ..opts };
+    let plain = DiffOptions { show_non_semantic: false, ..opts };
     let report = diff_swfs(&old, &new, &plain).unwrap();
     assert!(report.assets.is_empty(), "{report:#?}");
-    assert_eq!(report.summary.cosmetic_suppressed, 3, "{report:#?}");
+    assert_eq!(report.summary.non_semantic_suppressed, 3, "{report:#?}");
 }
 
 #[test]
@@ -1311,7 +1311,7 @@ fn self_comparison_of_composite_and_dangling_references_reports_nothing() {
     for opts in [
         DiffOptions::default(),
         DiffOptions {
-            show_cosmetic: true,
+            show_non_semantic: true,
             ..Default::default()
         },
     ] {
@@ -1320,7 +1320,7 @@ fn self_comparison_of_composite_and_dangling_references_reports_nothing() {
             !report.has_differences(),
             "self-comparison with dangling and composite references must be silent: {report:#?}"
         );
-        assert_eq!(report.summary.cosmetic_suppressed, 0, "{report:#?}");
+        assert_eq!(report.summary.non_semantic_suppressed, 0, "{report:#?}");
         assert!(report.warnings.is_empty(), "{report:#?}");
     }
 }

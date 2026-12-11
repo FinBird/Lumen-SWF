@@ -107,7 +107,7 @@ pub(super) fn diff_lines(old: &[String], new: &[String], context_lines: usize, h
 
 /// Like [`diff_lines`], but pairs lines on separate comparison keys. The emitted text always
 /// comes from `old`/`new`; only the equality test that drives Myers sees the keys, so a
-/// cosmetic rewrite (`this.x` vs `x`, `x = x - 1;` vs `--x;`) lines up as context instead of
+/// non-semantic rewrite (`this.x` vs `x`, `x = x - 1;` vs `--x;`) lines up as context instead of
 /// a `- / +` pair. Callers must pass exactly one key per line; equal context renders the new
 /// side's spelling.
 pub(super) fn diff_lines_by_key(
