@@ -22,251 +22,311 @@ pub(super) fn diff_swf_meta(
     _opts: &DiffOptions,
     report: &mut DiffReport,
 ) {
-    let old_fields = collect_swf_meta_fields(old);
-    let new_fields = collect_swf_meta_fields(new);
-    let keys: BTreeSet<&String> = old_fields.keys().chain(new_fields.keys()).collect();
-    for key in keys {
-        let old_val = old_fields.get(key).cloned().unwrap_or_default();
-        let new_val = new_fields.get(key).cloned().unwrap_or_default();
-        if old_val != new_val {
-            report.swf.push(FieldChange {
-                field: key.clone(),
-                old: old_val,
-                new: new_val,
-            });
-            report.summary.modified += 1;
-        }
+    let changes = diff_field_maps(&collect_swf_meta_fields(old), &collect_swf_meta_fields(new));
+    // One `FieldChange` per changed field; mirror that in the summary.
+    report.summary.modified += changes.len();
+    report.swf.extend(changes);
+}
+
+/// One side's SWF metadata control tags, flattened into string fields.
+///
+/// The tags are independent records, so a repeated tag of the same code is distinguished by
+/// a `base #N` prefix and an unparsable body becomes a `<truncated:hex>` placeholder instead
+/// of silently disappearing. Keeping that policy in one place is what lets each tag parser
+/// below stay a plain read-and-record function.
+struct TagFields {
+    fields: BTreeMap<String, String>,
+    counts: BTreeMap<&'static str, usize>,
+}
+
+impl TagFields {
+    fn new() -> Self {
+        Self { fields: BTreeMap::new(), counts: BTreeMap::new() }
+    }
+
+    fn next_prefix(&mut self, base: &'static str) -> String {
+        let seen = self.counts.entry(base).or_insert(0);
+        *seen += 1;
+        if *seen == 1 { base.to_string() } else { format!("{base} #{seen}") }
+    }
+
+    fn set(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        self.fields.insert(key.into(), value.into());
+    }
+
+    fn set_truncated(&mut self, key: impl Into<String>, body: &[u8]) {
+        self.set(key, format!("<truncated:{}>", hex_bytes(body)));
     }
 }
 
 fn collect_swf_meta_fields(swf: &Swf) -> BTreeMap<String, String> {
-    let mut fields = BTreeMap::new();
-    let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-
-    let mut next_prefix = |base: &'static str| -> String {
-        let n = counts.entry(base).or_insert(0);
-        *n += 1;
-        if *n == 1 {
-            base.to_string()
-        } else {
-            format!("{base} #{}", *n)
-        }
-    };
-
+    let mut out = TagFields::new();
     for tag in &swf.timeline.tags {
         let mut r = Reader::new(&tag.body);
         match tag.code {
-            code::FILE_ATTRIBUTES => {
-                let prefix = next_prefix("file_attributes");
-                if let Ok(v) = r.u32() {
-                    fields.insert(format!("{prefix}.use_direct_blit"), (v & 0x40 != 0).to_string());
-                    fields.insert(format!("{prefix}.use_gpu"), (v & 0x20 != 0).to_string());
-                    fields.insert(format!("{prefix}.has_metadata"), (v & 0x10 != 0).to_string());
-                    fields.insert(format!("{prefix}.actionscript3"), (v & 0x08 != 0).to_string());
-                    fields.insert(
-                        format!("{prefix}.no_cross_domain_cache"),
-                        (v & 0x04 != 0).to_string(),
-                    );
-                    fields.insert(format!("{prefix}.use_network"), (v & 0x01 != 0).to_string());
-                    if v & 0x02 != 0 {
-                        fields.insert(format!("{prefix}.swf_relative_urls"), "true".to_string());
-                    }
-                    let extra = v & !0x7f;
-                    if extra != 0 {
-                        fields.insert(format!("{prefix}.extra_flags"), format!("0x{extra:08x}"));
-                    }
-                } else {
-                    fields.insert(prefix, format!("<truncated:{}>", hex_bytes(&tag.body)));
-                }
-            }
-            code::SCRIPT_LIMITS => {
-                let prefix = next_prefix("script_limits");
-                if let (Ok(max_rec), Ok(timeout)) = (r.u16(), r.u16()) {
-                    fields.insert(format!("{prefix}.max_recursion_depth"), max_rec.to_string());
-                    fields.insert(format!("{prefix}.script_timeout_seconds"), timeout.to_string());
-                } else {
-                    fields.insert(prefix, format!("<truncated:{}>", hex_bytes(&tag.body)));
-                }
-            }
-            code::METADATA => {
-                let key = next_prefix("metadata");
-                let xml = r.string().unwrap_or_default().replace("\r\n", "\n");
-                fields.insert(key, xml);
-            }
-            code::SET_BACKGROUND_COLOR => {
-                let key = next_prefix("background_color");
-                match Rgba::read_rgb(&mut r) {
-                    Ok(color) => {
-                        fields.insert(key, color.hex());
-                    }
-                    Err(_) => {
-                        fields.insert(key, format!("<truncated:{}>", hex_bytes(&tag.body)));
-                    }
-                }
-            }
-            code::PROTECT => {
-                let key = next_prefix("protect");
-                let value = if r.is_empty() {
-                    "present".to_string()
-                } else {
-                    let hash = r.string().unwrap_or_default();
-                    if hash.is_empty() {
-                        "present".to_string()
-                    } else {
-                        format!("protected ({hash})")
-                    }
-                };
-                fields.insert(key, value);
-            }
-            code::ENABLE_DEBUGGER => {
-                let key = next_prefix("enable_debugger");
-                let value = if r.is_empty() {
-                    "enabled".to_string()
-                } else {
-                    let hash = r.string().unwrap_or_default();
-                    if hash.is_empty() {
-                        "enabled".to_string()
-                    } else {
-                        format!("enabled ({hash})")
-                    }
-                };
-                fields.insert(key, value);
-            }
-            code::ENABLE_DEBUGGER2 => {
-                let key = next_prefix("enable_debugger2");
-                let value = if r.skip(2).is_ok() {
-                    let hash = r.string().unwrap_or_default();
-                    if hash.is_empty() {
-                        "enabled".to_string()
-                    } else {
-                        format!("enabled ({hash})")
-                    }
-                } else {
-                    format!("<truncated:{}>", hex_bytes(&tag.body))
-                };
-                fields.insert(key, value);
-            }
-            code::ENABLE_TELEMETRY => {
-                let key = next_prefix("enable_telemetry");
-                let value = if r.skip(2).is_ok() {
-                    if r.remaining() >= 32 {
-                        format!("protected ({})", hex_bytes(r.rest()))
-                    } else if r.remaining() > 0 {
-                        format!("<truncated:{}>", hex_bytes(r.rest()))
-                    } else {
-                        "enabled".to_string()
-                    }
-                } else {
-                    format!("<truncated:{}>", hex_bytes(&tag.body))
-                };
-                fields.insert(key, value);
-            }
-            code::PRODUCT_INFO => {
-                let prefix = next_prefix("product_info");
-                let parsed = (|| -> crate::Result<(u32, u32, u8, u8, u64, u64)> {
-                    let product_id = r.u32()?;
-                    let edition = r.u32()?;
-                    let major = r.u8()?;
-                    let minor = r.u8()?;
-                    let build = u64::from(r.u32()?) | (u64::from(r.u32()?) << 32);
-                    let date = u64::from(r.u32()?) | (u64::from(r.u32()?) << 32);
-                    Ok((product_id, edition, major, minor, build, date))
-                })();
-                match parsed {
-                    Ok((product_id, edition, major, minor, build, date)) => {
-                        fields.insert(format!("{prefix}.product_id"), product_id.to_string());
-                        fields.insert(format!("{prefix}.edition"), edition.to_string());
-                        fields.insert(format!("{prefix}.version"), format!("{major}.{minor}"));
-                        fields.insert(format!("{prefix}.build"), build.to_string());
-                        fields.insert(format!("{prefix}.compile_date"), date.to_string());
-                    }
-                    Err(_) => {
-                        fields.insert(prefix, format!("<truncated:{}>", hex_bytes(&tag.body)));
-                    }
-                }
-            }
-            code::DEBUG_ID => {
-                let key = next_prefix("debug_id");
-                fields.insert(key, hex_bytes(&tag.body));
-            }
-            code::IMPORT_ASSETS | code::IMPORT_ASSETS2 => {
-                let prefix = next_prefix("import_assets");
-                let parsed = (|| -> crate::Result<(String, Vec<String>)> {
-                    let url = r.string()?;
-                    if tag.code == code::IMPORT_ASSETS2 {
-                        r.skip(2)?;
-                    }
-                    let count = r.u16()?;
-                    let mut symbols = Vec::new();
-                    for _ in 0..count {
-                        if r.is_empty() {
-                            break;
-                        }
-                        let Ok(_) = r.u16() else { break };
-                        let Ok(name) = r.string() else { break };
-                        symbols.push(name);
-                    }
-                    symbols.sort();
-                    Ok((url, symbols))
-                })();
-                match parsed {
-                    Ok((url, symbols)) => {
-                        fields.insert(format!("{prefix}.url"), url);
-                        fields.insert(format!("{prefix}.symbols"), symbols.join(", "));
-                    }
-                    Err(_) => {
-                        fields.insert(prefix, format!("<truncated:{}>", hex_bytes(&tag.body)));
-                    }
-                }
-            }
-            code::DEFINE_SCENE_AND_FRAME_LABEL_DATA => {
-                let prefix = next_prefix("scene_frame_labels");
-                let parsed = (|| -> crate::Result<(Vec<String>, Vec<String>)> {
-                    let scene_count = r.encoded_u32()?;
-                    let mut scenes = Vec::new();
-                    for _ in 0..scene_count {
-                        if r.is_empty() {
-                            break;
-                        }
-                        let Ok(offset) = r.encoded_u32() else { break };
-                        let Ok(name) = r.string() else { break };
-                        scenes.push(format!("frame {}: {name}", u64::from(offset) + 1));
-                    }
-                    let label_count = r.encoded_u32()?;
-                    let mut labels = Vec::new();
-                    for _ in 0..label_count {
-                        if r.is_empty() {
-                            break;
-                        }
-                        let Ok(frame) = r.encoded_u32() else { break };
-                        let Ok(name) = r.string() else { break };
-                        labels.push(format!("frame {}: {name}", u64::from(frame) + 1));
-                    }
-                    Ok((scenes, labels))
-                })();
-                match parsed {
-                    Ok((scenes, labels)) => {
-                        if !scenes.is_empty() {
-                            fields.insert(format!("{prefix}.scenes"), scenes.join("; "));
-                        }
-                        if !labels.is_empty() {
-                            fields.insert(format!("{prefix}.frame_labels"), labels.join("; "));
-                        }
-                    }
-                    Err(_) => {
-                        fields.insert(prefix, format!("<truncated:{}>", hex_bytes(&tag.body)));
-                    }
-                }
-            }
+            code::FILE_ATTRIBUTES => parse_file_attributes(&mut out, &mut r, tag),
+            code::SCRIPT_LIMITS => parse_script_limits(&mut out, &mut r, tag),
+            code::METADATA => parse_metadata(&mut out, &mut r),
+            code::SET_BACKGROUND_COLOR => parse_background_color(&mut out, &mut r, tag),
+            code::PROTECT => parse_protect(&mut out, &mut r),
+            code::ENABLE_DEBUGGER => parse_enable_debugger(&mut out, &mut r),
+            code::ENABLE_DEBUGGER2 => parse_enable_debugger2(&mut out, &mut r, tag),
+            code::ENABLE_TELEMETRY => parse_enable_telemetry(&mut out, &mut r, tag),
+            code::PRODUCT_INFO => parse_product_info(&mut out, &mut r, tag),
+            code::DEBUG_ID => parse_debug_id(&mut out, tag),
+            code::IMPORT_ASSETS | code::IMPORT_ASSETS2 => parse_import_assets(&mut out, &mut r, tag),
+            code::DEFINE_SCENE_AND_FRAME_LABEL_DATA => parse_scene_and_frame_labels(&mut out, &mut r, tag),
             _ => {}
         }
     }
+    out.fields
+}
 
-    fields
+fn parse_file_attributes(out: &mut TagFields, r: &mut Reader, tag: &Tag) {
+    let prefix = out.next_prefix("file_attributes");
+    let Ok(flags) = r.u32() else {
+        out.set_truncated(prefix, &tag.body);
+        return;
+    };
+    out.set(format!("{prefix}.use_direct_blit"), (flags & 0x40 != 0).to_string());
+    out.set(format!("{prefix}.use_gpu"), (flags & 0x20 != 0).to_string());
+    out.set(format!("{prefix}.has_metadata"), (flags & 0x10 != 0).to_string());
+    out.set(format!("{prefix}.actionscript3"), (flags & 0x08 != 0).to_string());
+    out.set(format!("{prefix}.no_cross_domain_cache"), (flags & 0x04 != 0).to_string());
+    out.set(format!("{prefix}.use_network"), (flags & 0x01 != 0).to_string());
+    if flags & 0x02 != 0 {
+        out.set(format!("{prefix}.swf_relative_urls"), "true");
+    }
+    let extra = flags & !0x7f;
+    if extra != 0 {
+        out.set(format!("{prefix}.extra_flags"), format!("0x{extra:08x}"));
+    }
+}
+
+fn parse_script_limits(out: &mut TagFields, r: &mut Reader, tag: &Tag) {
+    let prefix = out.next_prefix("script_limits");
+    match (r.u16(), r.u16()) {
+        (Ok(max_recursion_depth), Ok(script_timeout_seconds)) => {
+            out.set(format!("{prefix}.max_recursion_depth"), max_recursion_depth.to_string());
+            out.set(format!("{prefix}.script_timeout_seconds"), script_timeout_seconds.to_string());
+        }
+        _ => out.set_truncated(prefix, &tag.body),
+    }
+}
+
+/// RDF metadata is compared with CRLF folded to LF: the line ending is a writer artifact, not
+/// document content.
+fn parse_metadata(out: &mut TagFields, r: &mut Reader) {
+    let key = out.next_prefix("metadata");
+    let xml = r.string().unwrap_or_default().replace("\r\n", "\n");
+    out.set(key, xml);
+}
+
+fn parse_background_color(out: &mut TagFields, r: &mut Reader, tag: &Tag) {
+    let key = out.next_prefix("background_color");
+    match Rgba::read_rgb(r) {
+        Ok(color) => out.set(key, color.hex()),
+        Err(_) => out.set_truncated(key, &tag.body),
+    }
+}
+
+fn parse_protect(out: &mut TagFields, r: &mut Reader) {
+    let key = out.next_prefix("protect");
+    let value = if r.is_empty() {
+        "present".to_string()
+    } else {
+        let hash = r.string().unwrap_or_default();
+        if hash.is_empty() { "present".to_string() } else { format!("protected ({hash})") }
+    };
+    out.set(key, value);
+}
+
+fn parse_enable_debugger(out: &mut TagFields, r: &mut Reader) {
+    let key = out.next_prefix("enable_debugger");
+    let value = if r.is_empty() {
+        "enabled".to_string()
+    } else {
+        let hash = r.string().unwrap_or_default();
+        if hash.is_empty() { "enabled".to_string() } else { format!("enabled ({hash})") }
+    };
+    out.set(key, value);
+}
+
+fn parse_enable_debugger2(out: &mut TagFields, r: &mut Reader, tag: &Tag) {
+    let key = out.next_prefix("enable_debugger2");
+    let value = if r.skip(2).is_ok() {
+        let hash = r.string().unwrap_or_default();
+        if hash.is_empty() { "enabled".to_string() } else { format!("enabled ({hash})") }
+    } else {
+        format!("<truncated:{}>", hex_bytes(&tag.body))
+    };
+    out.set(key, value);
+}
+
+/// Telemetry carries an optional 32-byte digest after a two-byte header; a shorter tail is
+/// reported as truncated rather than as a shortened digest.
+fn parse_enable_telemetry(out: &mut TagFields, r: &mut Reader, tag: &Tag) {
+    let key = out.next_prefix("enable_telemetry");
+    let value = if r.skip(2).is_ok() {
+        if r.remaining() >= 32 {
+            format!("protected ({})", hex_bytes(r.rest()))
+        } else if r.remaining() > 0 {
+            format!("<truncated:{}>", hex_bytes(r.rest()))
+        } else {
+            "enabled".to_string()
+        }
+    } else {
+        format!("<truncated:{}>", hex_bytes(&tag.body))
+    };
+    out.set(key, value);
+}
+
+fn parse_product_info(out: &mut TagFields, r: &mut Reader, tag: &Tag) {
+    let prefix = out.next_prefix("product_info");
+    let parse = |r: &mut Reader| -> crate::Result<(u32, u32, u8, u8, u64, u64)> {
+        let product_id = r.u32()?;
+        let edition = r.u32()?;
+        let major = r.u8()?;
+        let minor = r.u8()?;
+        let build = u64::from(r.u32()?) | (u64::from(r.u32()?) << 32);
+        let date = u64::from(r.u32()?) | (u64::from(r.u32()?) << 32);
+        Ok((product_id, edition, major, minor, build, date))
+    };
+    match parse(r) {
+        Ok((product_id, edition, major, minor, build, date)) => {
+            out.set(format!("{prefix}.product_id"), product_id.to_string());
+            out.set(format!("{prefix}.edition"), edition.to_string());
+            out.set(format!("{prefix}.version"), format!("{major}.{minor}"));
+            out.set(format!("{prefix}.build"), build.to_string());
+            out.set(format!("{prefix}.compile_date"), date.to_string());
+        }
+        Err(_) => out.set_truncated(prefix, &tag.body),
+    }
+}
+
+fn parse_debug_id(out: &mut TagFields, tag: &Tag) {
+    let key = out.next_prefix("debug_id");
+    out.set(key, hex_bytes(&tag.body));
+}
+
+/// Imported symbol names are reported sorted, so an edited import list diffs per name instead
+/// of per position.
+fn parse_import_assets(out: &mut TagFields, r: &mut Reader, tag: &Tag) {
+    let prefix = out.next_prefix("import_assets");
+    let parse = |r: &mut Reader| -> crate::Result<(String, Vec<String>)> {
+        let url = r.string()?;
+        if tag.code == code::IMPORT_ASSETS2 {
+            r.skip(2)?;
+        }
+        let count = r.u16()?;
+        let mut symbols = Vec::new();
+        for _ in 0..count {
+            if r.is_empty() {
+                break;
+            }
+            let Ok(_) = r.u16() else { break };
+            let Ok(name) = r.string() else { break };
+            symbols.push(name);
+        }
+        symbols.sort();
+        Ok((url, symbols))
+    };
+    match parse(r) {
+        Ok((url, symbols)) => {
+            out.set(format!("{prefix}.url"), url);
+            out.set(format!("{prefix}.symbols"), symbols.join(", "));
+        }
+        Err(_) => out.set_truncated(prefix, &tag.body),
+    }
+}
+
+/// Scene and frame labels are one-based for display; the tag stores zero-based offsets.
+fn parse_scene_and_frame_labels(out: &mut TagFields, r: &mut Reader, tag: &Tag) {
+    let prefix = out.next_prefix("scene_frame_labels");
+    let parse = |r: &mut Reader| -> crate::Result<(Vec<String>, Vec<String>)> {
+        let scene_count = r.encoded_u32()?;
+        let mut scenes = Vec::new();
+        for _ in 0..scene_count {
+            if r.is_empty() {
+                break;
+            }
+            let Ok(offset) = r.encoded_u32() else { break };
+            let Ok(name) = r.string() else { break };
+            scenes.push(format!("frame {}: {name}", u64::from(offset) + 1));
+        }
+        let label_count = r.encoded_u32()?;
+        let mut labels = Vec::new();
+        for _ in 0..label_count {
+            if r.is_empty() {
+                break;
+            }
+            let Ok(frame) = r.encoded_u32() else { break };
+            let Ok(name) = r.string() else { break };
+            labels.push(format!("frame {}: {name}", u64::from(frame) + 1));
+        }
+        Ok((scenes, labels))
+    };
+    match parse(r) {
+        Ok((scenes, labels)) => {
+            if !scenes.is_empty() {
+                out.set(format!("{prefix}.scenes"), scenes.join("; "));
+            }
+            if !labels.is_empty() {
+                out.set(format!("{prefix}.frame_labels"), labels.join("; "));
+            }
+        }
+        Err(_) => out.set_truncated(prefix, &tag.body),
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Bindings (SymbolClass + ExportAssets)
+
+/// One binding target as a side stores it, plus the asset identity the pairing resolved it to.
+#[derive(Clone, Copy)]
+struct BindingTarget {
+    raw: u16,
+    canonical: Option<CanonicalId>,
+}
+
+impl BindingTarget {
+    fn side(ids: Vec<u16>, side: Side, id_map: &IdMap) -> Vec<Self> {
+        ids.into_iter()
+            .map(|raw| Self { raw, canonical: id_map.get(side, raw) })
+            .collect()
+    }
+
+    fn label(self) -> String {
+        format!("id:{}", self.raw)
+    }
+}
+
+/// Records one binding change and keeps the summary counter in step with it, so no branch can
+/// push a diff without counting it.
+fn record_binding(report: &mut DiffReport, kind: BindingKind, name: &str, change: BindingChange) {
+    match change {
+        BindingChange::Added { .. } => report.summary.added += 1,
+        BindingChange::Removed { .. } => report.summary.removed += 1,
+        BindingChange::Modified { .. } => report.summary.modified += 1,
+    }
+    report.bindings.push(BindingDiff { kind, name: name.to_string(), change });
+}
+
+/// The document class is a single root binding: it is either present or absent, and an empty
+/// id list on both sides is not a change.
+fn diff_document_class(
+    report: &mut DiffReport,
+    kind: BindingKind,
+    name: &str,
+    old_empty: bool,
+    new_empty: bool,
+) {
+    match (old_empty, new_empty) {
+        (false, false) | (true, true) => {}
+        (true, false) => record_binding(report, kind, name, BindingChange::Added { target: "root".into() }),
+        (false, true) => record_binding(report, kind, name, BindingChange::Removed { target: "root".into() }),
+    }
+}
 
 pub(super) fn diff_bindings(
     old: &Swf,
@@ -279,7 +339,6 @@ pub(super) fn diff_bindings(
     let mut new_map = collect_bindings(new);
     let keys: BTreeSet<(BindingKind, String)> =
         old_map.keys().chain(new_map.keys()).cloned().collect();
-
     for key in keys {
         if !matches_filter(opts, &key.1) {
             continue;
@@ -287,120 +346,80 @@ pub(super) fn diff_bindings(
         let old_ids = old_map.remove(&key).unwrap_or_default();
         let new_ids = new_map.remove(&key).unwrap_or_default();
         let (kind, name) = key;
-
         if kind == BindingKind::DocumentClass {
-            match (old_ids.is_empty(), new_ids.is_empty()) {
-                (false, false) | (true, true) => {}
-                (true, false) => {
-                    report.bindings.push(BindingDiff {
+            diff_document_class(report, kind, &name, old_ids.is_empty(), new_ids.is_empty());
+        } else {
+            diff_binding_targets(report, kind, &name, old_ids, new_ids, id_map, opts);
+        }
+    }
+}
+
+/// Pairs the targets of one symbol/export binding.
+///
+/// A target is matched first by exact raw id and then by the canonical asset identity the
+/// pairing resolved: an id that moved with a renumbered asset must not read as a binding
+/// edit, and the raw-id-only change is reported solely under `--show-cosmetic`. Whatever is
+/// left pairs by position before one-sided additions and removals are reported.
+fn diff_binding_targets(
+    report: &mut DiffReport,
+    kind: BindingKind,
+    name: &str,
+    old_ids: Vec<u16>,
+    new_ids: Vec<u16>,
+    id_map: &IdMap,
+    opts: &DiffOptions,
+) {
+    let mut new_targets = VecDeque::from(BindingTarget::side(new_ids, Side::New, id_map));
+    let mut old_left = Vec::new();
+    for old_target in BindingTarget::side(old_ids, Side::Old, id_map) {
+        let matched = new_targets
+            .iter()
+            .position(|new_target| {
+                new_target.raw == old_target.raw && new_target.canonical == old_target.canonical
+            })
+            .or_else(|| {
+                old_target.canonical.and_then(|canonical| {
+                    new_targets.iter().position(|new_target| new_target.canonical == Some(canonical))
+                })
+            });
+        match matched {
+            Some(position) => {
+                let new_target = new_targets.remove(position).expect("matched target");
+                if old_target.raw != new_target.raw && opts.show_cosmetic {
+                    record_binding(
+                        report,
                         kind,
                         name,
-                        change: BindingChange::Added {
-                            target: "root".to_string(),
+                        BindingChange::Modified {
+                            old_target: old_target.label(),
+                            new_target: new_target.label(),
                         },
-                    });
-                    report.summary.added += 1;
-                }
-                (false, true) => {
-                    report.bindings.push(BindingDiff {
-                        kind,
-                        name,
-                        change: BindingChange::Removed {
-                            target: "root".to_string(),
-                        },
-                    });
-                    report.summary.removed += 1;
+                    );
                 }
             }
-            continue;
+            None => old_left.push(old_target),
         }
+    }
 
-        #[derive(Clone, Copy)]
-        struct Target {
-            raw: u16,
-            canon: Option<CanonicalId>,
-        }
-
-        let old_targets: Vec<Target> = old_ids
-            .into_iter()
-            .map(|raw| Target {
-                raw,
-                canon: id_map.get(Side::Old, raw),
-            })
-            .collect();
-        let mut new_targets: VecDeque<Target> = new_ids
-            .into_iter()
-            .map(|raw| Target {
-                raw,
-                canon: id_map.get(Side::New, raw),
-            })
-            .collect();
-
-        let mut old_left = Vec::new();
-        for old_t in old_targets {
-            // Match exact same raw ID first, then same canonical asset identity.
-            let matched = new_targets
-                .iter()
-                .position(|new_t| new_t.raw == old_t.raw && new_t.canon == old_t.canon)
-                .or_else(|| {
-                    old_t.canon.and_then(|c| {
-                        new_targets
-                            .iter()
-                            .position(|new_t| new_t.canon == Some(c))
-                    })
-                });
-            if let Some(pos) = matched {
-                let new_t = new_targets.remove(pos).unwrap();
-                if old_t.raw != new_t.raw && opts.show_cosmetic {
-                    report.bindings.push(BindingDiff {
-                        kind,
-                        name: name.clone(),
-                        change: BindingChange::Modified {
-                            old_target: format!("id:{}", old_t.raw),
-                            new_target: format!("id:{}", new_t.raw),
-                        },
-                    });
-                    report.summary.modified += 1;
-                }
-            } else {
-                old_left.push(old_t);
-            }
-        }
-
-        let mut old_left = VecDeque::from(old_left);
-        while !old_left.is_empty() && !new_targets.is_empty() {
-            let old_t = old_left.pop_front().unwrap();
-            let new_t = new_targets.pop_front().unwrap();
-            report.bindings.push(BindingDiff {
-                kind,
-                name: name.clone(),
-                change: BindingChange::Modified {
-                    old_target: format!("id:{}", old_t.raw),
-                    new_target: format!("id:{}", new_t.raw),
-                },
-            });
-            report.summary.modified += 1;
-        }
-        while let Some(old_t) = old_left.pop_front() {
-            report.bindings.push(BindingDiff {
-                kind,
-                name: name.clone(),
-                change: BindingChange::Removed {
-                    target: format!("id:{}", old_t.raw),
-                },
-            });
-            report.summary.removed += 1;
-        }
-        while let Some(new_t) = new_targets.pop_front() {
-            report.bindings.push(BindingDiff {
-                kind,
-                name: name.clone(),
-                change: BindingChange::Added {
-                    target: format!("id:{}", new_t.raw),
-                },
-            });
-            report.summary.added += 1;
-        }
+    let mut old_left = VecDeque::from(old_left);
+    while !old_left.is_empty() && !new_targets.is_empty() {
+        let old_target = old_left.pop_front().expect("checked non-empty");
+        let new_target = new_targets.pop_front().expect("checked non-empty");
+        record_binding(
+            report,
+            kind,
+            name,
+            BindingChange::Modified {
+                old_target: old_target.label(),
+                new_target: new_target.label(),
+            },
+        );
+    }
+    for old_target in old_left {
+        record_binding(report, kind, name, BindingChange::Removed { target: old_target.label() });
+    }
+    for new_target in new_targets {
+        record_binding(report, kind, name, BindingChange::Added { target: new_target.label() });
     }
 }
 
