@@ -12,14 +12,24 @@ enum Edit {
 // The trace stores one entry per reachable diagonal. Cap it at about 8.4 MiB (`u32` flat trace).
 const MAX_DISTANCE: usize = 2048;
 
+/// Whether the path into `diagonal` came from the layer above (a delete) rather than from
+/// the diagonal to its left (an insert).
 #[inline]
-fn before(layer: &[u32], diagonal: usize) -> bool {
+fn moves_down(layer: &[u32], diagonal: usize) -> bool {
     diagonal == 0 || (diagonal < layer.len() && layer[diagonal - 1] < layer[diagonal])
 }
 
+/// Start index of Myers layer `d` in the flat trace (`0 + 1 + ... + d`).
 #[inline]
 fn layer_offset(d: usize) -> usize {
     d * (d + 1) / 2
+}
+
+/// The `d`-th layer of the flat trace: one furthest-`x` entry per reachable diagonal.
+#[inline]
+fn layer(trace: &[u32], d: usize) -> &[u32] {
+    let start = layer_offset(d);
+    &trace[start..start + d + 1]
 }
 
 fn intern_lines(old: &[String], new: &[String]) -> (Vec<u32>, Vec<u32>) {
@@ -38,29 +48,54 @@ fn intern_slice<'s>(
     lines
         .iter()
         .map(|s| {
-            let s = s.as_str();
-            if let Some(&id) = ids.get(s) {
-                id
-            } else {
+            *ids.entry(s.as_str()).or_insert_with(|| {
                 let id = *next_id;
                 *next_id += 1;
-                ids.insert(s, id);
                 id
-            }
+            })
         })
         .collect()
+}
+
+/// Rebuild the edit script from the recorded trace. `(end_x, end_y, end_diagonal)` is the
+/// point where the forward pass reached the end of both inputs; walking the layers back
+/// from there recovers each step in reverse order.
+fn backtrack(
+    trace: &[u32],
+    distance: usize,
+    end_diagonal: usize,
+    end_x: usize,
+    end_y: usize,
+) -> Vec<Edit> {
+    let mut edits = Vec::with_capacity(end_x + end_y);
+    let (mut x, mut y, mut diagonal) = (end_x, end_y, end_diagonal);
+    for d in (0..distance).rev() {
+        let prev = layer(trace, d);
+        let insert = moves_down(prev, diagonal);
+        let prev_diagonal = if insert { diagonal } else { diagonal - 1 };
+        let prev_x = prev[prev_diagonal] as usize;
+        let prev_y = prev_x + d - 2 * prev_diagonal;
+        while x > prev_x && y > prev_y {
+            edits.push(Edit::Equal);
+            x -= 1;
+            y -= 1;
+        }
+        edits.push(if insert { Edit::Insert } else { Edit::Delete });
+        (x, y, diagonal) = (prev_x, prev_y, prev_diagonal);
+    }
+    edits.extend(std::iter::repeat_n(Edit::Equal, x));
+    edits.reverse();
+    edits
 }
 
 fn myers(old: &[u32], new: &[u32]) -> Option<Vec<Edit>> {
     let max_d = old.len().saturating_add(new.len()).min(MAX_DISTANCE);
     let mut trace: Vec<u32> = Vec::with_capacity(layer_offset(max_d.min(64) + 1));
     for distance in 0..=max_d {
-        let prev_start = if distance == 0 { 0 } else { layer_offset(distance - 1) };
-        let prev_len = distance;
         for diagonal in 0..=distance {
             let mut x = if distance > 0 {
-                let prev = &trace[prev_start..prev_start + prev_len];
-                if before(prev, diagonal) {
+                let prev = layer(&trace, distance - 1);
+                if moves_down(prev, diagonal) {
                     prev[diagonal] as usize
                 } else {
                     prev[diagonal - 1] as usize + 1
@@ -74,26 +109,7 @@ fn myers(old: &[u32], new: &[u32]) -> Option<Vec<Edit>> {
                 y += 1;
             }
             if x == old.len() && y == new.len() {
-                let mut edits = Vec::with_capacity(old.len() + new.len());
-                let mut diagonal = diagonal;
-                for d in (0..distance).rev() {
-                    let p_start = layer_offset(d);
-                    let prev = &trace[p_start..p_start + d + 1];
-                    let insert = before(prev, diagonal);
-                    let prev_diagonal = if insert { diagonal } else { diagonal - 1 };
-                    let prev_x = prev[prev_diagonal] as usize;
-                    let prev_y = prev_x + d - 2 * prev_diagonal;
-                    while x > prev_x && y > prev_y {
-                        edits.push(Edit::Equal);
-                        x -= 1;
-                        y -= 1;
-                    }
-                    edits.push(if insert { Edit::Insert } else { Edit::Delete });
-                    (x, y, diagonal) = (prev_x, prev_y, prev_diagonal);
-                }
-                edits.extend(std::iter::repeat_n(Edit::Equal, x));
-                edits.reverse();
-                return Some(edits);
+                return Some(backtrack(&trace, distance, diagonal, x, y));
             }
             trace.push(x as u32);
         }
@@ -107,9 +123,9 @@ pub(super) fn diff_lines(old: &[String], new: &[String], context_lines: usize, h
 
 /// Like [`diff_lines`], but pairs lines on separate comparison keys. The emitted text always
 /// comes from `old`/`new`; only the equality test that drives Myers sees the keys, so a
-/// non-semantic rewrite (`this.x` vs `x`, `x = x - 1;` vs `--x;`) lines up as context instead of
-/// a `- / +` pair. Callers must pass exactly one key per line; equal context renders the new
-/// side's spelling.
+/// spelling-only rewrite (`this.x` vs `x`, `x = x - 1;` vs `--x;`) whose keys match lines up
+/// as context instead of a `- / +` pair. Callers must pass exactly one key per line; equal
+/// context renders the new side's spelling.
 pub(super) fn diff_lines_by_key(
     old: &[String],
     new: &[String],
@@ -120,6 +136,25 @@ pub(super) fn diff_lines_by_key(
 ) -> Vec<TextHunk> {
     assert_eq!(old.len(), old_keys.len(), "one old key per old line");
     assert_eq!(new.len(), new_keys.len(), "one new key per new line");
+    let (prefix, suffix) = trim_common_edges(old_keys, new_keys);
+    let old_middle = &old_keys[prefix..old_keys.len() - suffix];
+    let new_middle = &new_keys[prefix..new_keys.len() - suffix];
+    if old_middle.is_empty() && new_middle.is_empty() {
+        return Vec::new();
+    }
+    let (edits, header_note) = compute_middle_edits(old_middle, new_middle, header_note);
+    let before = prefix.min(context_lines);
+    let after = suffix.min(context_lines);
+    let edits: Vec<_> = std::iter::repeat_n(Edit::Equal, before)
+        .chain(edits)
+        .chain(std::iter::repeat_n(Edit::Equal, after))
+        .collect();
+    let ranges = group_hunk_ranges(&edits, context_lines);
+    build_hunks(old, new, &edits, ranges, prefix - before, header_note)
+}
+
+/// Lengths of the identical key prefix and suffix shared by both sides.
+fn trim_common_edges(old_keys: &[String], new_keys: &[String]) -> (usize, usize) {
     let prefix = old_keys.iter().zip(new_keys).take_while(|(a, b)| a == b).count();
     let suffix = old_keys[prefix..]
         .iter()
@@ -127,36 +162,35 @@ pub(super) fn diff_lines_by_key(
         .zip(new_keys[prefix..].iter().rev())
         .take_while(|(a, b)| a == b)
         .count();
-    let old_middle = &old_keys[prefix..old_keys.len() - suffix];
-    let new_middle = &new_keys[prefix..new_keys.len() - suffix];
-    if old_middle.is_empty() && new_middle.is_empty() {
-        return Vec::new();
-    }
-    let (edits, header_note) = if old_middle.is_empty() {
-        (vec![Edit::Insert; new_middle.len()], header_note)
-    } else if new_middle.is_empty() {
-        (vec![Edit::Delete; old_middle.len()], header_note)
-    } else {
-        let (old_ids, new_ids) = intern_lines(old_middle, new_middle);
-        if let Some(edits) = myers(&old_ids, &new_ids) {
-            (edits, header_note)
-        } else {
-            let mut edits = vec![Edit::Delete; old_middle.len()];
-            edits.extend(std::iter::repeat_n(Edit::Insert, new_middle.len()));
-            let note = "edit distance limit reached";
-            (
-                edits,
-                Some(header_note.map_or_else(|| note.to_owned(), |header| format!("{header} ({note})"))),
-            )
-        }
-    };
+    (prefix, suffix)
+}
 
-    let before = prefix.min(context_lines);
-    let after = suffix.min(context_lines);
-    let edits: Vec<_> = std::iter::repeat_n(Edit::Equal, before)
-        .chain(edits)
-        .chain(std::iter::repeat_n(Edit::Equal, after))
-        .collect();
+/// The edit script for the differing middle. When the Myers trace cap is reached, every line
+/// of the middle becomes a delete followed by an insert and the hunk header says so.
+fn compute_middle_edits(
+    old_middle: &[String],
+    new_middle: &[String],
+    header_note: Option<String>,
+) -> (Vec<Edit>, Option<String>) {
+    if old_middle.is_empty() {
+        return (vec![Edit::Insert; new_middle.len()], header_note);
+    }
+    if new_middle.is_empty() {
+        return (vec![Edit::Delete; old_middle.len()], header_note);
+    }
+    let (old_ids, new_ids) = intern_lines(old_middle, new_middle);
+    if let Some(edits) = myers(&old_ids, &new_ids) {
+        return (edits, header_note);
+    }
+    let mut edits = vec![Edit::Delete; old_middle.len()];
+    edits.extend(std::iter::repeat_n(Edit::Insert, new_middle.len()));
+    const NOTE: &str = "edit distance limit reached";
+    let note = Some(header_note.map_or_else(|| NOTE.to_owned(), |header| format!("{header} ({NOTE})")));
+    (edits, note)
+}
+
+/// Contiguous edit ranges, padded by `context_lines` and merged where they touch.
+fn group_hunk_ranges(edits: &[Edit], context_lines: usize) -> Vec<std::ops::Range<usize>> {
     let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
     for (index, edit) in edits.iter().enumerate() {
         if matches!(edit, Edit::Equal) {
@@ -170,46 +204,57 @@ pub(super) fn diff_lines_by_key(
             ranges.push(start..end);
         }
     }
-
-    let (mut x, mut y, mut pos) = (prefix - before, prefix - before, 0);
     ranges
-        .into_iter()
-        .map(|range| {
-            for edit in &edits[pos..range.start] {
-                x += usize::from(!matches!(edit, Edit::Insert));
-                y += usize::from(!matches!(edit, Edit::Delete));
-            }
-            let (old_offset, new_offset) = (x, y);
-            let lines = edits[range.clone()]
-                .iter()
-                .map(|edit| match edit {
-                    Edit::Equal => {
-                        x += 1;
-                        y += 1;
-                        DiffLine::Context(new[y - 1].clone())
-                    }
-                    Edit::Delete => {
-                        x += 1;
-                        DiffLine::Delete(old[x - 1].clone())
-                    }
-                    Edit::Insert => {
-                        y += 1;
-                        DiffLine::Insert(new[y - 1].clone())
-                    }
-                })
-                .collect();
-            pos = range.end;
-            let (old_lines, new_lines) = (x - old_offset, y - new_offset);
-            TextHunk {
-                old_start: old_offset + usize::from(old_lines != 0),
-                old_lines,
-                new_start: new_offset + usize::from(new_lines != 0),
-                new_lines,
-                header_note: header_note.clone(),
-                lines,
-            }
-        })
-        .collect()
+}
+
+/// One [`TextHunk`] per range. `start` is the line index of `edits[0]` on both sides; the
+/// running `x`/`y` counters stay aligned with the untouched prefix skipped this way.
+fn build_hunks(
+    old: &[String],
+    new: &[String],
+    edits: &[Edit],
+    ranges: Vec<std::ops::Range<usize>>,
+    start: usize,
+    header_note: Option<String>,
+) -> Vec<TextHunk> {
+    let (mut x, mut y, mut pos) = (start, start, 0);
+    let mut hunks = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        for edit in &edits[pos..range.start] {
+            x += usize::from(!matches!(edit, Edit::Insert));
+            y += usize::from(!matches!(edit, Edit::Delete));
+        }
+        let (old_offset, new_offset) = (x, y);
+        let lines = edits[range.clone()]
+            .iter()
+            .map(|edit| match edit {
+                Edit::Equal => {
+                    x += 1;
+                    y += 1;
+                    DiffLine::Context(new[y - 1].clone())
+                }
+                Edit::Delete => {
+                    x += 1;
+                    DiffLine::Delete(old[x - 1].clone())
+                }
+                Edit::Insert => {
+                    y += 1;
+                    DiffLine::Insert(new[y - 1].clone())
+                }
+            })
+            .collect();
+        pos = range.end;
+        let (old_lines, new_lines) = (x - old_offset, y - new_offset);
+        hunks.push(TextHunk {
+            old_start: old_offset + usize::from(old_lines != 0),
+            old_lines,
+            new_start: new_offset + usize::from(new_lines != 0),
+            new_lines,
+            header_note: header_note.clone(),
+            lines,
+        });
+    }
+    hunks
 }
 
 #[cfg(test)]
