@@ -188,6 +188,73 @@ struct Normalize<'a> {
 }
 
 impl<'a> Normalize<'a> {
+    fn new(
+        abc: &'a Abc,
+        pools: &'a AbcFastPools,
+        body: &'a MethodBody,
+        disasm: &Disassembly,
+        strict: bool,
+    ) -> Self {
+        let names = if strict { &pools.raw_names } else { &pools.norm_names };
+        Self {
+            abc,
+            pools,
+            names,
+            body,
+            strict,
+            labels: if strict {
+                Labels::default()
+            } else {
+                Labels::of(body, &disasm.items)
+            },
+            registers: Registers::new(abc, body.method),
+            tracker: SlotTracker::default(),
+            activation_slots: if strict {
+                MembersById::default()
+            } else {
+                activation_slot_map(abc, body, names, true)
+            },
+        }
+    }
+
+    /// Rewrite the short `getlocal`/`setlocal`/`pushshort`/`pushdouble` opcodes to their long
+    /// form with the constant they imply, before any operand is resolved. Returns the
+    /// `(opcode, name)` the caller reports, or `None` for every other instruction.
+    fn canonical_short_op(
+        &mut self,
+        ins: &Instruction,
+        into: &mut Vec<Argument<'a>>,
+    ) -> Option<(u8, &'static str)> {
+        match ins.code {
+            0xd0..=0xd7 => {
+                into.push(Argument::Register(
+                    self.registers
+                        .normalize(i64::from((ins.code - 0xd0) & 3), false),
+                ));
+                let opcode = canonical_opcode(ins.code);
+                Some((
+                    opcode,
+                    if opcode == 0x62 {
+                        "getlocal"
+                    } else {
+                        "setlocal"
+                    },
+                ))
+            }
+            0x24 | 0x25 => {
+                into.push(Argument::Int(
+                    ins.operands.first().copied().unwrap_or(0) as i32
+                ));
+                Some((0x2d, "pushint"))
+            }
+            0x28 => {
+                into.push(Argument::Double(CANON_NAN64));
+                Some((0x2f, "pushdouble"))
+            }
+            _ => None,
+        }
+    }
+
     fn arguments(
         &mut self,
         ins: &Instruction,
@@ -202,37 +269,14 @@ impl<'a> Normalize<'a> {
             self.tracker.step(ins.code, &ins.operands)
         };
         if !strict {
-            match ins.code {
-                0xd0..=0xd7 => {
-                    into.push(Argument::Register(
-                        self.registers
-                            .normalize(i64::from((ins.code - 0xd0) & 3), false),
-                    ));
-                    let opcode = canonical_opcode(ins.code);
-                    return (
-                        opcode,
-                        if opcode == 0x62 {
-                            "getlocal"
-                        } else {
-                            "setlocal"
-                        },
-                    );
-                }
-                0x24 | 0x25 => {
-                    into.push(Argument::Int(
-                        ins.operands.first().copied().unwrap_or(0) as i32
-                    ));
-                    return (0x2d, "pushint");
-                }
-                0x28 => {
-                    into.push(Argument::Double(CANON_NAN64));
-                    return (0x2f, "pushdouble");
-                }
-                _ => {}
+            if let Some(canonical) = self.canonical_short_op(ins, into) {
+                return canonical;
             }
         }
 
-        let c = &self.abc.constants;
+        let abc = self.abc;
+        let pools = self.pools;
+        let c = &abc.constants;
         for (i, (&kind, &raw)) in ins.kinds.iter().zip(&ins.operands).enumerate() {
             let idx = raw as usize;
             let unknown = || Argument::Text(format!("Unknown({idx})").into());
@@ -252,16 +296,14 @@ impl<'a> Normalize<'a> {
                         .signed_target(target_i64(ins, i).unwrap_or(0), strict),
                 ),
                 Operand::NamespaceIndex => {
-                    Argument::Text(if idx < self.abc.constants.namespaces.len().max(1) {
+                    Argument::Text(if idx < c.namespaces.len().max(1) {
                         Cow::Borrowed(self.names.ns(idx))
                     } else {
                         format!("UnknownNamespace({idx})").into()
                     })
                 }
-                Operand::MultinameIndex => {
-                    Argument::Text(self.pools.multiname(self.abc, idx, strict))
-                }
-                Operand::StringIndex => Argument::String(string_ref(self.abc, idx)),
+                Operand::MultinameIndex => Argument::Text(pools.multiname(abc, idx, strict)),
+                Operand::StringIndex => Argument::String(string_ref(abc, idx)),
                 Operand::IntIndex if idx == 0 => Argument::Int(0),
                 Operand::IntIndex => c.ints.get(idx).map_or_else(unknown, |&n| Argument::Int(n)),
                 Operand::UintIndex if idx == 0 => Argument::Uint(0),
@@ -289,75 +331,24 @@ impl<'a> Normalize<'a> {
                     c.decimals.get(idx).map_or_else(unknown, Argument::Decimal)
                 }
                 Operand::Float4Index => Argument::Text(format!("float4({idx})").into()),
-                Operand::MethodIndex if ins.code == 0x44 => {
-                    let target = self.pools.static_method(self.abc, idx);
-                    Argument::Text(if strict {
-                        format!("m{idx} {target}").into()
-                    } else {
-                        target
-                    })
-                }
-                Operand::MethodIndex if strict => Argument::Text(format!("m{idx}").into()),
-                Operand::MethodIndex => {
-                    Argument::Text(ids.format_newfunction(idx, self.abc.methods.len()).into())
-                }
-                Operand::ClassIndex => {
-                    let name = self.abc.instances.get(idx).map_or_else(
-                        || format!("missing-class#{idx}").into(),
-                        |class| {
-                            let name = self.pools.multiname(self.abc, class.name, strict);
-                            if strict {
-                                format!("c{idx} {name}").into()
-                            } else {
-                                name
-                            }
-                        },
-                    );
-                    Argument::Text(name)
-                }
+                Operand::MethodIndex => method_argument(ins.code, abc, pools, idx, strict, ids),
+                Operand::ClassIndex => class_argument(abc, pools, idx, strict),
                 Operand::ExceptionIndex => Argument::Text(format!("exception({idx})").into()),
                 Operand::RegisterIndex | Operand::LocalRegIndex => {
                     Argument::Register(self.registers.normalize(raw, strict))
                 }
                 Operand::ScopeIndex => Argument::Text(format!("scope{idx}").into()),
-                Operand::SlotIndex => {
-                    let resolved = if strict {
-                        None
-                    } else {
-                        let recv = if matches!(ins.code, 0x6e | 0x6f) {
-                            SlotSource::Global
-                        } else {
-                            source
-                        };
-                        self.pools.norm_resolver.resolve_slot(
-                            recv,
-                            idx,
-                            self.body.method,
-                            &self.activation_slots,
-                        )
-                    };
-                    Argument::Text(
-                        resolved
-                            .map_or_else(
-                                || format!("slot{idx}"),
-                                |(_, name)| format!("slot<{name}>"),
-                            )
-                            .into(),
-                    )
-                }
+                Operand::SlotIndex => slot_argument(
+                    pools,
+                    ins.code,
+                    idx,
+                    source,
+                    self.body.method,
+                    &self.activation_slots,
+                    strict,
+                ),
                 Operand::DispatchId => {
-                    let resolved = if strict {
-                        None
-                    } else {
-                        self.pools
-                            .norm_resolver
-                            .resolve_disp(source, idx, self.body.method)
-                    };
-                    Argument::Text(
-                        resolved
-                            .map_or_else(|| raw.to_string(), |(_, name)| format!("disp<{name}>"))
-                            .into(),
-                    )
+                    disp_argument(pools, idx, raw, source, self.body.method, strict)
                 }
                 _ => Argument::Number(raw),
             };
@@ -365,6 +356,101 @@ impl<'a> Normalize<'a> {
         }
         (ins.code, ins.name)
     }
+}
+
+/// A `newfunction` (`0x44` is `callstatic`) or plain method reference: strict output keeps the
+/// raw index, normalized output names the static target or the closure identity.
+fn method_argument<'a>(
+    code: u8,
+    abc: &Abc,
+    pools: &'a AbcFastPools,
+    idx: usize,
+    strict: bool,
+    ids: &mut MethodIds,
+) -> Argument<'a> {
+    if code == 0x44 {
+        let target = pools.static_method(abc, idx);
+        return Argument::Text(if strict {
+            format!("m{idx} {target}").into()
+        } else {
+            target
+        });
+    }
+    if strict {
+        return Argument::Text(format!("m{idx}").into());
+    }
+    Argument::Text(ids.format_newfunction(idx, abc.methods.len()).into())
+}
+
+/// A class reference: strict output keeps the raw index, normalized output the canonical name.
+fn class_argument<'a>(
+    abc: &Abc,
+    pools: &'a AbcFastPools,
+    idx: usize,
+    strict: bool,
+) -> Argument<'a> {
+    let name: Cow<'a, str> = abc.instances.get(idx).map_or_else(
+        || format!("missing-class#{idx}").into(),
+        |class| {
+            let name = pools.multiname(abc, class.name, strict);
+            if strict {
+                format!("c{idx} {name}").into()
+            } else {
+                name
+            }
+        },
+    );
+    Argument::Text(name)
+}
+
+/// A `getslot`/`setslot` id resolved through the tracker's proven receiver, or the raw id.
+fn slot_argument<'a>(
+    pools: &'a AbcFastPools,
+    code: u8,
+    idx: usize,
+    source: SlotSource,
+    method: usize,
+    activation_slots: &MembersById,
+    strict: bool,
+) -> Argument<'a> {
+    let resolved = if strict {
+        None
+    } else {
+        let recv = if matches!(code, 0x6e | 0x6f) {
+            SlotSource::Global
+        } else {
+            source
+        };
+        pools
+            .norm_resolver
+            .resolve_slot(recv, idx, method, activation_slots)
+    };
+    Argument::Text(
+        resolved
+            .map_or_else(|| format!("slot{idx}"), |(_, name)| format!("slot<{name}>"))
+            .into(),
+    )
+}
+
+/// A dispatch id resolved through the tracker's proven receiver, or the raw id.
+fn disp_argument<'a>(
+    pools: &AbcFastPools,
+    idx: usize,
+    raw: i64,
+    source: SlotSource,
+    method: usize,
+    strict: bool,
+) -> Argument<'a> {
+    let resolved = if strict {
+        None
+    } else {
+        pools.norm_resolver.resolve_disp(source, idx, method)
+    };
+    Argument::Text(
+        resolved
+            .map_or_else(|| raw.to_string(), |(_, name)| format!("disp<{name}>"))
+            .into(),
+    )
 }
 
 fn visit_body<'a>(
@@ -396,30 +482,7 @@ fn visit_body<'a>(
     if disasm.has_failures {
         emit!(CanonEvent::DecodeFailure);
     }
-    let names = if strict {
-        &pools.raw_names
-    } else {
-        &pools.norm_names
-    };
-    let mut norm = Normalize {
-        abc,
-        pools,
-        names,
-        body,
-        strict,
-        labels: if strict {
-            Labels::default()
-        } else {
-            Labels::of(body, &disasm.items)
-        },
-        registers: Registers::new(abc, body.method),
-        tracker: SlotTracker::default(),
-        activation_slots: if strict {
-            MembersById::default()
-        } else {
-            activation_slot_map(abc, body, names, true)
-        },
-    };
+    let mut norm = Normalize::new(abc, pools, body, disasm, strict);
     if !strict {
         norm.tracker.start();
     }
@@ -457,6 +520,23 @@ fn visit_body<'a>(
     if norm.labels.offsets.get(next_label) == Some(&end) {
         emit!(CanonEvent::Label(next_label as u64));
     }
+    count += emit_exceptions(abc, pools, body, disasm, &norm.labels, strict, &mut emit);
+    count
+}
+
+/// Emit the `catch` events of one body's exception table and return how many were emitted.
+/// `legacy` SWFs (`<= 46.15`) carry a string pool index where newer ones carry a multiname;
+/// the span endpoints snap to the nearest displayed instruction unless `strict`.
+fn emit_exceptions<'a>(
+    abc: &'a Abc,
+    pools: &'a AbcFastPools,
+    body: &MethodBody,
+    disasm: &Disassembly,
+    labels: &Labels,
+    strict: bool,
+    emit: &mut impl for<'s> FnMut(CanonEvent<'s, 'a>),
+) -> u64 {
+    let end = body.code.len();
     let name = |index| {
         if index == 0 {
             Cow::Borrowed("*")
@@ -472,19 +552,21 @@ fn visit_body<'a>(
             boundary(&disasm.items, end, offset)
         }
     };
+    let mut count = 0;
     for e in &body.exceptions {
         let kind = if legacy && e.type_name != 0 {
             Argument::String(string_ref(abc, e.type_name))
         } else {
             Argument::Text(name(e.type_name))
         };
-        emit!(CanonEvent::Catch {
+        emit(CanonEvent::Catch {
             kind,
             name: name(e.var_name),
-            from: norm.labels.target(span(e.start), strict),
-            to: norm.labels.target(span(e.end), strict),
-            handler: norm.labels.target(e.target, strict),
+            from: labels.target(span(e.start), strict),
+            to: labels.target(span(e.end), strict),
+            handler: labels.target(e.target, strict),
         });
+        count += 1;
     }
     count
 }

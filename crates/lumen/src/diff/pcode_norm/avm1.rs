@@ -4,7 +4,7 @@ use rustc_hash::FxHashMap;
 
 use crate::abc::names::escape_pcode;
 use crate::action::pcode::{action_source, format_address, value_to_string};
-use crate::action::{Action, ActionList, Op, Value};
+use crate::action::{Action, ActionList, DefineFunction2, Op, Value};
 
 /// How a jump's original (pre-`fix_action_list`) target relates to the action record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,78 +36,20 @@ pub(in crate::diff) fn format_as2_pcode(
     strict: bool,
     raw: Option<(usize, &[u8])>,
 ) -> Vec<String> {
-    let start = raw.map_or(0, |(start, _)| start);
     let end = list
         .actions
         .last()
         .map_or(0, |a| a.address.saturating_add(a.total_len()));
-    // Per action: `Some(classification, original record-space target)` for jumps, `None`
-    // for everything else. Legal targets translate into list addresses so they share the
-    // label set with the fixed-up store targets; damaged ones render a classified marker.
     let raw_boundaries = raw.map(|(_, raw)| wire_boundaries(raw));
-    let offset_to_addr: FxHashMap<i64, u64> = list
-        .actions
-        .iter()
-        .map(|x| (x.file_offset, x.address))
-        .collect();
-    let classified: Vec<Option<(RawTarget, u64)>> = list
-        .actions
-        .iter()
-        .map(|a| classify_target(a, raw, raw_boundaries.as_ref()))
-        .collect();
-    let targets: Vec<Option<u64>> = list
-        .actions
-        .iter()
-        .enumerate()
-        .map(|(i, a)| match classified[i] {
-            Some((RawTarget::Boundary, target)) => offset_to_addr
-                .get(&(start as i64 + target as i64))
-                .copied()
-                .or_else(|| a.target()),
-            Some((RawTarget::Unreadable, _)) | None => a.target().or_else(|| {
-                let target = i.checked_add(a.store_size()?)?.checked_add(1)?;
-                if target == list.actions.len() {
-                    Some(end)
-                } else {
-                    list.actions.get(target).map(|x| x.address)
-                }
-            }),
-            // Damaged raw targets keep their distinct classification; the fixed-up address
-            // would silently legalize them.
-            Some((kind, target)) => Some(damaged_target_address(kind, target)),
-        })
-        .collect();
+    let targets = resolve_action_targets(list, raw, raw_boundaries.as_ref());
     // Label set over every reachable target address; damaged addresses live in a dedicated
     // high range that cannot collide with real list addresses.
-    let offsets: BTreeSet<_> = targets.iter().flatten().copied().collect();
-    let labels: BTreeMap<_, _> = offsets
-        .into_iter()
-        .enumerate()
-        .map(|(id, address)| {
-            let label = if strict {
-                format!("loc{}", format_address(address))
-            } else if let Some(text) = damaged_target_text(address) {
-                text
-            } else if address == end || list.index_of_address(address).is_some() {
-                format!("L{id}")
-            } else {
-                format!("invalid-loc{}", format_address(address))
-            };
-            (address, label)
-        })
-        .collect();
+    let labels = build_action_labels(list, &targets, end, strict);
 
-    // Only a pool that every reachable path agrees on may resolve a Push's constant index;
-    // anything less certain keeps the raw index. Strict output shows the attached pools as-is.
+    // Strict output shows the attached pools as-is; normalized output only resolves a Push's
+    // constant index when every reachable path agrees on the pool.
     let resolved_pools = if strict { Vec::new() } else { resolve_pools(list) };
-    let preserve_pools = !strict && list.actions.iter().enumerate().any(|(i, action)| {
-        let Op::Push { values, .. } = &action.op else { return false; };
-        !action.ignored && values.iter().any(|value| match value {
-            Value::Constant(index) => resolved_pools.get(i).copied().flatten()
-                .and_then(|pool| pool.get(*index as usize)).is_none(),
-            _ => false,
-        })
-    });
+    let preserve_pools = !strict && has_unresolved_constants(list, &resolved_pools);
     let mut lines = Vec::new();
     let mut scopes = vec![Registers::default()];
     let mut closes: Vec<BlockEnd> = Vec::new();
@@ -129,14 +71,7 @@ pub(in crate::diff) fn format_as2_pcode(
         }
         let regs = scopes.last_mut().expect("the root scope stays open");
         let text = if strict {
-            let source = match target.and_then(damaged_target_text) {
-                Some(label) if matches!(a.op, Op::Jump { .. } | Op::If { .. }) => {
-                    let opcode = if matches!(a.op, Op::Jump { .. }) { "Jump" } else { "If" };
-                    format!("{opcode} {label}")
-                }
-                _ => action_source(a),
-            };
-            format!("loc{} {source}", format_address(a.address))
+            format_strict_action(a, target)
         } else {
             normalized(
                 a,
@@ -146,36 +81,7 @@ pub(in crate::diff) fn format_as2_pcode(
             )
         };
         lines.push(text);
-        if let Some(sizes) = a.container_sizes() {
-            let mut sections = Vec::new();
-            if let Op::Try(t) = &a.op {
-                if t.catch_flag {
-                    sections.push(Some("Catch"));
-                }
-                if t.finally_flag {
-                    sections.push(Some("Finally"));
-                }
-            }
-            sections.push(None);
-            let function = matches!(a.op, Op::DefineFunction { .. } | Op::DefineFunction2(_));
-            if function {
-                scopes.push(Registers::for_function(a));
-            }
-            let mut address = a.address.saturating_add(a.total_len());
-            let ends: Vec<_> = sizes
-                .into_iter()
-                .zip(sections)
-                .map(|(size, next)| {
-                    address = address.saturating_add(size);
-                    BlockEnd {
-                        address,
-                        next,
-                        function,
-                    }
-                })
-                .collect();
-            closes.extend(ends.into_iter().rev());
-        }
+        push_container_ends(a, &mut closes, &mut scopes);
     }
     while !closes.is_empty() {
         close(&mut closes, &mut scopes, &mut lines);
@@ -184,6 +90,149 @@ pub(in crate::diff) fn format_as2_pcode(
         lines.push(format!("{label}:"));
     }
     lines
+}
+
+/// Per action: `Some(classification, original record-space target)` for jumps, `None` for
+/// everything else. Legal targets translate into list addresses so they share the label set
+/// with the fixed-up store targets; damaged ones keep a classified marker.
+fn resolve_action_targets(
+    list: &ActionList,
+    raw: Option<(usize, &[u8])>,
+    raw_boundaries: Option<&BTreeSet<usize>>,
+) -> Vec<Option<u64>> {
+    let start = raw.map_or(0, |(start, _)| start);
+    let end = list
+        .actions
+        .last()
+        .map_or(0, |a| a.address.saturating_add(a.total_len()));
+    let offset_to_addr: FxHashMap<i64, u64> = list
+        .actions
+        .iter()
+        .map(|x| (x.file_offset, x.address))
+        .collect();
+    let classified: Vec<Option<(RawTarget, u64)>> = list
+        .actions
+        .iter()
+        .map(|a| classify_target(a, raw, raw_boundaries))
+        .collect();
+    list.actions
+        .iter()
+        .enumerate()
+        .map(|(i, a)| match classified[i] {
+            Some((RawTarget::Boundary, target)) => offset_to_addr
+                .get(&(start as i64 + target as i64))
+                .copied()
+                .or_else(|| a.target()),
+            // An unreadable raw record falls back to the fixed-up target; the store form
+            // (`store_size`) is the second choice for an action with no target at all.
+            Some((RawTarget::Unreadable, _)) | None => a.target().or_else(|| {
+                let target = i.checked_add(a.store_size()?)?.checked_add(1)?;
+                if target == list.actions.len() {
+                    Some(end)
+                } else {
+                    list.actions.get(target).map(|x| x.address)
+                }
+            }),
+            // Damaged raw targets keep their distinct classification; the fixed-up address
+            // would silently legalize them.
+            Some((kind, target)) => Some(damaged_target_address(kind, target)),
+        })
+        .collect()
+}
+
+/// Label text for every reachable target address.
+fn build_action_labels(
+    list: &ActionList,
+    targets: &[Option<u64>],
+    end: u64,
+    strict: bool,
+) -> BTreeMap<u64, String> {
+    let offsets: BTreeSet<_> = targets.iter().flatten().copied().collect();
+    offsets
+        .into_iter()
+        .enumerate()
+        .map(|(id, address)| {
+            let label = if strict {
+                format!("loc{}", format_address(address))
+            } else if let Some(text) = damaged_target_text(address) {
+                text
+            } else if address == end || list.index_of_address(address).is_some() {
+                format!("L{id}")
+            } else {
+                format!("invalid-loc{}", format_address(address))
+            };
+            (address, label)
+        })
+        .collect()
+}
+
+/// Whether any `Push` carries a constant index the pool dataflow could not resolve, in which
+/// case the attached `ConstantPool` actions must stay visible.
+fn has_unresolved_constants(list: &ActionList, resolved_pools: &[Option<&[String]>]) -> bool {
+    list.actions.iter().enumerate().any(|(i, action)| {
+        let Op::Push { values, .. } = &action.op else {
+            return false;
+        };
+        !action.ignored
+            && values.iter().any(|value| match value {
+                Value::Constant(index) => resolved_pools
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .and_then(|pool| pool.get(*index as usize))
+                    .is_none(),
+                _ => false,
+            })
+    })
+}
+
+/// Strict rendering: every action keeps its raw address, and a damaged jump target shows as a
+/// classified marker rather than the silently legalized fixed-up address.
+fn format_strict_action(a: &Action, target: Option<u64>) -> String {
+    let source = match target.and_then(damaged_target_text) {
+        Some(label) if matches!(a.op, Op::Jump { .. } | Op::If { .. }) => {
+            let opcode = if matches!(a.op, Op::Jump { .. }) { "Jump" } else { "If" };
+            format!("{opcode} {label}")
+        }
+        _ => action_source(a),
+    };
+    format!("loc{} {source}", format_address(a.address))
+}
+
+/// Push the block ends of a container action, innermost first, and open a fresh register
+/// scope when the container is a function body.
+fn push_container_ends(a: &Action, closes: &mut Vec<BlockEnd>, scopes: &mut Vec<Registers>) {
+    let Some(sizes) = a.container_sizes() else {
+        return;
+    };
+    let mut sections = Vec::new();
+    if let Op::Try(t) = &a.op {
+        if t.catch_flag {
+            sections.push(Some("Catch"));
+        }
+        if t.finally_flag {
+            sections.push(Some("Finally"));
+        }
+    }
+    sections.push(None);
+    let function = matches!(a.op, Op::DefineFunction { .. } | Op::DefineFunction2(_));
+    if function {
+        scopes.push(Registers::for_function(a));
+    }
+    let mut address = a.address.saturating_add(a.total_len());
+    let ends: Vec<_> = sizes
+        .into_iter()
+        .zip(sections)
+        .map(|(size, next)| {
+            address = address.saturating_add(size);
+            BlockEnd {
+                address,
+                next,
+                function,
+            }
+        })
+        .collect();
+    closes.extend(ends.into_iter().rev());
 }
 
 /// High-range address reserved for a damaged raw target, so it can join the label map
@@ -245,28 +294,12 @@ fn resolve_pools(list: &ActionList) -> Vec<Option<&[String]>> {
         return Vec::new();
     }
     let n = actions.len();
-    let mut addr_to_index: FxHashMap<u64, usize> = FxHashMap::with_capacity_and_hasher(n, Default::default());
+    let mut addr_to_index: FxHashMap<u64, usize> =
+        FxHashMap::with_capacity_and_hasher(n, Default::default());
     for (i, a) in actions.iter().enumerate() {
         addr_to_index.entry(a.address).or_insert(i);
     }
-
-    // Pools with equal contents resolve identical indices, so intern them by content. The
-    // strings come from the SWF, so use the random-keyed standard map rather than a fixed-seed
-    // hasher.
-    let mut pools: Vec<&[String]> = Vec::new();
-    let mut pool_of_action: Vec<Option<usize>> = vec![None; n];
-    {
-        let mut by_content: HashMap<&[String], usize> = HashMap::new();
-        for (i, a) in actions.iter().enumerate() {
-            let Op::ConstantPool(c) = &a.op else { continue };
-            let id = *by_content.entry(c.as_slice()).or_insert_with(|| {
-                let id = pools.len();
-                pools.push(c.as_slice());
-                id
-            });
-            pool_of_action[i] = Some(id);
-        }
-    }
+    let (pools, pool_of_action) = intern_action_pools(actions);
 
     // Innermost region each action belongs to: fallthrough stops at a region end instead of
     // stepping into a sibling block or the action after a container.
@@ -280,77 +313,13 @@ fn resolve_pools(list: &ActionList) -> Vec<Option<&[String]>> {
     work.push_back(0);
     while let Some(i) = work.pop_front() {
         let entry = incoming[i].expect("queued actions have a state");
-        let action = &actions[i];
-        let out = match &action.op {
+        let out = match &actions[i].op {
             Op::ConstantPool(_) => pool_of_action[i].map_or(PoolFlow::Ambiguous, PoolFlow::One),
             // Unknown control flow can re-enter any region, even a previously processed block.
             Op::Unknown(_) => return Vec::new(),
             _ => entry,
         };
-        let fallthrough = action.address.saturating_add(action.total_len());
-        let mut edges: Vec<(usize, PoolFlow)> = Vec::with_capacity(4);
-        match &action.op {
-            Op::End => {}
-            Op::Jump { .. } => {
-                if let Some(&j) = action.target().and_then(|t| addr_to_index.get(&t)) {
-                    edges.push((j, out));
-                }
-            }
-            Op::If { .. } => {
-                if fallthrough < region_end[i] {
-                    if let Some(&j) = addr_to_index.get(&fallthrough) {
-                        edges.push((j, out));
-                    }
-                }
-                if let Some(&j) = action.target().and_then(|t| addr_to_index.get(&t)) {
-                    edges.push((j, out));
-                }
-            }
-            Op::WaitForFrame { skip, .. } | Op::WaitForFrame2 { skip } => {
-                if fallthrough < region_end[i] {
-                    if let Some(&j) = addr_to_index.get(&fallthrough) {
-                        edges.push((j, out));
-                    }
-                }
-                // The skip store counts actions; `fix_action_list` already rewrote it.
-                if let Some(j) = i.checked_add(*skip).and_then(|j| j.checked_add(1)) {
-                    if j < n {
-                        edges.push((j, out));
-                    }
-                }
-            }
-            _ if action.is_exit() => {}
-            _ => {
-                if let Some(sizes) = action.container_sizes() {
-                    let is_try = matches!(action.op, Op::Try(_));
-                    let mut cursor = fallthrough;
-                    for (section, size) in sizes.into_iter().enumerate() {
-                        if size != 0 {
-                            if let Some(&j) = addr_to_index.get(&cursor) {
-                                // Exception edges can enter catch/finally after any pool change
-                                // inside the try body, so those entries abstain.
-                                let state = if is_try && section > 0 { PoolFlow::Ambiguous } else { out };
-                                edges.push((j, state));
-                            }
-                        }
-                        cursor = cursor.saturating_add(size);
-                    }
-                    // Execution resumes after the whole container. A `Try` block's handlers and
-                    // a `With` body may have changed the pool by then, so abstain unless the
-                    // block is empty; a function body runs later and does not affect this flow.
-                    if let Some(&j) = addr_to_index.get(&cursor) {
-                        let inline = matches!(action.op, Op::Try(_) | Op::With { .. });
-                        let state = if inline && cursor > fallthrough { PoolFlow::Ambiguous } else { out };
-                        edges.push((j, state));
-                    }
-                } else if fallthrough < region_end[i] {
-                    if let Some(&j) = addr_to_index.get(&fallthrough) {
-                        edges.push((j, out));
-                    }
-                }
-            }
-        }
-        for (j, state) in edges {
+        for (j, state) in pool_successors(actions, i, out, &region_end, &addr_to_index) {
             let merged = match incoming[j] {
                 None => state,
                 Some(current) => join_pool(current, state),
@@ -368,6 +337,108 @@ fn resolve_pools(list: &ActionList) -> Vec<Option<&[String]>> {
             _ => None,
         })
         .collect()
+}
+
+/// Intern every `ConstantPool` payload by content, so pools with equal contents resolve
+/// identical indices.
+fn intern_action_pools(actions: &[Action]) -> (Vec<&[String]>, Vec<Option<usize>>) {
+    // The strings come from the SWF, so use the random-keyed standard map rather than a
+    // fixed-seed hasher.
+    let mut pools: Vec<&[String]> = Vec::new();
+    let mut pool_of_action: Vec<Option<usize>> = vec![None; actions.len()];
+    let mut by_content: HashMap<&[String], usize> = HashMap::new();
+    for (i, a) in actions.iter().enumerate() {
+        let Op::ConstantPool(c) = &a.op else { continue };
+        let id = *by_content.entry(c.as_slice()).or_insert_with(|| {
+            let id = pools.len();
+            pools.push(c.as_slice());
+            id
+        });
+        pool_of_action[i] = Some(id);
+    }
+    (pools, pool_of_action)
+}
+
+/// The control-flow successors of one action under the pool dataflow, each with the state it
+/// carries. Fallthrough stops at the region end, and catch/finally entries abstain because an
+/// exception can fire after any try action.
+fn pool_successors(
+    actions: &[Action],
+    i: usize,
+    out: PoolFlow,
+    region_end: &[u64],
+    addr_to_index: &FxHashMap<u64, usize>,
+) -> Vec<(usize, PoolFlow)> {
+    let action = &actions[i];
+    let fallthrough = action.address.saturating_add(action.total_len());
+    let mut edges: Vec<(usize, PoolFlow)> = Vec::with_capacity(4);
+    let fallthrough_edge = |edges: &mut Vec<(usize, PoolFlow)>| {
+        if fallthrough < region_end[i] {
+            if let Some(&j) = addr_to_index.get(&fallthrough) {
+                edges.push((j, out));
+            }
+        }
+    };
+    match &action.op {
+        Op::End => {}
+        Op::Jump { .. } => {
+            if let Some(&j) = action.target().and_then(|t| addr_to_index.get(&t)) {
+                edges.push((j, out));
+            }
+        }
+        Op::If { .. } => {
+            fallthrough_edge(&mut edges);
+            if let Some(&j) = action.target().and_then(|t| addr_to_index.get(&t)) {
+                edges.push((j, out));
+            }
+        }
+        Op::WaitForFrame { skip, .. } | Op::WaitForFrame2 { skip } => {
+            fallthrough_edge(&mut edges);
+            // The skip store counts actions; `fix_action_list` already rewrote it.
+            if let Some(j) = i.checked_add(*skip).and_then(|j| j.checked_add(1)) {
+                if j < actions.len() {
+                    edges.push((j, out));
+                }
+            }
+        }
+        _ if action.is_exit() => {}
+        _ => {
+            if let Some(sizes) = action.container_sizes() {
+                let is_try = matches!(action.op, Op::Try(_));
+                let mut cursor = fallthrough;
+                for (section, size) in sizes.into_iter().enumerate() {
+                    if size != 0 {
+                        if let Some(&j) = addr_to_index.get(&cursor) {
+                            // Exception edges can enter catch/finally after any pool change
+                            // inside the try body, so those entries abstain.
+                            let state = if is_try && section > 0 {
+                                PoolFlow::Ambiguous
+                            } else {
+                                out
+                            };
+                            edges.push((j, state));
+                        }
+                    }
+                    cursor = cursor.saturating_add(size);
+                }
+                // Execution resumes after the whole container. A `Try` block's handlers and
+                // a `With` body may have changed the pool by then, so abstain unless the
+                // block is empty; a function body runs later and does not affect this flow.
+                if let Some(&j) = addr_to_index.get(&cursor) {
+                    let inline = matches!(action.op, Op::Try(_) | Op::With { .. });
+                    let state = if inline && cursor > fallthrough {
+                        PoolFlow::Ambiguous
+                    } else {
+                        out
+                    };
+                    edges.push((j, state));
+                }
+            } else {
+                fallthrough_edge(&mut edges);
+            }
+        }
+    }
+    edges
 }
 
 /// Marks the innermost region end of every action. Container sections start at the header's
@@ -527,47 +598,51 @@ fn normalized(a: &Action, label: Option<&str>, regs: &mut Registers, pool: Optio
                 .join(", ");
             format!("Push {values}")
         }
-        Op::DefineFunction2(f) => {
-            let params = f
-                .params
-                .iter()
-                .enumerate()
-                .map(|(i, (reg, name))| {
-                    let register = if *reg == 0 {
-                        "local".into()
-                    } else {
-                        format!("p{}", i + 1)
-                    };
-                    format!("{register}:\"{}\"", escape_pcode(name))
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            let flags = [
-                (f.preload_this, "preload this"),
-                (f.suppress_this, "suppress this"),
-                (f.preload_arguments, "preload arguments"),
-                (f.suppress_arguments, "suppress arguments"),
-                (f.preload_super, "preload super"),
-                (f.suppress_super, "suppress super"),
-                (f.preload_root, "preload root"),
-                (f.preload_parent, "preload parent"),
-                (f.preload_global, "preload global"),
-            ];
-            let flags = flags
-                .into_iter()
-                .filter_map(|(on, name)| on.then_some(name))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!(
-                "DefineFunction2 \"{}\"({params}) [{flags}] {{",
-                escape_pcode(&f.name)
-            )
-        }
+        Op::DefineFunction2(f) => format_define_function2(f),
         Op::Try(t) if t.catch_flag && t.catch_in_register => {
             format!("Try {} {{", regs.name(t.catch_register))
         }
         _ => action_source(a),
     }
+}
+
+/// The header line of a `DefineFunction2` body: name, per-register parameter labels, and the
+/// enabled preload/suppress flags.
+fn format_define_function2(f: &DefineFunction2) -> String {
+    let params = f
+        .params
+        .iter()
+        .enumerate()
+        .map(|(i, (reg, name))| {
+            let register = if *reg == 0 {
+                "local".into()
+            } else {
+                format!("p{}", i + 1)
+            };
+            format!("{register}:\"{}\"", escape_pcode(name))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let flags = [
+        (f.preload_this, "preload this"),
+        (f.suppress_this, "suppress this"),
+        (f.preload_arguments, "preload arguments"),
+        (f.suppress_arguments, "suppress arguments"),
+        (f.preload_super, "preload super"),
+        (f.suppress_super, "suppress super"),
+        (f.preload_root, "preload root"),
+        (f.preload_parent, "preload parent"),
+        (f.preload_global, "preload global"),
+    ];
+    let flags = flags
+        .into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "DefineFunction2 \"{}\"({params}) [{flags}] {{",
+        escape_pcode(&f.name)
+    )
 }
 
 #[cfg(test)]

@@ -47,7 +47,8 @@ use std::sync::OnceLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::abc::names::NameCache;
-use crate::abc::{Abc, TraitData};
+use crate::abc::opcodes::Disassembly;
+use crate::abc::{Abc, Trait, TraitData};
 
 use super::decode_body;
 
@@ -82,132 +83,9 @@ struct Label {
 impl MethodIdentities {
     pub(super) fn new(abc: &Abc, names: &NameCache) -> Self {
         let method_count = abc.methods.len();
-
-        let class_count = abc.instances.len().max(abc.classes.len());
-        let mut class_labels = Vec::with_capacity(class_count);
-        let mut seen_class_labels: HashMap<String, usize> = HashMap::new();
-        for class in 0..class_count {
-            let base = abc.instances.get(class).map_or_else(
-                || "@class".to_owned(),
-                |inst| names.multiname(abc, inst.name, true),
-            );
-            class_labels.push(next_label(base, &mut seen_class_labels));
-        }
-
-        let mut script_labels = Vec::with_capacity(abc.scripts.len());
-        let mut seen_script_labels: HashMap<String, usize> = HashMap::new();
-        for script in &abc.scripts {
-            let base = script
-                .traits
-                .iter()
-                .filter(|t| matches!(t.data, TraitData::Class { .. }))
-                .map(|t| names.multiname(abc, t.name, true))
-                .min()
-                .or_else(|| {
-                    script
-                        .traits
-                        .iter()
-                        .map(|t| names.multiname(abc, t.name, true))
-                        .min()
-                })
-                .unwrap_or_else(|| {
-                    abc.methods
-                        .get(script.init)
-                        .filter(|m| m.name != 0)
-                        .map_or_else(|| "@script".to_owned(), |m| super::string_text(abc, m.name))
-                });
-            script_labels.push(next_label(base, &mut seen_script_labels));
-        }
-
-        let mut anchors: FxHashMap<usize, Anchor> = FxHashMap::default();
-
-        for (script, label) in abc.scripts.iter().zip(&script_labels) {
-            record_anchor(
-                &mut anchors,
-                method_count,
-                script.init,
-                format!("script|{}|init", label_field(label)),
-            );
-            let mut owner_dups: HashMap<(u8, String), usize> = HashMap::new();
-            for t in &script.traits {
-                let Some(method) = t.method() else {
-                    continue;
-                };
-                let qname = names.multiname(abc, t.name, true);
-                let occurrence = next_occurrence(&mut owner_dups, (t.kind(), qname.clone()));
-                record_anchor(
-                    &mut anchors,
-                    method_count,
-                    method,
-                    format!(
-                        "script|{}|{}|{}{}",
-                        label_field(label),
-                        t.kind_name(),
-                        escaped(&qname),
-                        duplicate_field(occurrence)
-                    ),
-                );
-            }
-        }
-
-        for (class, label) in class_labels.iter().enumerate() {
-            if let Some(instance) = abc.instances.get(class) {
-                record_anchor(
-                    &mut anchors,
-                    method_count,
-                    instance.iinit,
-                    format!("class|{}|iinit", label_field(label)),
-                );
-                let mut owner_dups: HashMap<(u8, String), usize> = HashMap::new();
-                for t in &instance.traits {
-                    let Some(method) = t.method() else {
-                        continue;
-                    };
-                    let qname = names.multiname(abc, t.name, true);
-                    let occurrence = next_occurrence(&mut owner_dups, (t.kind(), qname.clone()));
-                    record_anchor(
-                        &mut anchors,
-                        method_count,
-                        method,
-                        format!(
-                            "class|{}|{}|{}{}",
-                            label_field(label),
-                            t.kind_name(),
-                            escaped(&qname),
-                            duplicate_field(occurrence)
-                        ),
-                    );
-                }
-            }
-            if let Some(class_info) = abc.classes.get(class) {
-                record_anchor(
-                    &mut anchors,
-                    method_count,
-                    class_info.cinit,
-                    format!("class|{}|cinit", label_field(label)),
-                );
-                let mut owner_dups: HashMap<(u8, String), usize> = HashMap::new();
-                for t in &class_info.traits {
-                    let Some(method) = t.method() else {
-                        continue;
-                    };
-                    let qname = names.multiname(abc, t.name, true);
-                    let occurrence = next_occurrence(&mut owner_dups, (t.kind(), qname.clone()));
-                    record_anchor(
-                        &mut anchors,
-                        method_count,
-                        method,
-                        format!(
-                            "class|{}|static|{}|{}{}",
-                            label_field(label),
-                            t.kind_name(),
-                            escaped(&qname),
-                            duplicate_field(occurrence)
-                        ),
-                    );
-                }
-            }
-        }
+        let class_labels = build_class_labels(abc, names);
+        let script_labels = build_script_labels(abc, names);
+        let anchors = collect_anchors(abc, names, &script_labels, &class_labels);
 
         let mut ids: Vec<Option<Identity>> = (0..method_count).map(|_| None).collect();
         for (&method, anchor) in &anchors {
@@ -221,104 +99,13 @@ impl MethodIdentities {
         // own children would only gain one by falling back, which the orphan form already covers.
         // All bodies are decoded here, before any identity is derived from a closure path, so
         // resolution is independent of traversal order.
-        let mut edges: FxHashMap<usize, Vec<(usize, usize)>> = FxHashMap::default();
-        let mut parents = vec![0usize; method_count];
-        let mut scanned = vec![false; method_count];
-        let mut stack: Vec<usize> = anchors
-            .iter()
-            .filter(|(_, a)| matches!(a, Anchor::One(_)))
-            .map(|(&m, _)| m)
-            .collect();
-        let mut seen_children: FxHashSet<usize> = FxHashSet::default();
-
-        while let Some(parent) = stack.pop() {
-            if std::mem::replace(&mut scanned[parent], true) {
-                continue;
-            }
-            let Some(body) = abc.body(parent) else {
-                continue;
-            };
-            let disassembly = decode_body(abc, body);
-            seen_children.clear();
-            let mut child_edges: Vec<(usize, usize)> = Vec::new();
-            let mut ordinal = 0usize;
-            for item in &disassembly.items {
-                let Some(ins) = item.as_instruction() else {
-                    continue;
-                };
-                if ins.code != NEWFUNCTION {
-                    continue;
-                }
-                let position = ordinal;
-                ordinal += 1;
-                let Some(&raw_child) = ins.operands.first() else {
-                    continue;
-                };
-                let Ok(child) = usize::try_from(raw_child) else {
-                    continue;
-                };
-                if child >= method_count || !seen_children.insert(child) {
-                    continue;
-                }
-                child_edges.push((child, position));
-            }
-            for &(child, _) in &child_edges {
-                parents[child] += 1;
-                if !scanned[child] && !matches!(anchors.get(&child), Some(Anchor::Many)) {
-                    stack.push(child);
-                }
-            }
-            if !child_edges.is_empty() {
-                edges.insert(parent, child_edges);
-            }
-        }
+        let (edges, parents) = collect_closure_edges(abc, method_count, &anchors);
 
         // Resolve closure identities only along unique-parent chains that start at an anchor.
         // Unreachable methods, and cycles of mutual `newfunction` references with no anchored
         // entry, stay unresolved and take the orphan form.
-        let mut pending: Vec<usize> = anchors
-            .iter()
-            .filter(|(_, a)| matches!(a, Anchor::One(_)))
-            .map(|(&m, _)| m)
-            .collect();
-        while let Some(parent) = pending.pop() {
-            let Some(parent_edges) = edges.get(&parent) else {
-                continue;
-            };
-            for &(child, ordinal) in parent_edges {
-                if ids[child].is_some()
-                    || parents[child] != 1
-                    || matches!(anchors.get(&child), Some(Anchor::Many))
-                {
-                    continue;
-                }
-                ids[child] = Some(Identity::Closure {
-                    parent,
-                    ordinal,
-                    text: OnceLock::new(),
-                });
-                pending.push(child);
-            }
-        }
-
-        let mut signature_occurrences: HashMap<String, usize> = HashMap::new();
-        for (method, identity) in ids.iter_mut().enumerate() {
-            if identity.is_some() {
-                continue;
-            }
-            let signature =
-                crate::diff::index::scripts::method_signature(abc, names, method, false);
-            let occurrence = {
-                let counter = signature_occurrences.entry(signature.clone()).or_insert(0);
-                *counter += 1;
-                *counter
-            };
-            *identity = Some(Identity::Named(format!(
-                "orphan|{}|#{occurrence}",
-                escaped(&signature)
-            )));
-        }
-
+        resolve_closures(&mut ids, &anchors, &edges, &parents);
+        fill_orphan_identities(abc, names, &mut ids);
         Self { ids }
     }
 
@@ -348,6 +135,280 @@ impl MethodIdentities {
                 }
             })),
         }
+    }
+}
+
+/// Labels for every class record, numbered by definition order so duplicate names stay distinct.
+fn build_class_labels(abc: &Abc, names: &NameCache) -> Vec<Label> {
+    let class_count = abc.instances.len().max(abc.classes.len());
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    (0..class_count)
+        .map(|class| {
+            let base = abc.instances.get(class).map_or_else(
+                || "@class".to_owned(),
+                |inst| names.multiname(abc, inst.name, true),
+            );
+            next_label(base, &mut seen)
+        })
+        .collect()
+}
+
+/// Labels for every script: its first `Class` trait's QName, else the first trait's, else the
+/// initializer's name, else `@script`.
+fn build_script_labels(abc: &Abc, names: &NameCache) -> Vec<Label> {
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    abc.scripts
+        .iter()
+        .map(|script| {
+            let base = script
+                .traits
+                .iter()
+                .filter(|t| matches!(t.data, TraitData::Class { .. }))
+                .map(|t| names.multiname(abc, t.name, true))
+                .min()
+                .or_else(|| {
+                    script
+                        .traits
+                        .iter()
+                        .map(|t| names.multiname(abc, t.name, true))
+                        .min()
+                })
+                .unwrap_or_else(|| {
+                    abc.methods
+                        .get(script.init)
+                        .filter(|m| m.name != 0)
+                        .map_or_else(|| "@script".to_owned(), |m| super::string_text(abc, m.name))
+                });
+            next_label(base, &mut seen)
+        })
+        .collect()
+}
+
+/// One anchor per method-bearing trait, plus an anchor for every script/class initializer.
+fn collect_anchors(
+    abc: &Abc,
+    names: &NameCache,
+    script_labels: &[Label],
+    class_labels: &[Label],
+) -> FxHashMap<usize, Anchor> {
+    let method_count = abc.methods.len();
+    let mut anchors: FxHashMap<usize, Anchor> = FxHashMap::default();
+
+    for (script, label) in abc.scripts.iter().zip(script_labels) {
+        record_anchor(
+            &mut anchors,
+            method_count,
+            script.init,
+            format!("script|{}|init", label_field(label)),
+        );
+        record_trait_anchors(
+            abc,
+            names,
+            &script.traits,
+            method_count,
+            &format!("script|{}", label_field(label)),
+            &mut anchors,
+        );
+    }
+
+    for (class, label) in class_labels.iter().enumerate() {
+        if let Some(instance) = abc.instances.get(class) {
+            record_anchor(
+                &mut anchors,
+                method_count,
+                instance.iinit,
+                format!("class|{}|iinit", label_field(label)),
+            );
+            record_trait_anchors(
+                abc,
+                names,
+                &instance.traits,
+                method_count,
+                &format!("class|{}", label_field(label)),
+                &mut anchors,
+            );
+        }
+        if let Some(class_info) = abc.classes.get(class) {
+            record_anchor(
+                &mut anchors,
+                method_count,
+                class_info.cinit,
+                format!("class|{}|cinit", label_field(label)),
+            );
+            record_trait_anchors(
+                abc,
+                names,
+                &class_info.traits,
+                method_count,
+                &format!("class|{}|static", label_field(label)),
+                &mut anchors,
+            );
+        }
+    }
+    anchors
+}
+
+/// One anchor per method-bearing trait of one scope (`script|<label>`, `class|<label>`, or
+/// `class|<label>|static`), numbering owners that repeat inside the same scope.
+fn record_trait_anchors(
+    abc: &Abc,
+    names: &NameCache,
+    traits: &[Trait],
+    method_count: usize,
+    scope: &str,
+    anchors: &mut FxHashMap<usize, Anchor>,
+) {
+    let mut owner_dups: HashMap<(u8, String), usize> = HashMap::new();
+    for t in traits {
+        let Some(method) = t.method() else {
+            continue;
+        };
+        let qname = names.multiname(abc, t.name, true);
+        let occurrence = next_occurrence(&mut owner_dups, (t.kind(), qname.clone()));
+        record_anchor(
+            anchors,
+            method_count,
+            method,
+            format!(
+                "{}|{}|{}{}",
+                scope,
+                t.kind_name(),
+                escaped(&qname),
+                duplicate_field(occurrence)
+            ),
+        );
+    }
+}
+
+/// `newfunction` edges of one method body: the child method index plus the ordinal of the
+/// instruction among that body's `newfunction`s.
+type ClosureEdges = FxHashMap<usize, Vec<(usize, usize)>>;
+
+/// Every `newfunction` edge reachable from an anchored method, with the parent-reference count
+/// of each child used to detect chains with more than one owner.
+fn collect_closure_edges(
+    abc: &Abc,
+    method_count: usize,
+    anchors: &FxHashMap<usize, Anchor>,
+) -> (ClosureEdges, Vec<usize>) {
+    let mut edges: ClosureEdges = FxHashMap::default();
+    let mut parents = vec![0usize; method_count];
+    let mut scanned = vec![false; method_count];
+    let mut stack = anchored_methods(anchors);
+    let mut seen_children: FxHashSet<usize> = FxHashSet::default();
+
+    while let Some(parent) = stack.pop() {
+        if std::mem::replace(&mut scanned[parent], true) {
+            continue;
+        }
+        let Some(body) = abc.body(parent) else {
+            continue;
+        };
+        let disassembly = decode_body(abc, body);
+        seen_children.clear();
+        let child_edges = scan_newfunction_edges(&disassembly, method_count, &mut seen_children);
+        for &(child, _) in &child_edges {
+            parents[child] += 1;
+            if !scanned[child] && !matches!(anchors.get(&child), Some(Anchor::Many)) {
+                stack.push(child);
+            }
+        }
+        if !child_edges.is_empty() {
+            edges.insert(parent, child_edges);
+        }
+    }
+    (edges, parents)
+}
+
+/// The `newfunction` (`0x40`) targets of one body, in instruction order, paired with the
+/// ordinal of that instruction among the body's `newfunction`s.
+fn scan_newfunction_edges(
+    disassembly: &Disassembly,
+    method_count: usize,
+    seen_children: &mut FxHashSet<usize>,
+) -> Vec<(usize, usize)> {
+    let mut edges = Vec::new();
+    let mut ordinal = 0usize;
+    for item in &disassembly.items {
+        let Some(ins) = item.as_instruction() else {
+            continue;
+        };
+        if ins.code != NEWFUNCTION {
+            continue;
+        }
+        let position = ordinal;
+        ordinal += 1;
+        let Some(&raw_child) = ins.operands.first() else {
+            continue;
+        };
+        let Ok(child) = usize::try_from(raw_child) else {
+            continue;
+        };
+        if child >= method_count || !seen_children.insert(child) {
+            continue;
+        }
+        edges.push((child, position));
+    }
+    edges
+}
+
+/// Methods that own exactly one structural anchor and may therefore root a closure subtree.
+fn anchored_methods(anchors: &FxHashMap<usize, Anchor>) -> Vec<usize> {
+    anchors
+        .iter()
+        .filter(|(_, anchor)| matches!(anchor, Anchor::One(_)))
+        .map(|(&method, _)| method)
+        .collect()
+}
+
+/// Give every `newfunction` target a closure identity when its parent chain is unambiguous.
+fn resolve_closures(
+    ids: &mut [Option<Identity>],
+    anchors: &FxHashMap<usize, Anchor>,
+    edges: &ClosureEdges,
+    parents: &[usize],
+) {
+    let mut pending = anchored_methods(anchors);
+    while let Some(parent) = pending.pop() {
+        let Some(parent_edges) = edges.get(&parent) else {
+            continue;
+        };
+        for &(child, ordinal) in parent_edges {
+            if ids[child].is_some()
+                || parents[child] != 1
+                || matches!(anchors.get(&child), Some(Anchor::Many))
+            {
+                continue;
+            }
+            ids[child] = Some(Identity::Closure {
+                parent,
+                ordinal,
+                text: OnceLock::new(),
+            });
+            pending.push(child);
+        }
+    }
+}
+
+/// Methods without an unambiguous owner fall back to their canonical signature plus an
+/// occurrence ordinal among methods sharing that signature.
+fn fill_orphan_identities(abc: &Abc, names: &NameCache, ids: &mut [Option<Identity>]) {
+    let mut signature_occurrences: HashMap<String, usize> = HashMap::new();
+    for (method, identity) in ids.iter_mut().enumerate() {
+        if identity.is_some() {
+            continue;
+        }
+        let signature =
+            crate::diff::index::scripts::method_signature(abc, names, method, false);
+        let occurrence = {
+            let counter = signature_occurrences.entry(signature.clone()).or_insert(0);
+            *counter += 1;
+            *counter
+        };
+        *identity = Some(Identity::Named(format!(
+            "orphan|{}|#{occurrence}",
+            escaped(&signature)
+        )));
     }
 }
 

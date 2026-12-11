@@ -14,25 +14,24 @@ mod slots;
 
 use std::borrow::Cow;
 use std::sync::OnceLock;
-use events::StringRef;
-pub(super) use body::{encode_body, render_body};
-pub(super) use events::CanonEncoder;
-
-pub(super) use slots::{declared_slot, effective_slots, SlotDispResolver};
-
-pub(super) use avm1::format_as2_pcode;
-
 
 use rustc_hash::FxHashMap;
 
 use crate::abc::names::NameCache;
-use method_identity::MethodIdentities;
 use crate::abc::opcodes::{
     decode_instruction_at_in, disassemble_checked_raw, target_i64, Dialect, DisasmItem, Disassembly,
     Instruction, Operand,
 };
 use crate::abc::{Abc, MethodBody};
 use crate::action::{ActionList, Op, Value};
+
+use self::events::StringRef;
+use self::method_identity::MethodIdentities;
+
+pub(super) use self::avm1::format_as2_pcode;
+pub(super) use self::body::{encode_body, render_body};
+pub(super) use self::events::CanonEncoder;
+pub(super) use self::slots::{declared_slot, effective_slots, SlotDispResolver};
 
 const CANON_NAN64: u64 = 0x7ff8_0000_0000_0000;
 const CANON_NAN32: u32 = 0x7fc0_0000;
