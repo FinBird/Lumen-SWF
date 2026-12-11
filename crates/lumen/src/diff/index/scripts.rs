@@ -14,7 +14,7 @@ use crate::names::Names;
 use crate::{Swf, Tag};
 
 use crate::diff::index::{CanonicalId, IdMap, Side};
-use crate::diff::match_::{self, Pair, ScriptFingerprint};
+use crate::diff::align::{self, Pair, ScriptFingerprint};
 use crate::diff::pcode_norm::{
     as3_body_fingerprint, decode_body, declared_slot, effective_slots, encode_body, render_body,
     string_ref, string_text, AbcFastPools, CanonEncoder, MethodIds,
@@ -371,7 +371,7 @@ impl<'a> As3PairIndex<'a> {
         let old_stubs = finalize_stubs(raw_old);
         let new_stubs = finalize_stubs(raw_new);
 
-        let pairs = match_::align(
+        let pairs = align::align(
             &old_stubs,
             &new_stubs,
             opts.rename_threshold_bps,

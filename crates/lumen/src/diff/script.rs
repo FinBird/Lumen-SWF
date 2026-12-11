@@ -17,7 +17,7 @@ use super::index::scripts::{
 };
 use super::index::{IdMap, Side};
 use super::line_diff::{diff_lines, diff_lines_by_key};
-use super::match_::{self, Pair, ScriptFingerprint};
+use super::align::{self, Pair, ScriptFingerprint};
 use super::pcode_norm::{as2_fingerprint, format_as2_pcode, pcode_similarity_bps, CanonEncoder};
 use super::{
     matches_filter, CodeViewDiff, CodeViewKind, DiffOptions, DiffReport, FallbackReason, FieldChange,
@@ -1148,7 +1148,7 @@ fn diff_as2(
         }
         f
     };
-    let pairs = match_::align(
+    let pairs = align::align(
         &a,
         &b,
         opts.rename_threshold_bps,

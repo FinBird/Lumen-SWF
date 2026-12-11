@@ -1,10 +1,10 @@
 //! Compare SWF headers, assets, and scripts and render deterministic plain-text diffs.
 
+mod align;
 mod ast;
 mod image;
 mod index;
 mod line_diff;
-mod match_;
 mod pcode_norm;
 mod render;
 mod script;
