@@ -166,35 +166,35 @@ pub(super) fn format_unified(report: &DiffReport, out: &mut dyn Write, summary_l
         match &asset.change {
             AssetChange::Added {
                 new_id,
-                new_sha256,
+                new_hash,
                 new_bytes,
             } => {
                 writeln!(
                     out,
-                    "+ {kind} {key} ({} bytes, sha256 {}, id {})",
+                    "+ {kind} {key} ({} bytes, blake3 {}, id {})",
                     new_bytes,
-                    plain(new_sha256),
+                    plain(new_hash),
                     id(*new_id)
                 )?;
             }
             AssetChange::Removed {
                 old_id,
-                old_sha256,
+                old_hash,
                 old_bytes,
             } => {
                 writeln!(
                     out,
-                    "- {kind} {key} ({} bytes, sha256 {}, id {})",
+                    "- {kind} {key} ({} bytes, blake3 {}, id {})",
                     old_bytes,
-                    plain(old_sha256),
+                    plain(old_hash),
                     id(*old_id)
                 )?;
             }
             AssetChange::Modified {
                 old_id,
                 new_id,
-                old_sha256,
-                new_sha256,
+                old_hash,
+                new_hash,
                 old_bytes,
                 new_bytes,
                 details,
@@ -202,14 +202,14 @@ pub(super) fn format_unified(report: &DiffReport, out: &mut dyn Write, summary_l
                 image,
             } => {
                 writeln!(out, "~ {kind} {key}")?;
-                writeln!(out, "- {} bytes, sha256 {}, id {}", old_bytes, plain(old_sha256), id(*old_id))?;
-                writeln!(out, "+ {} bytes, sha256 {}, id {}", new_bytes, plain(new_sha256), id(*new_id))?;
+                writeln!(out, "- {} bytes, blake3 {}, id {}", old_bytes, plain(old_hash), id(*old_id))?;
+                writeln!(out, "+ {} bytes, blake3 {}, id {}", new_bytes, plain(new_hash), id(*new_id))?;
                 write_fields(details, out)?;
                 write_hunks(text_hunks, out)?;
                 write_image(image.as_ref(), out)?;
             }
-            AssetChange::IdShifted { old_id, new_id, sha256 } => {
-                writeln!(out, "~ {kind} {key} (id {old_id} -> {new_id}, sha256 {})", plain(sha256))?;
+            AssetChange::IdShifted { old_id, new_id, hash } => {
+                writeln!(out, "~ {kind} {key} (id {old_id} -> {new_id}, blake3 {})", plain(hash))?;
             }
         }
     }

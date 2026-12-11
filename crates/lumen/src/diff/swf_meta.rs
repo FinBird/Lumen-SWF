@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use sha2::{Digest, Sha256};
 
 use crate::abc::{tag_abc, tag_name_range, Abc, ParseNotes};
 use crate::io::Reader;
@@ -11,6 +10,7 @@ use crate::types::Rgba;
 use crate::Swf;
 
 use super::index::{CanonicalId, IdMap, Side};
+use super::util::{diff_field_maps, finalize_hex, hash_hex, hex_bytes};
 use super::{
     matches_filter, AbcMetaChange, AbcMetaDiff, BindingChange, BindingDiff, BindingKind,
     DiffOptions, DiffReport, FieldChange,
@@ -707,7 +707,7 @@ struct AbcContainerInfo {
     tag_kind: &'static str,
     flags: Option<String>,
     name: Option<String>,
-    name_raw_sha256: Option<String>,
+    name_raw_hash: Option<String>,
     abc: Option<AbcPayloadInfo>,
 }
 
@@ -727,8 +727,8 @@ impl AbcContainerInfo {
         if let Some(name) = &self.name {
             map.insert("name".to_string(), name.clone());
         }
-        if let Some(raw) = &self.name_raw_sha256 {
-            map.insert("name_raw_sha256".to_string(), raw.clone());
+        if let Some(raw) = &self.name_raw_hash {
+            map.insert("name_raw_hash".to_string(), raw.clone());
         }
         map
     }
@@ -756,7 +756,7 @@ fn inspect_abc_container(tag: &Tag) -> AbcContainerInfo {
         None
     };
 
-    let (name, name_raw_sha256, raw_abc) = match tag.code {
+    let (name, name_raw_hash, raw_abc) = match tag.code {
         code::DO_ABC => (None, None, Some(&tag.body[..])),
         code::DO_ABC2 => {
             if let Some((start, len)) = tag_name_range(tag) {
@@ -765,7 +765,7 @@ fn inspect_abc_container(tag: &Tag) -> AbcContainerInfo {
                     Ok(s) => (s.to_owned(), None),
                     Err(_) => (
                         String::from_utf8_lossy(raw_name).into_owned(),
-                        Some(sha256_hex(raw_name)),
+                        Some(hash_hex(raw_name)),
                     ),
                 };
                 (Some(decoded), raw_hash, Some(&tag.body[start + len + 1..]))
@@ -791,7 +791,7 @@ fn inspect_abc_container(tag: &Tag) -> AbcContainerInfo {
         tag_kind,
         flags,
         name,
-        name_raw_sha256,
+        name_raw_hash,
         abc,
     }
 }
@@ -833,60 +833,18 @@ fn lossy_strings_digest(abc_bytes: &[u8], notes: &ParseNotes) -> Option<String> 
     if notes.lossy_strings.is_empty() {
         return None;
     }
-    let mut hasher = Sha256::new();
+    let mut hasher = blake3::Hasher::new();
     for &(pool_idx, offset, len) in &notes.lossy_strings {
-        hasher.update((pool_idx as u64).to_le_bytes());
+        hasher.update(&(pool_idx as u64).to_le_bytes());
         let raw = abc_bytes.get(offset..offset + len).unwrap_or(&[]);
-        hasher.update((raw.len() as u64).to_le_bytes());
+        hasher.update(&(raw.len() as u64).to_le_bytes());
         hasher.update(raw);
     }
     Some(format!(
-        "{} (sha256 {})",
+        "{} (blake3 {})",
         notes.lossy_strings.len(),
-        digest_hex(hasher.finalize().into())
+        finalize_hex(hasher)
     ))
-}
-
-fn diff_field_maps(
-    old: &BTreeMap<String, String>,
-    new: &BTreeMap<String, String>,
-) -> Vec<FieldChange> {
-    let keys: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
-    keys.into_iter()
-        .filter_map(|field| {
-            let old_val = old.get(field).cloned().unwrap_or_default();
-            let new_val = new.get(field).cloned().unwrap_or_default();
-            (old_val != new_val).then(|| FieldChange {
-                field: field.clone(),
-                old: old_val,
-                new: new_val,
-            })
-        })
-        .collect()
-}
-
-fn hex_bytes(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    digest_hex(Sha256::digest(bytes).into())
-}
-
-fn digest_hex(digest: [u8; 32]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut buf = [0u8; 64];
-    for (i, &b) in digest.iter().enumerate() {
-        buf[i * 2] = HEX[(b >> 4) as usize];
-        buf[i * 2 + 1] = HEX[(b & 0x0f) as usize];
-    }
-    String::from_utf8(buf.to_vec()).unwrap()
 }
 
 #[cfg(test)]

@@ -578,7 +578,7 @@ fn paired_order_cannot_alias_an_unpaired_character_id() {
     assert_eq!(report.assets[0].key, "frames:root");
     assert!(matches!(
         &report.assets[0].change,
-        AssetChange::Modified { old_sha256, new_sha256, .. } if old_sha256 != new_sha256
+        AssetChange::Modified { old_hash, new_hash, .. } if old_hash != new_hash
     ));
 }
 
@@ -656,13 +656,13 @@ fn edited_renumbered_sprite_keeps_its_symbol_name() {
 
     let same_ids = named_sprite_swf(5, 7, 2);
     let same_ids_report = diff_swfs(&old, &same_ids, &opts).unwrap();
-    let AssetChange::Modified { new_sha256, .. } = &report.assets[0].change else {
+    let AssetChange::Modified { new_hash, .. } = &report.assets[0].change else {
         unreachable!();
     };
     assert!(
         matches!(
             &same_ids_report.assets[0].change,
-            AssetChange::Modified { new_sha256: same_ids_sha256, .. } if new_sha256 == same_ids_sha256
+            AssetChange::Modified { new_hash: same_ids_sha256, .. } if new_hash == same_ids_sha256
         ),
         "the normalized hash of the edited timeline must ignore file ids"
     );
@@ -708,7 +708,7 @@ fn companion_edits_and_id_shifts_are_mirror_symmetric() {
     ] {
         let AssetChange::Added {
             new_id,
-            new_sha256,
+            new_hash,
             new_bytes,
         } = change(a, key)
         else {
@@ -719,7 +719,7 @@ fn companion_edits_and_id_shifts_are_mirror_symmetric() {
             change(b, key),
             &AssetChange::Removed {
                 old_id: *new_id,
-                old_sha256: new_sha256.clone(),
+                old_hash: new_hash.clone(),
                 old_bytes: *new_bytes,
             }
         );
@@ -727,8 +727,8 @@ fn companion_edits_and_id_shifts_are_mirror_symmetric() {
     let AssetChange::Modified {
         old_id,
         new_id,
-        old_sha256,
-        new_sha256,
+        old_hash,
+        new_hash,
         old_bytes,
         new_bytes,
         details,
@@ -738,7 +738,7 @@ fn companion_edits_and_id_shifts_are_mirror_symmetric() {
     else {
         panic!("{forward:#?}");
     };
-    assert_ne!(old_sha256, new_sha256);
+    assert_ne!(old_hash, new_hash);
     assert!(!details.is_empty());
     assert!(text_hunks.is_empty());
     assert_eq!(
@@ -746,8 +746,8 @@ fn companion_edits_and_id_shifts_are_mirror_symmetric() {
         &AssetChange::Modified {
             old_id: *new_id,
             new_id: *old_id,
-            old_sha256: new_sha256.clone(),
-            new_sha256: old_sha256.clone(),
+            old_hash: new_hash.clone(),
+            new_hash: old_hash.clone(),
             old_bytes: *new_bytes,
             new_bytes: *old_bytes,
             details: details
@@ -765,7 +765,7 @@ fn companion_edits_and_id_shifts_are_mirror_symmetric() {
     let AssetChange::IdShifted {
         old_id: 20,
         new_id: 21,
-        sha256,
+        hash,
     } = change(&forward, "shifted")
     else {
         panic!("{forward:#?}");
@@ -775,7 +775,7 @@ fn companion_edits_and_id_shifts_are_mirror_symmetric() {
         &AssetChange::IdShifted {
             old_id: 21,
             new_id: 20,
-            sha256: sha256.clone()
+            hash: hash.clone()
         }
     );
 }

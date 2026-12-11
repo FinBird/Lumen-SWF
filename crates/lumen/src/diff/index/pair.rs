@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, VecDeque};
 use crate::export::Kind;
 use crate::render::Renderer;
 
+use crate::diff::util::diff_field_maps;
+
 use super::*;
 use crate::diff::line_diff::diff_lines;
 
@@ -248,7 +250,7 @@ pub(super) fn pair_assets<'a>(
                         && a.name.is_none()
                         && b.name.is_none()
                         && a.id != b.id
-                        && a.sha256 == b.sha256
+                        && a.hash == b.hash
                 }
                 _ => false,
             };
@@ -352,14 +354,14 @@ pub(super) fn pair_named<'a>(
     let mut new_slots: Vec<Option<AssetEntry<'a>>> = Vec::with_capacity(new_mid.len());
     for (idx, entry) in new_mid.into_iter().enumerate() {
         new_by_hash
-            .entry(entry.sha256.clone())
+            .entry(entry.hash.clone())
             .or_default()
             .push_back(idx);
         new_slots.push(Some(entry));
     }
     let mut old_rest = Vec::new();
     for entry in old_left {
-        if let Some(queue) = new_by_hash.get_mut(&entry.sha256) {
+        if let Some(queue) = new_by_hash.get_mut(&entry.hash) {
             if let Some(idx) = queue.pop_front() {
                 let other = new_slots[idx].take().unwrap();
                 record_pair(stage_pairs, entry, other);
@@ -393,13 +395,13 @@ pub(super) fn pair_unnamed<'a>(
     let mut new_hash: BTreeMap<(Kind, String), Vec<_>> = BTreeMap::new();
     for entry in old {
         old_hash
-            .entry((entry.kind, entry.sha256.clone()))
+            .entry((entry.kind, entry.hash.clone()))
             .or_default()
             .push(entry);
     }
     for entry in new {
         new_hash
-            .entry((entry.kind, entry.sha256.clone()))
+            .entry((entry.kind, entry.hash.clone()))
             .or_default()
             .push(entry);
     }
@@ -498,7 +500,7 @@ pub(super) fn normalize_entry(entry: &mut AssetEntry<'_>, version: u8, side: Sid
         ),
         _ => return,
     };
-    (entry.sha256, entry.bytes) =
+    (entry.hash, entry.bytes) =
         hash_with_companions(hash, &entry.companions, Some((side, id_map)));
 }
 
@@ -615,19 +617,19 @@ pub(super) fn compare_pair<'a>(
     report: &mut DiffReport,
 ) {
     let kind = old.kind;
-    if old.sha256 == new.sha256 {
+    if old.hash == new.hash {
         if old.id == new.id {
             return;
         }
         let (Some(old_id), Some(new_id)) = (old.id, new.id) else {
             return;
         };
-        record_id_shifted(kind, old_id, new_id, &new.sha256, key, opts, report);
+        record_id_shifted(kind, old_id, new_id, &new.hash, key, opts, report);
         return;
     }
     let old_meta = metadata_fields(old.tag, &old.companions);
     let new_meta = metadata_fields(new.tag, &new.companions);
-    let details = field_changes(&old_meta, &new_meta);
+    let details = diff_field_maps(&old_meta, &new_meta);
     let text_hunks = if opts.include_hunks {
         let old_text = lazy_text_lines(old, "old", old_swf, old_renderer, &mut report.warnings);
         let new_text = lazy_text_lines(new, "new", new_swf, new_renderer, &mut report.warnings);
@@ -661,8 +663,8 @@ pub(super) fn compare_pair<'a>(
         change: AssetChange::Modified {
             old_id: old.id,
             new_id: new.id,
-            old_sha256: old.sha256.clone(),
-            new_sha256: new.sha256.clone(),
+            old_hash: old.hash.clone(),
+            new_hash: new.hash.clone(),
             old_bytes: old.bytes,
             new_bytes: new.bytes,
             details,
@@ -677,7 +679,7 @@ pub(super) fn record_id_shifted(
     kind: Kind,
     old_id: u16,
     new_id: u16,
-    sha256: &str,
+    hash: &str,
     key: String,
     opts: &DiffOptions,
     report: &mut DiffReport,
@@ -689,7 +691,7 @@ pub(super) fn record_id_shifted(
             change: AssetChange::IdShifted {
                 old_id,
                 new_id,
-                sha256: sha256.to_string(),
+                hash: hash.to_string(),
             },
         });
         report.summary.modified += 1;
@@ -704,7 +706,7 @@ pub(super) fn record_removed(entry: &AssetEntry<'_>, key: String, report: &mut D
         key,
         change: AssetChange::Removed {
             old_id: entry.id,
-            old_sha256: entry.sha256.clone(),
+            old_hash: entry.hash.clone(),
             old_bytes: entry.bytes,
         },
     });
@@ -717,7 +719,7 @@ pub(super) fn record_added(entry: &AssetEntry<'_>, key: String, report: &mut Dif
         key,
         change: AssetChange::Added {
             new_id: entry.id,
-            new_sha256: entry.sha256.clone(),
+            new_hash: entry.hash.clone(),
             new_bytes: entry.bytes,
         },
     });
@@ -729,24 +731,6 @@ pub(super) fn base_key(entry: &AssetEntry<'_>) -> String {
         Some(id) => format!("{}:{}", entry.kind.dir(), id),
         None => format!("{}:root", entry.kind.dir()),
     })
-}
-
-pub(super) fn field_changes(
-    old: &BTreeMap<String, String>,
-    new: &BTreeMap<String, String>,
-) -> Vec<FieldChange> {
-    let keys: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
-    keys.into_iter()
-        .filter_map(|field| {
-            let old_value = old.get(field).cloned().unwrap_or_default();
-            let new_value = new.get(field).cloned().unwrap_or_default();
-            (old_value != new_value).then(|| FieldChange {
-                field: field.clone(),
-                old: old_value,
-                new: new_value,
-            })
-        })
-        .collect()
 }
 
 impl<'a> Outcome<'a> {

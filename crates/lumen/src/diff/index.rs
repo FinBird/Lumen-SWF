@@ -22,7 +22,6 @@ mod tag_slots;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sha2::{Digest, Sha256};
 
 use crate::export::Kind;
 use crate::names::Names;
@@ -34,10 +33,10 @@ use crate::Swf;
 use crate::types::Matrix;
 
 use self::hash::*;
+use super::util::{diff_field_maps, finalize_hex, update_framed};
 use self::pair::*;
 use super::{
     includes, matches_filter, AssetChange, AssetDiff, DiffKind, DiffOptions, DiffReport,
-    FieldChange,
 };
 
 /// Appends header and asset changes, then updates the summary and warnings.
@@ -230,28 +229,10 @@ fn header_fields(swf: &Swf) -> BTreeMap<&'static str, String> {
 }
 
 fn diff_header(old: &Swf, new: &Swf, report: &mut DiffReport) {
-    let old_fields = header_fields(old);
-    let new_fields = header_fields(new);
-    let keys: BTreeSet<&'static str> = old_fields
-        .keys()
-        .chain(new_fields.keys())
-        .copied()
-        .collect();
-    let mut changes = 0usize;
-    for field in keys {
-        let old_value = old_fields.get(field).cloned().unwrap_or_default();
-        let new_value = new_fields.get(field).cloned().unwrap_or_default();
-        if old_value != new_value {
-            changes += 1;
-            report.header.push(FieldChange {
-                field: field.to_string(),
-                old: old_value,
-                new: new_value,
-            });
-        }
-    }
+    let changes = diff_field_maps(&header_fields(old), &header_fields(new));
     // One `FieldChange` per changed field; mirror that in the summary.
-    report.summary.modified += changes;
+    report.summary.modified += changes.len();
+    report.header.extend(changes);
 }
 
 // ---------------------------------------------------------------------------
@@ -263,7 +244,7 @@ struct AssetEntry<'a> {
     /// `None` for streamed sounds, which have no character id.
     id: Option<u16>,
     name: Option<String>,
-    sha256: String,
+    hash: String,
     bytes: usize,
     tag: &'a Tag,
     path: Vec<usize>,
@@ -346,13 +327,13 @@ fn build_index<'a>(swf: &'a Swf, side: &str) -> SideIndex<'a> {
             Kind::Buttons => button_hash(tag, None),
             _ => content_hash(tag, tables, &frames, None),
         };
-        let (sha256, bytes) = hash_with_companions(hash, &tag_companions, None);
+        let (hash, bytes) = hash_with_companions(hash, &tag_companions, None);
         let name = asset_name(&names, id);
         let entry = AssetEntry {
             kind,
             id: Some(id),
             name,
-            sha256,
+            hash,
             bytes,
             tag,
             path: path.to_vec(),
@@ -471,12 +452,12 @@ fn add_font_info_fields(tag: &Tag, metadata: &mut BTreeMap<String, String>) {
         .collect::<Vec<_>>()
         .join(", ");
     let value = if table.len() > width * 16 {
-        let mut hash = Sha256::new();
+        let mut hash = blake3::Hasher::new();
         hash.update(table);
         format!(
-            "{preview}, … ({} codes, SHA-256 {})",
+            "{preview}, … ({} codes, blake3 {})",
             table.len() / width,
-            hex_digest(hash)
+            finalize_hex(hash)
         )
     } else {
         preview
@@ -509,7 +490,7 @@ fn add_stream_sounds<'a>(swf: &'a Swf, index: &mut SideIndex<'a>, order: &mut us
             }
             let head = matches!(tag.code, code::SOUND_STREAM_HEAD | code::SOUND_STREAM_HEAD2);
             if head {
-                let mut hasher = Sha256::new();
+                let mut hasher = blake3::Hasher::new();
                 update_framed(&mut hasher, tag.code, &tag.body);
                 let mut bytes = tag.body.len();
                 for block in timeline.tags[position + 1..].iter() {
@@ -531,7 +512,7 @@ fn add_stream_sounds<'a>(swf: &'a Swf, index: &mut SideIndex<'a>, order: &mut us
                     kind: Kind::Sounds,
                     id: None,
                     name: Some(name.clone()),
-                    sha256: hex_digest(hasher),
+                    hash: finalize_hex(hasher),
                     bytes,
                     tag,
                     path: base_path.clone(),

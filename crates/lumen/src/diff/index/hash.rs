@@ -1,14 +1,13 @@
 //! Content hashing for asset identity.
 //!
-//! An asset's identity is its SHA-256 over the tag payload plus every companion tag that
-//! belongs to it, with character IDs rewritten through [`IdMap`] first so a pure
+//! An asset's identity is its `blake3` digest over the tag payload plus every companion tag
+//! that belongs to it, with character IDs rewritten through [`IdMap`] first so a pure
 //! renumbering cannot read as a payload change. Timeline-bearing assets (sprites, buttons,
 //! root frames) additionally fold in the referenced records, which is why this module also
 //! owns the timeline reference walk.
 
 use std::collections::BTreeMap;
 
-use sha2::{Digest, Sha256};
 
 use crate::export::Kind;
 use crate::io::Reader;
@@ -16,17 +15,18 @@ use crate::tags::{code, Tag, Timeline};
 use crate::Swf;
 
 use super::tag_slots::{button_slots, button_sound_slots, composite_slots};
+use crate::diff::util::{finalize_hex, update_framed};
 use super::*;
 use crate::diff::{includes, matches_filter, AssetChange, AssetDiff, DiffKind, DiffOptions, DiffReport};
 
 pub(super) fn hash_with_companions(
-    (mut sha256, mut bytes): (String, usize),
+    (mut hash, mut bytes): (String, usize),
     companions: &[&Tag],
     references: Option<(Side, &IdMap)>,
 ) -> (String, usize) {
     if !companions.is_empty() {
-        let mut hasher = Sha256::new();
-        hasher.update(sha256.as_bytes());
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(hash.as_bytes());
         // Id-only moves must not reorder or re-length the folded companion stream, so the
         // order key of a DefineButtonSound is its reference-canonicalized digest, never the
         // raw body bytes (a rewritten slot would otherwise sort differently across sides).
@@ -38,9 +38,9 @@ pub(super) fn hash_with_companions(
                         (references, button_sound_slots(tag))
                     {
                         let start = 2usize.min(tag.body.len());
-                        let mut hashed = Sha256::new();
-                        hashed.update((tag.code as u64).to_le_bytes());
-                        hashed.update((tag.body.len().saturating_sub(start) as u64).to_le_bytes());
+                        let mut hashed = blake3::Hasher::new();
+                        hashed.update(&(tag.code as u64).to_le_bytes());
+                        hashed.update(&(tag.body.len().saturating_sub(start) as u64).to_le_bytes());
                         hash_slice_with_slots(
                             &mut hashed,
                             &tag.body,
@@ -51,7 +51,7 @@ pub(super) fn hash_with_companions(
                             side,
                             id_map,
                         );
-                        return (tag.code, tag.body[2..].to_vec(), Some(hex_digest(hashed)));
+                        return (tag.code, tag.body[2..].to_vec(), Some(finalize_hex(hashed)));
                     }
                 }
                 (tag.code, tag.body[2..].to_vec(), None)
@@ -67,9 +67,9 @@ pub(super) fn hash_with_companions(
             }
             bytes += payload.len() + 2;
         }
-        sha256 = hex_digest(hasher);
+        hash = finalize_hex(hasher);
     }
-    (sha256, bytes)
+    (hash, bytes)
 }
 
 /// Companion tags: display/layout data attached to a character by reference rather than by
@@ -118,17 +118,9 @@ pub(super) fn collect_companions<'a>(
     push(&swf.timeline, companions, orphans);
 }
 
-/// Length-framed hash input: multi-tag payloads cannot alias by shifting bytes across the
-/// boundary between components.
-pub(super) fn update_framed(hasher: &mut Sha256, label: u16, data: &[u8]) {
-    hasher.update((label as u64).to_le_bytes());
-    hasher.update((data.len() as u64).to_le_bytes());
-    hasher.update(data);
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn hash_slice_with_slots(
-    hasher: &mut Sha256,
+    hasher: &mut blake3::Hasher,
     body: &[u8],
     from: usize,
     to: usize,
@@ -157,7 +149,7 @@ pub(super) fn hash_slice_with_slots(
         if e > cursor {
             let zstart = s.max(cursor);
             for _ in zstart..e {
-                hasher.update([0u8]);
+                hasher.update(&[0u8]);
             }
             cursor = e;
         }
@@ -175,15 +167,15 @@ pub(super) fn hash_slice_with_slots(
         .iter()
         .filter(|(pos, _)| *pos >= from && *pos + 2 <= to)
         .collect();
-    hasher.update((active.len() as u64).to_le_bytes());
+    hasher.update(&(active.len() as u64).to_le_bytes());
     for &(pos, id) in active {
         let (domain, resolved) = match id_map.get(side, id) {
             Some(CanonicalId(cid)) => (1u8, cid),
             None => (id_map.unpaired_domain(side, id), u32::from(id)),
         };
-        hasher.update([domain]);
-        hasher.update((pos as u64).to_le_bytes());
-        hasher.update(resolved.to_le_bytes());
+        hasher.update(&[domain]);
+        hasher.update(&(pos as u64).to_le_bytes());
+        hasher.update(&resolved.to_le_bytes());
     }
 }
 
@@ -197,12 +189,12 @@ pub(super) fn content_hash(
     frames: &[(u16, &[u8])],
     references: Option<(Side, &IdMap)>,
 ) -> (String, usize) {
-    let mut hasher = Sha256::new();
+    let mut hasher = blake3::Hasher::new();
     let body = tag.body.as_slice();
     let id_offset = usize::from(tag.code == code::IGGY_EXTERNAL_IMAGE);
     let slots = references.and_then(|_| composite_slots(tag));
-    hasher.update((tag.code as u64).to_le_bytes());
-    hasher.update((body.len() as u64).to_le_bytes());
+    hasher.update(&(tag.code as u64).to_le_bytes());
+    hasher.update(&(body.len() as u64).to_le_bytes());
     if let (Some((side, id_map)), Some(slots)) = (references, slots.as_deref()) {
         let id_zero = if body.len() >= id_offset + 2 {
             [(id_offset, id_offset + 2)]
@@ -212,14 +204,14 @@ pub(super) fn content_hash(
         hash_slice_with_slots(&mut hasher, body, 0, body.len(), &id_zero, slots, side, id_map);
     } else if body.len() >= id_offset + 2 {
         hasher.update(&body[..id_offset]);
-        hasher.update([0u8, 0u8]);
+        hasher.update(&[0u8, 0u8]);
         hasher.update(&body[id_offset + 2..]);
     } else {
         hasher.update(body);
     }
     if tag.code == code::DEFINE_BITS {
         if let Some(tables) = jpeg_tables {
-            hasher.update((tables.len() as u64).to_le_bytes());
+            hasher.update(&(tables.len() as u64).to_le_bytes());
             hasher.update(tables);
         }
     }
@@ -232,18 +224,18 @@ pub(super) fn content_hash(
             bytes += data.len() + 4;
         }
     }
-    (hex_digest(hasher), bytes)
+    (finalize_hex(hasher), bytes)
 }
 
 /// A sprite is a timeline. Its header plus display/frame/audio placement records are hashed;
 /// nested character definitions and action payloads are not.
 pub(super) fn sprite_hash(tag: &Tag, version: u8, references: Option<(Side, &IdMap)>) -> (String, usize) {
-    let mut hasher = Sha256::new();
+    let mut hasher = blake3::Hasher::new();
     let header_len = tag.body.len().min(4);
-    hasher.update((tag.code as u64).to_le_bytes());
-    hasher.update((header_len as u64).to_le_bytes());
+    hasher.update(&(tag.code as u64).to_le_bytes());
+    hasher.update(&(header_len as u64).to_le_bytes());
     if header_len >= 2 {
-        hasher.update([0u8, 0u8]);
+        hasher.update(&[0u8, 0u8]);
         hasher.update(&tag.body[2..header_len]);
     } else {
         hasher.update(&tag.body[..header_len]);
@@ -255,12 +247,12 @@ pub(super) fn sprite_hash(tag: &Tag, version: u8, references: Option<(Side, &IdM
         }
         None => {
             let rest = &tag.body[header_len..];
-            hasher.update((rest.len() as u64).to_le_bytes());
+            hasher.update(&(rest.len() as u64).to_le_bytes());
             hasher.update(rest);
             bytes += rest.len();
         }
     }
-    (hex_digest(hasher), bytes)
+    (finalize_hex(hasher), bytes)
 }
 
 /// A button's rendered state records, without its action list. DefineButton drops the trailing
@@ -295,9 +287,9 @@ pub(super) fn button_hash(tag: &Tag, references: Option<(Side, &IdMap)>) -> (Str
         nzeros += 1;
     }
     let slots = references.and_then(|_| button_slots(tag, end));
-    let mut hasher = Sha256::new();
-    hasher.update((tag.code as u64).to_le_bytes());
-    hasher.update((end as u64).to_le_bytes());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(tag.code as u64).to_le_bytes());
+    hasher.update(&(end as u64).to_le_bytes());
     if let (Some((side, id_map)), Some(slots)) = (references, slots.as_deref()) {
         hash_slice_with_slots(&mut hasher, body, 0, end, &zeros[..nzeros], slots, side, id_map);
     } else {
@@ -312,18 +304,7 @@ pub(super) fn button_hash(tag: &Tag, references: Option<(Side, &IdMap)>) -> (Str
             &IdMap::default(),
         );
     }
-    (hex_digest(hasher), end)
-}
-
-pub(super) fn hex_digest(hasher: Sha256) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = hasher.finalize();
-    let mut buf = [0u8; 64];
-    for (i, &byte) in digest.iter().enumerate() {
-        buf[i * 2] = HEX[(byte >> 4) as usize];
-        buf[i * 2 + 1] = HEX[(byte & 0x0f) as usize];
-    }
-    String::from_utf8(buf.to_vec()).unwrap()
+    (finalize_hex(hasher), end)
 }
 
 /// Reference-bearing, timeline-level tags, independent of every `Kind`: these ids have to be
@@ -448,7 +429,7 @@ pub(super) fn timeline_records<'a>(
         })
 }
 
-pub(super) fn hash_records(hasher: &mut Sha256, records: impl IntoIterator<Item = TimelineRecord>) -> usize {
+pub(super) fn hash_records(hasher: &mut blake3::Hasher, records: impl IntoIterator<Item = TimelineRecord>) -> usize {
     let mut bytes = 0usize;
     for record in records {
         update_framed(hasher, record.tag_code, &record.body);
@@ -459,12 +440,12 @@ pub(super) fn hash_records(hasher: &mut Sha256, records: impl IntoIterator<Item 
                 ReferenceId::UnpairedNew(id) => (3, u32::from(id)),
                 ReferenceId::DanglingBoth(id) => (5, u32::from(id)),
             };
-            hasher.update([domain]);
-            hasher.update((slot as u64).to_le_bytes());
-            hasher.update((slot_end as u64).to_le_bytes());
-            hasher.update(id.to_le_bytes());
+            hasher.update(&[domain]);
+            hasher.update(&(slot as u64).to_le_bytes());
+            hasher.update(&(slot_end as u64).to_le_bytes());
+            hasher.update(&id.to_le_bytes());
         } else {
-            hasher.update([0]);
+            hasher.update(&[0]);
         }
         bytes += record.body.len();
     }
@@ -489,10 +470,10 @@ pub(super) fn emit_root_frames(
     if old_records == new_records {
         return;
     }
-    let mut old_hasher = Sha256::new();
+    let mut old_hasher = blake3::Hasher::new();
     old_hasher.update(b"frame timeline");
     let old_bytes = hash_records(&mut old_hasher, old_records);
-    let mut new_hasher = Sha256::new();
+    let mut new_hasher = blake3::Hasher::new();
     new_hasher.update(b"frame timeline");
     let new_bytes = hash_records(&mut new_hasher, new_records);
     report.assets.push(AssetDiff {
@@ -501,8 +482,8 @@ pub(super) fn emit_root_frames(
         change: AssetChange::Modified {
             old_id: None,
             new_id: None,
-            old_sha256: hex_digest(old_hasher),
-            new_sha256: hex_digest(new_hasher),
+            old_hash: finalize_hex(old_hasher),
+            new_hash: finalize_hex(new_hasher),
             old_bytes,
             new_bytes,
             details: Vec::new(),

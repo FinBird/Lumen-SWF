@@ -6,7 +6,6 @@
 //! DoABC2 name, and finally the container's ordinal, so identical corrupt entries stay
 //! aligned and only genuinely unmatched ones are reported on their own side.
 
-use super::*;
 use crate::export::inspection::{AbcView, InputView};
 use crate::diff::ScriptIncomplete;
 use super::scripts::As3PairIndex;
@@ -22,7 +21,7 @@ pub(in crate::diff) fn incomplete_abc_list(inventory: &InputView<'_>) -> Vec<Inc
     let mut out = Vec::new();
     for view in inventory.abcs() {
         if let Some(reason) = parse_or_block_reason(&view) {
-            let raw_hash = Sha256::digest(view.raw_abc().unwrap_or_else(|| view.raw_tag())).into();
+            let raw_hash = crate::digest::content(view.raw_abc().unwrap_or_else(|| view.raw_tag()));
             let location = format!(
                 "[{}]",
                 view.tag_path()

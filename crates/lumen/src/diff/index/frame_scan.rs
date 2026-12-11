@@ -7,7 +7,6 @@
 
 use std::collections::BTreeMap;
 
-use sha2::{Digest, Sha256};
 
 use crate::abc::opcodes::Disassembly;
 use crate::abc::{self, Abc, Trait};
@@ -180,7 +179,7 @@ pub(super) fn handler_identity(
     let mut bytes = Vec::new();
     let mut out = CanonEncoder::new(&mut bytes, 2);
     encode_body(&mut out, abc, pools, body, &disasm, false, &mut MethodIds::new(index));
-    (Some(Sha256::digest(&bytes).into()), event_label(abc, &disasm))
+    (Some(crate::digest::content(&bytes)), event_label(abc, &disasm))
 }
 
 /// The `addFrameScript(frame, handler)` registrations in one instance initializer, read

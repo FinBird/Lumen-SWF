@@ -9,6 +9,7 @@ mod pcode_norm;
 mod render;
 mod script;
 mod swf_meta;
+mod util;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -572,19 +573,19 @@ pub use image::render_visual_diffs;
 pub enum AssetChange {
     Added {
         new_id: Option<u16>,
-        new_sha256: String,
+        new_hash: String,
         new_bytes: usize,
     },
     Removed {
         old_id: Option<u16>,
-        old_sha256: String,
+        old_hash: String,
         old_bytes: usize,
     },
     Modified {
         old_id: Option<u16>,
         new_id: Option<u16>,
-        old_sha256: String,
-        new_sha256: String,
+        old_hash: String,
+        new_hash: String,
         old_bytes: usize,
         new_bytes: usize,
         /// Decoded metadata changes (dimensions, codec, sample rate, glyph count, etc.).
@@ -598,7 +599,7 @@ pub enum AssetChange {
         image: Option<ImageDiff>,
     },
     /// Byte-identical asset whose character_id shifted (emitted only when `show_cosmetic` is true).
-    IdShifted { old_id: u16, new_id: u16, sha256: String },
+    IdShifted { old_id: u16, new_id: u16, hash: String },
 }
 
 /// Script-level diff (AS3 pack or AS1/2 script source).
