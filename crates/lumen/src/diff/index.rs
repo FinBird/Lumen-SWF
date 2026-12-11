@@ -11,6 +11,10 @@
 //! resource definitions and action payloads (DoAction/DoInitAction and clip actions) are
 //! excluded, so a script edit cannot surface as an extra "asset" change.
 
+pub(super) mod as2;
+pub(super) mod as3_format;
+pub(super) mod frame_scan;
+pub(super) mod incomplete;
 pub(super) mod hash;
 pub(super) mod pair;
 pub(super) mod scripts;
