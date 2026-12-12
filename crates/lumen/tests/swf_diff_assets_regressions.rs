@@ -1526,6 +1526,99 @@ fn renamed_sprite_that_also_moved_its_id_stays_one_rename() {
     assert!(line.ends_with(" id 7 -> 70)"), "{line}");
 }
 
+/// Two byte-identical binaries on the old side share one payload: id `1` carries symbol
+/// `assets.OldName`, id `2` is anonymous. The new side has a single copy of the payload under
+/// `assets.NewName`. The anonymous old asset is the one that gained a name, so it pairs with the
+/// new named copy (a `Renamed`); the differently named old asset stays a separate
+/// `Removed`. The old bucket head is the *named* leftover, and the old blind queue consumed it
+/// against the new named one first (`rekeyable == false`), hiding the anonymous rename pairing
+/// that sorted behind it.
+#[test]
+fn a_named_bucket_head_does_not_swallow_the_anonymous_rename() {
+    let old = swf(
+        10,
+        vec![
+            binary(1, b"shared"),
+            binary(2, b"shared"),
+            export_name(1, "assets.OldName"),
+        ],
+    );
+    let new = swf(10, vec![binary(5, b"shared"), export_name(5, "assets.NewName")]);
+    let opts = assets_only(&[DiffKind::Export(Kind::BinaryData)]);
+    let report = diff_swfs(&old, &new, &opts).unwrap();
+    assert!(report.warnings.is_empty(), "{report:#?}");
+
+    // The anonymous old asset pairs with the new named copy: one rename, one removal.
+    assert_eq!(
+        (
+            report.summary.renamed,
+            report.summary.removed,
+            report.summary.added,
+            report.summary.modified
+        ),
+        (1, 1, 0, 0),
+        "{report:#?}"
+    );
+    let renamed = report
+        .assets
+        .iter()
+        .find(|asset| matches!(asset.change, AssetChange::Renamed { .. }))
+        .unwrap_or_else(|| panic!("the anonymous asset must rename into the new name: {report:#?}"));
+    let AssetChange::Renamed {
+        old_key,
+        new_key,
+        old_id,
+        new_id,
+        hash,
+        ..
+    } = &renamed.change
+    else {
+        unreachable!()
+    };
+    assert_eq!(old_key.as_str(), "binaryData:2");
+    assert_eq!(new_key.as_str(), "assets.NewName");
+    assert_eq!((*old_id, *new_id), (Some(2), Some(5)));
+    assert_eq!(renamed.key, "assets.NewName");
+    assert_eq!(hash.len(), 64, "the full blake3 digest is kept on the entry: {hash}");
+
+    // The differently named old asset cannot pair with the new name: it stays removed.
+    let removed = asset(&report, "assets.OldName")
+        .unwrap_or_else(|| panic!("the differently named asset must stay removed: {report:#?}"));
+    assert!(
+        matches!(removed.change, AssetChange::Removed { old_id: Some(1), .. }),
+        "{report:#?}"
+    );
+
+    // Mirror: the reverse run pairs the same two payloads the other way and only flips which
+    // side of the summary carries the leftover.
+    let reverse = diff_swfs(&new, &old, &opts).unwrap();
+    assert_eq!(
+        (
+            reverse.summary.renamed,
+            reverse.summary.removed,
+            reverse.summary.added,
+            reverse.summary.modified
+        ),
+        (1, 0, 1, 0),
+        "{reverse:#?}"
+    );
+    let reverse_renamed = reverse
+        .assets
+        .iter()
+        .find(|asset| matches!(asset.change, AssetChange::Renamed { .. }))
+        .unwrap_or_else(|| panic!("the rename must mirror: {reverse:#?}"));
+    let AssetChange::Renamed { old_key: rev_old, new_key: rev_new, old_id: rev_old_id, new_id: rev_new_id, .. } =
+        &reverse_renamed.change
+    else {
+        unreachable!()
+    };
+    assert_eq!((rev_old.as_str(), rev_new.as_str()), ("assets.NewName", "binaryData:2"));
+    assert_eq!((*rev_old_id, *rev_new_id), (Some(5), Some(2)));
+    let reverse_added = asset(&reverse, "assets.OldName")
+        .unwrap_or_else(|| panic!("the differently named asset must stay added: {reverse:#?}"));
+    assert!(matches!(reverse_added.change, AssetChange::Added { new_id: Some(1), .. }), "{reverse:#?}");
+}
+
 /// The rename gets its own semantic-summary group (`renamed sprites (1)`) and renders as a
 /// single `>` line with both keys, the shared digest, and no escape sequence when color is off.
 #[test]

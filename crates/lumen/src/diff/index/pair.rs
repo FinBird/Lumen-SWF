@@ -482,18 +482,6 @@ pub(super) fn pair_unnamed<'a>(
     }
 }
 
-/// Whether two leftovers with the same `Kind` and digest may be re-paired as one renamed asset.
-/// Everything that reached this point already shares the kind and the payload; the one
-/// exclusion is a pair that carries a *different* name on each side. Those are two distinct
-/// named substitutions, not one asset under a new key, and keep the `Removed` / `Added`
-/// report they get today.
-fn rekeyable(a: &AssetEntry<'_>, b: &AssetEntry<'_>) -> bool {
-    match (&a.name, &b.name) {
-        (Some(a_name), Some(b_name)) => a_name == b_name,
-        _ => true,
-    }
-}
-
 /// Re-pairs the leftovers that no same-name, same-id or same-payload stage claimed but whose
 /// payloads are byte identical: an asset that was anonymous on one side and carries a
 /// symbol/export name on the other. Operates on the `Outcome::Removed` / `Outcome::Added`
@@ -502,9 +490,16 @@ fn rekeyable(a: &AssetEntry<'_>, b: &AssetEntry<'_>) -> bool {
 /// the same on both sides (otherwise a purely renamed child would turn each of its parents
 /// into a false `Modified`).
 ///
+/// Leftovers are grouped by whether they carry a name, and only the groups that can be one
+/// renamed asset meet: `old_named <-> new_unnamed`, `old_unnamed <-> new_named`, and
+/// `old_unnamed <-> new_unnamed`. A named leftover only exists on one side (the same-name
+/// stage already consumed both sides), so a `named <-> named` match between two *different*
+/// names would be two distinct substitutions, not a rename; pairing it blind also consumed the
+/// cross-boundary partner that an anonymous entry sorted behind it still needed.
+///
 /// Symmetric and deterministic: buckets are keyed by `(Kind, digest)`, so differently sized or
-/// differently hashed assets can never meet; within a bucket entries are matched in
-/// `(id, walk order)` order, preferring an equal character id first, exactly like
+/// differently hashed assets can never meet; within a group entries are matched front-to-front
+/// in `(id, walk order)` order, preferring an equal character id first, exactly like
 /// `pair_unnamed`. Swapping the two inputs only swaps which half of a match is the old one.
 pub(super) fn pair_rekeyed_payloads<'a>(
     outcomes: &mut Vec<Outcome<'a>>,
@@ -546,43 +541,74 @@ pub(super) fn pair_rekeyed_payloads<'a>(
         let mut b = new_hash.remove(&key).unwrap_or_default();
         sort_entries(&mut a);
         sort_entries(&mut b);
-        let mut a_left = Vec::new();
-        let mut b_left: VecDeque<AssetEntry<'a>> = VecDeque::new();
-        let mut a_it = a.into_iter().peekable();
-        let mut b_it = b.into_iter().peekable();
-        // An equal character id first: a rename that kept the id is the common case (a
-        // SymbolClass/ExportAssets entry added to an already placed character), and it must not
-        // be decided by walk order while an equal-id partner is still available.
-        while let (Some(ae), Some(be)) = (a_it.peek(), b_it.peek()) {
-            if ae.id.is_some() && ae.id == be.id {
-                let ae = a_it.next().unwrap();
-                let be = b_it.next().unwrap();
-                if rekeyable(&ae, &be) {
-                    record_pair(stage_pairs, ae, be);
-                } else {
-                    a_left.push(ae);
-                    b_left.push_back(be);
-                }
-            } else if ae.id <= be.id {
-                a_left.push(a_it.next().unwrap());
-            } else {
-                b_left.push_back(b_it.next().unwrap());
+        // Split each side by whether it carries a name; only the groups that can be one renamed
+        // asset meet. The order is fixed so the result does not depend on which side is old.
+        let mut a_named = Vec::new();
+        let mut a_unnamed = Vec::new();
+        for entry in a {
+            match entry.name {
+                Some(_) => a_named.push(entry),
+                None => a_unnamed.push(entry),
             }
         }
-        a_left.extend(a_it);
-        b_left.extend(b_it);
+        let mut b_named = Vec::new();
+        let mut b_unnamed = Vec::new();
+        for entry in b {
+            match entry.name {
+                Some(_) => b_named.push(entry),
+                None => b_unnamed.push(entry),
+            }
+        }
+        pair_leftovers(&mut a_named, &mut b_unnamed, stage_pairs);
+        pair_leftovers(&mut a_unnamed, &mut b_named, stage_pairs);
+        pair_leftovers(&mut a_unnamed, &mut b_unnamed, stage_pairs);
 
-        for entry in a_left {
-            match b_left.pop_front() {
-                Some(other) if rekeyable(&entry, &other) => record_pair(stage_pairs, entry, other),
-                Some(other) => {
-                    outcomes.push(Outcome::Removed(Box::new(entry)));
-                    outcomes.push(Outcome::Added(Box::new(other)));
-                }
-                None => outcomes.push(Outcome::Removed(Box::new(entry))),
+        // Anything no allowed group pair claimed stays one-sided.
+        for left in a_named.into_iter().chain(a_unnamed) {
+            outcomes.push(Outcome::Removed(Box::new(left)));
+        }
+        for right in b_named.into_iter().chain(b_unnamed) {
+            outcomes.push(Outcome::Added(Box::new(right)));
+        }
+    }
+}
+
+/// Pairs the entries of two naming groups that may form one renamed asset: an equal character
+/// id first, then front-to-front in the sorted `(id, walk order)` order. Matched entries are
+/// removed from both vectors, so the callers can report whatever stays one-sided. The
+/// front-to-front step pairs index `i` with index `i` on both sides, which is what keeps a
+/// swapped old/new pair mirrored.
+fn pair_leftovers<'a>(
+    a: &mut Vec<AssetEntry<'a>>,
+    b: &mut Vec<AssetEntry<'a>>,
+    stage_pairs: &mut Vec<(AssetEntry<'a>, AssetEntry<'a>)>,
+) {
+    if a.is_empty() || b.is_empty() {
+        return;
+    }
+    // A rename that kept the character id is the common case (a SymbolClass/ExportAssets
+    // entry added to an already placed character), so an equal-id partner must not lose to
+    // walk order while it is still available.
+    let mut a_keep = Vec::with_capacity(a.len());
+    for entry in std::mem::take(a) {
+        if entry.id.is_some() {
+            if let Some(idx) = b.iter().position(|other| other.id == entry.id) {
+                let other = b.remove(idx);
+                record_pair(stage_pairs, entry, other);
+                continue;
             }
         }
-        outcomes.extend(b_left.into_iter().map(|entry| Outcome::Added(Box::new(entry))));
+        a_keep.push(entry);
+    }
+    *a = a_keep;
+
+    let take = a.len().min(b.len());
+    let a_rest = a.split_off(take);
+    let b_rest = b.split_off(take);
+    let a_front = std::mem::replace(a, a_rest);
+    let b_front = std::mem::replace(b, b_rest);
+    for (old, new) in a_front.into_iter().zip(b_front) {
+        record_pair(stage_pairs, old, new);
     }
 }
 
