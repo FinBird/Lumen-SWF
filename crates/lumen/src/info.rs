@@ -84,7 +84,9 @@ pub fn sound_format(f: u32) -> &'static str {
 const SOUND_RATES: [u32; 4] = [5512, 11025, 22050, 44100];
 
 fn id_name_list(r: &mut Reader, out: &mut Out, label: &str) -> Result<()> {
-    for entry in meta::id_name_list(r)? {
+    let entries = meta::id_name_list(r)?;
+    out.f("Count", entries.len());
+    for entry in entries {
         out.f(label, format!("{}: {}", entry.id, entry.name));
     }
     Ok(())
@@ -120,6 +122,7 @@ fn fields(tag: &Tag, r: &mut Reader, out: &mut Out) -> Result<()> {
         IMPORT_ASSETS | IMPORT_ASSETS2 => {
             let (url, entries) = meta::import_assets(r, tag.code)?;
             out.f("URL", url);
+            out.f("Count", entries.len());
             for entry in entries {
                 out.f("Import", format!("{}: {}", entry.id, entry.name));
             }
@@ -601,5 +604,81 @@ pub(crate) mod meta {
             out.push(HEX[(byte & 0x0f) as usize] as char);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `EXPORT_ASSETS` / `SYMBOL_CLASS` body: count, then (id, null-terminated name)*.
+    fn id_name_body(entries: &[(u16, &str)]) -> Vec<u8> {
+        let mut body = (entries.len() as u16).to_le_bytes().to_vec();
+        for (id, name) in entries {
+            body.extend(id.to_le_bytes());
+            body.extend_from_slice(name.as_bytes());
+            body.push(0);
+        }
+        body
+    }
+
+    fn value<'a>(fields: &'a [Field], name: &str) -> &'a str {
+        fields
+            .iter()
+            .find(|field| field.name == name)
+            .map_or_else(|| panic!("missing {name}: {fields:?}"), |field| field.value.as_str())
+    }
+
+    fn position(fields: &[Field], name: &str) -> usize {
+        fields
+            .iter()
+            .position(|field| field.name == name)
+            .unwrap_or_else(|| panic!("missing {name}: {fields:?}"))
+    }
+
+    #[test]
+    fn id_name_lists_report_their_count_before_the_entries() {
+        for (code, label) in [(EXPORT_ASSETS, "Export"), (SYMBOL_CLASS, "Symbol")] {
+            let fields = describe(&Tag::new(code, id_name_body(&[(3, "alpha"), (9, "beta")])));
+            assert_eq!(value(&fields, "Count"), "2", "{fields:?}");
+            // The count line precedes the entries, matching the pre-refactor output.
+            let count = position(&fields, "Count");
+            let first = position(&fields, label);
+            assert!(count < first, "Count must precede {label}: {fields:?}");
+            let entries: Vec<&str> = fields
+                .iter()
+                .filter(|field| field.name == label)
+                .map(|field| field.value.as_str())
+                .collect();
+            assert_eq!(entries, ["3: alpha", "9: beta"], "{fields:?}");
+        }
+    }
+
+    #[test]
+    fn import_assets_report_url_then_count_then_entries() {
+        let mut body = b"lib.swf\0".to_vec();
+        body.extend(id_name_body(&[(5, "sym"), (8, "other")]));
+        let fields = describe(&Tag::new(IMPORT_ASSETS, body));
+        assert_eq!(value(&fields, "URL"), "lib.swf", "{fields:?}");
+        assert_eq!(value(&fields, "Count"), "2", "{fields:?}");
+        let url = position(&fields, "URL");
+        let count = position(&fields, "Count");
+        let first = position(&fields, "Import");
+        assert!(url < count && count < first, "{fields:?}");
+        let imports: Vec<&str> = fields
+            .iter()
+            .filter(|field| field.name == "Import")
+            .map(|field| field.value.as_str())
+            .collect();
+        assert_eq!(imports, ["5: sym", "8: other"], "{fields:?}");
+
+        // IMPORT_ASSETS2 carries two reserved bytes between the URL and the count.
+        let mut body2 = b"lib2.swf\0".to_vec();
+        body2.extend([0, 1]);
+        body2.extend(id_name_body(&[(6, "only")]));
+        let fields2 = describe(&Tag::new(IMPORT_ASSETS2, body2));
+        assert_eq!(value(&fields2, "URL"), "lib2.swf", "{fields2:?}");
+        assert_eq!(value(&fields2, "Count"), "1", "{fields2:?}");
+        assert_eq!(value(&fields2, "Import"), "6: only", "{fields2:?}");
     }
 }

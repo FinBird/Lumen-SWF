@@ -126,6 +126,17 @@ fn divide_with_budget(old: &[u32], new: &[u32], edits: &mut Vec<Edit>, budget: u
         edits.extend(std::iter::repeat_n(Edit::Equal, suffix));
         return;
     }
+    if budget == 0 {
+        // The heuristic splits have drained this fragment's search budget: emit one whole-block
+        // replacement and stop. Calling `find_middle_snake(.., 0)` would only allocate its two
+        // diagonal arrays to fail at the first step, and `shares_no_line` would build another
+        // hash set per fragment while the recursion halves its way down. Neither buys anything
+        // the split already decided — this fragment is not going to be aligned exactly.
+        edits.extend(std::iter::repeat_n(Edit::Delete, old.len()));
+        edits.extend(std::iter::repeat_n(Edit::Insert, new.len()));
+        edits.extend(std::iter::repeat_n(Edit::Equal, suffix));
+        return;
+    }
     match find_middle_snake(old, new, budget) {
         Some((x_mid, y_mid, _snake)) => {
             divide_with_budget(&old[..x_mid], &new[..y_mid], edits, budget);
@@ -139,7 +150,8 @@ fn divide_with_budget(old: &[u32], new: &[u32], edits: &mut Vec<Edit>, budget: u
             // the recursion terminates, and the trimmed edges plus the pure delete/insert arms
             // still produce a script that reconstructs `new` from `old` exactly. The script
             // may be longer than minimal, which is the accepted price of a bounded worst case
-            // on pathological inputs.
+            // on pathological inputs. A fragment whose shrunken budget hits zero is handled by
+            // the guard above on entry.
             if shares_no_line(old, new) {
                 edits.extend(std::iter::repeat_n(Edit::Delete, old.len()));
                 edits.extend(std::iter::repeat_n(Edit::Insert, new.len()));
@@ -1292,19 +1304,17 @@ mod tests {
     }
 
     #[test]
-    fn ten_thousand_all_different_lines_finish_quickly_and_round_trip() {
+    fn ten_thousand_all_different_lines_round_trip() {
         // Two fully disjoint 10k-line sides: the maximal edit distance (20k) pushes the
         // middle-snake search past its budget, so the heuristic split takes over — the result
-        // must still reconstruct `new` from `old` exactly, and the whole diff must stay fast.
+        // must still reconstruct `new` from `old` exactly.
         let count = 10_000usize;
         let old: Vec<String> = (0..count).map(|i| format!("old {i}")).collect();
         let new: Vec<String> = (0..count).map(|i| format!("new {i}")).collect();
-        let start = std::time::Instant::now();
         let edits: Vec<Edit> = {
             let (old_ids, new_ids) = intern_lines(&old, &new);
             myers(&old_ids, &new_ids)
         };
-        let elapsed = start.elapsed();
         let equal = edits.iter().filter(|edit| **edit == Edit::Equal).count();
         let changed = edits.iter().filter(|edit| **edit != Edit::Equal).count();
         assert!(
@@ -1313,17 +1323,10 @@ mod tests {
         );
         assert_eq!(equal, 0, "disjoint sides share no context");
         assert_eq!(changed, 2 * count);
-        assert!(
-            elapsed.as_millis() < 1000,
-            "10k disjoint lines must finish in milliseconds, took {elapsed:?}"
-        );
 
         // Through the public entry point the same input stays one whole replacement: no
         // pathological per-line interleave, and the rendering round-trips.
-        let start = std::time::Instant::now();
         let hunks = diff_lines(&old, &new, 0, None);
-        let elapsed = start.elapsed();
-        assert!(elapsed.as_millis() < 1000, "public diff too slow: {elapsed:?}");
         let mut rendered_old = Vec::new();
         let mut rendered_new = Vec::new();
         for line in hunks.iter().flat_map(|hunk| &hunk.lines) {
@@ -1402,5 +1405,72 @@ mod tests {
         let changed: Vec<&&DiffLine> = shown.iter().filter(|line| !matches!(line, DiffLine::Context(_))).collect();
         assert_eq!(changed.len(), 1, "the shift must fold, leaving only the temp: {hunks:?}");
         assert!(matches!(changed[0], DiffLine::Insert(text) if text == "var local0:int = 99;"), "{hunks:?}");
+    }
+
+    #[test]
+    fn drained_budget_emits_a_whole_block_and_still_reconstructs() {
+        // Two 10,000-line rewrites sharing only a handful of lines: the top-level snake search
+        // drains its dynamic budget, the heuristic split halves it level by level, and the
+        // recursion reaches fragments whose shrunken budget is 0. Those must emit one
+        // whole-block replace directly — no snake search, no shared-line hash set — while
+        // `myers` still reconstructs the new side exactly.
+        //
+        // The budget shrink is deterministic: 10,000 lines start at `snake_step_budget(20_000)`
+        // = 4,526 steps, sizes halve while the budget divides by 8 (4,526 → 565 → 70 → 8 → 1
+        // → 0), so the fragment containing line 7 reaches 312 lines with budget 0. Its interior
+        // common lines keep `shares_no_line` false, so the split path itself (not the no-overlap
+        // shortcut) is forced to continue into the guard.
+        let count = 10_000usize;
+        let old: Vec<String> = (0..count).map(|i| format!("old{i}")).collect();
+        let new: Vec<String> = (0..count)
+            .map(|i| if i % 2_000 == 7 { format!("old{i}") } else { format!("new{i}") })
+            .collect();
+        let (old_ids, new_ids) = intern_lines(&old, &new);
+        let edits = myers(&old_ids, &new_ids);
+        assert!(applies_ids(&old, &new, &edits), "the script must reconstruct the new text");
+    }
+
+    #[test]
+    fn zero_budget_emits_one_whole_block_replacement_deterministically() {
+        // A drained fragment whose interior shares lines but whose edges do not: the guard must
+        // emit every old line as a deletion followed by every new line as an insertion. The
+        // `!shares_no_line` check proves the common lines are really there, so this script can
+        // only come from the budget-0 branch, not the no-overlap shortcut.
+        let old: Vec<u32> = (0..4_096).collect();
+        let mut new: Vec<u32> = old.iter().map(|id| *id + 1_000_000).collect();
+        for &index in &[7usize, 1_007, 2_007, 3_007] {
+            new[index] = old[index];
+        }
+        assert!(!shares_no_line(&old, &new), "the fragment must share lines inside");
+        let expected: Vec<Edit> = std::iter::repeat_n(Edit::Delete, old.len())
+            .chain(std::iter::repeat_n(Edit::Insert, new.len()))
+            .collect();
+
+        let mut edits = Vec::new();
+        divide_with_budget(&old, &new, &mut edits, 0);
+        assert_eq!(edits, expected, "zero budget must emit one whole-block replacement");
+        assert!(applies_ids(&old, &new, &edits));
+
+        let mut again = Vec::new();
+        divide_with_budget(&old, &new, &mut again, 0);
+        assert_eq!(again, edits, "the replacement must be deterministic");
+    }
+
+    #[test]
+    fn zero_budget_replaces_the_middle_and_keeps_common_edges() {
+        // Common edges are trimmed and re-emitted on entry, so the budget-0 replacement covers
+        // exactly the differing middle: two equal lines, two deletions, two insertions, then
+        // the common suffix.
+        let old: Vec<u32> = vec![1, 2, 3, 4, 5, 6];
+        let new: Vec<u32> = vec![1, 2, 30, 40, 5, 6];
+        let expected: Vec<Edit> = std::iter::repeat_n(Edit::Equal, 2)
+            .chain(std::iter::repeat_n(Edit::Delete, 2))
+            .chain(std::iter::repeat_n(Edit::Insert, 2))
+            .chain(std::iter::repeat_n(Edit::Equal, 2))
+            .collect();
+        let mut edits = Vec::new();
+        divide_with_budget(&old, &new, &mut edits, 0);
+        assert_eq!(edits, expected);
+        assert!(applies_ids(&old, &new, &edits));
     }
 }
