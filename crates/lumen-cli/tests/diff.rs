@@ -892,6 +892,90 @@ fn export_visuals_writes_a_png_triple_per_changed_image() {
     assert!(!root.join("skipped").exists(), "{skipped:?}");
 }
 
+/// Two changed images whose keys collapse to one sanitized stem (`images:2` and an exported
+/// `images_2`) must not silently overwrite each other's PNG triples. The export disambiguates
+/// deterministically, and the same report produces the same file set twice.
+#[test]
+fn export_visuals_disambiguates_colliding_stems() {
+    let root = TempDir::new("cli-diff-visuals-collide");
+    let root = root.path();
+    // `images:2` sanitizes to `images_2`; the exported `images_2` keeps its name as-is.
+    let tags = |pixels: [[u8; 4]; 2]| {
+        let mut export = 2u16.to_le_bytes().to_vec();
+        export.extend(4u16.to_le_bytes());
+        export.extend_from_slice(b"images_2");
+        export.push(0);
+        vec![
+            lossless2(2, &[pixels[0]], 1, 1),
+            lossless2(4, &[pixels[1]], 1, 1),
+            Tag::new(code::EXPORT_ASSETS, export),
+            Tag::new(code::SHOW_FRAME, vec![]),
+            Tag::new(code::END, vec![]),
+        ]
+    };
+    let write = |path: &Path, pixels: [[u8; 4]; 2]| {
+        let swf = Swf::new(
+            10,
+            Rect {
+                x_min: 0,
+                x_max: 400,
+                y_min: 0,
+                y_max: 300,
+            },
+            24.0,
+            1,
+            tags(pixels),
+        );
+        std::fs::write(
+            path,
+            swf.save(&SaveOptions {
+                compression: Compression::None,
+                encrypt: false,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    write(&root.join("old.swf"), [[10, 20, 30, 255], [70, 80, 90, 255]]);
+    write(&root.join("new.swf"), [[40, 50, 60, 255], [100, 110, 120, 255]]);
+
+    let output = diff(root, &["old.swf", "new.swf", "--export-visuals", "visuals", "--exit-code"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let text = String::from_utf8(output.stdout.clone()).unwrap();
+    assert!(text.contains("~ images "), "{text}");
+
+    // Every exported triple must be a real PNG, and there must be six of them: two keys x
+    // three suffixes. A silent overwrite leaves only three.
+    let mut files: Vec<_> = std::fs::read_dir(root.join("visuals"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 6, "each changed image keeps its own triple: {files:?}");
+    for file in &files {
+        let png = std::fs::read(root.join("visuals").join(file)).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "{file}: not a PNG");
+    }
+    // The unsanitized key keeps its literal name; the colliding one carries a stable
+    // disambiguator rather than the same bytes under the same name.
+    assert!(files.contains(&"images_2.old.png".to_owned()), "{files:?}");
+    let collided = files
+        .iter()
+        .find(|file| file.starts_with("images_2_") && file.ends_with(".old.png"))
+        .unwrap_or_else(|| panic!("the `images:2` key needs its own stem: {files:?}"));
+    assert!(!collided.is_empty(), "{files:?}");
+
+    // Determinism: a second run over the same inputs produces the exact same file set.
+    let again = diff(root, &["old.swf", "new.swf", "--export-visuals", "again", "--exit-code"]);
+    assert_eq!(again.status.code(), Some(1), "{again:?}");
+    let mut again_files: Vec<_> = std::fs::read_dir(root.join("again"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    again_files.sort();
+    assert_eq!(again_files, files, "the stem choice must be deterministic");
+}
+
 #[test]
 fn json_format_is_a_versioned_envelope_and_mirrors() {
     let root = TempDir::new("cli-diff-json");

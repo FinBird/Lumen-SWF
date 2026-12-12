@@ -691,8 +691,13 @@ fn export_visuals(dir: &PathBuf, old: &Swf, new: &Swf, report: &lumen::diff::Dif
         return Ok(());
     }
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    // Two keys can sanitize to one stem (`images:1` and `images_1` both become `images_1`).
+    // Assign every changed image a distinct stem before writing, so one asset's PNG triple can
+    // never silently overwrite another's. The order is the report's own deterministic order,
+    // so the suffix a colliding key receives is stable across runs.
+    let mut used = std::collections::BTreeSet::new();
     for visual in visuals {
-        let stem = visual_stem(&visual.key);
+        let stem = unique_visual_stem(&visual.key, &mut used);
         for (suffix, png) in [
             ("old", &visual.old_png),
             ("new", &visual.new_png),
@@ -705,16 +710,42 @@ fn export_visuals(dir: &PathBuf, old: &Swf, new: &Swf, report: &lumen::diff::Dif
     Ok(())
 }
 
+/// The stem one asset uses for its PNG triples: the sanitized key, or — when an earlier asset
+/// already claimed it — the same sanitized key with the smallest free `_<n>` tail. Control
+/// characters are dropped rather than folded into a name, and the stem keeps at least one
+/// real character so it never becomes `.` / `..` or an empty name.
+fn unique_visual_stem(key: &str, used: &mut std::collections::BTreeSet<String>) -> String {
+    let base = visual_stem(key);
+    let mut stem = base.clone();
+    let mut ordinal = 1u64;
+    while !used.insert(stem.clone()) {
+        ordinal += 1;
+        stem = format!("{base}_{ordinal}");
+    }
+    stem
+}
+
 /// A filesystem-safe stem for an asset key: `Assets_0` stays as-is, `images:149` becomes
-/// `images_149`, and every reserved character folds the same way so the three suffixes stay
-/// unambiguous.
+/// `images_149`, and every reserved character folds the same way. Control characters and the
+/// reserved-file names `.` / `..` have no useful spelling, so they are dropped to `_` and
+/// backstopped by a leading `_` rather than left to produce an invalid file name.
 fn visual_stem(key: &str) -> String {
-    key.chars()
+    let mut stem: String = key
+        .chars()
         .map(|c| match c {
             ':' | '/' | '\\' | '*' | '?' | '<' | '>' | '|' | '"' => '_',
+            c if c.is_control() => '_',
             c => c,
         })
-        .collect()
+        .collect();
+    if stem.is_empty() {
+        stem.push('_');
+    } else if stem.chars().all(|c| c == '.') {
+        // `.`, `..`, and dot-only lookalikes are reserved or ambiguous file names; a leading
+        // `_` makes `_..` instead of `..`.
+        stem.insert(0, '_');
+    }
+    stem
 }
 
 fn abcs(swf: &Swf) -> Vec<(Vec<usize>, lumen::abc::Abc)> {
@@ -1416,4 +1447,58 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod visual_stem_tests {
+    use std::collections::BTreeSet;
+
+    use super::{unique_visual_stem, visual_stem};
+
+    #[test]
+    fn reserved_characters_fold_to_one_shape() {
+        assert_eq!(visual_stem("Assets_0"), "Assets_0");
+        assert_eq!(visual_stem("images:149"), "images_149");
+        assert_eq!(visual_stem(r#"a/b\c*d?e<f>g|h"i"#), "a_b_c_d_e_f_g_h_i");
+    }
+
+    #[test]
+    fn control_characters_and_dot_names_never_form_an_unusable_stem() {
+        assert_eq!(visual_stem("a\u{0}b\u{7f}c"), "a_b_c");
+        assert_eq!(visual_stem(""), "_");
+        assert_eq!(visual_stem("."), "_.");
+        assert_eq!(visual_stem(".."), "_..");
+        // A real key named `_` stays itself; the reserved names are the only special ones.
+        assert_eq!(visual_stem("_"), "_");
+        assert_eq!(visual_stem("normal"), "normal");
+    }
+
+    #[test]
+    fn colliding_keys_get_deterministic_distinct_stems() {
+        let mut used = BTreeSet::new();
+        // `images:2` and `images_2` sanitize to the same base; the second one gets a tail.
+        let first = unique_visual_stem("images:2", &mut used);
+        let second = unique_visual_stem("images_2", &mut used);
+        assert_eq!(first, "images_2");
+        assert_eq!(second, "images_2_2");
+        // A third collision keeps counting, and a genuinely different key is untouched.
+        assert_eq!(unique_visual_stem("images:2", &mut used), "images_2_3");
+        assert_eq!(unique_visual_stem("images:3", &mut used), "images_3");
+
+        // Repeating the walk over a fresh set yields the same assignment.
+        let mut again = BTreeSet::new();
+        assert_eq!(unique_visual_stem("images:2", &mut again), "images_2");
+        assert_eq!(unique_visual_stem("images_2", &mut again), "images_2_2");
+        assert_eq!(unique_visual_stem("images:2", &mut again), "images_2_3");
+    }
+
+    #[test]
+    fn a_tail_that_would_collide_keeps_taking_the_next_free_slot() {
+        let mut used = BTreeSet::new();
+        // A key literally named `images_2_2` must not let the collision tail reuse its name.
+        let taken = unique_visual_stem("images_2_2", &mut used);
+        used.insert(taken);
+        assert_eq!(unique_visual_stem("images:2", &mut used), "images_2");
+        assert_eq!(unique_visual_stem("images_2", &mut used), "images_2_3");
+    }
 }
