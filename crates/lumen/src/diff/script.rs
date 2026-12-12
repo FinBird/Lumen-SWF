@@ -19,7 +19,7 @@ use super::index::{IdMap, Side};
 use super::line_diff::{diff_lines, diff_lines_by_key};
 mod as2;
 mod frame_shift;
-mod normalize;
+pub(in crate::diff) mod normalize;
 use self::{as2::*, frame_shift::*, normalize::*};
 use super::align::{self, Pair, ScriptFingerprint};
 use super::pcode_norm::{as2_fingerprint, format_as2_pcode, pcode_similarity_bps, CanonEncoder};
@@ -716,10 +716,17 @@ fn compare_unit(
             } else {
                 None
             };
+            let align_locals = fold.is_some();
             let mut hunks = match fold.as_ref() {
-                Some((old_keys, new_keys)) => {
-                    diff_lines_by_key(&a, &b, old_keys, new_keys, opts.context_lines, None)
-                }
+                Some((old_keys, new_keys)) => diff_lines_by_key(
+                    &a,
+                    &b,
+                    old_keys,
+                    new_keys,
+                    opts.context_lines,
+                    None,
+                    align_locals,
+                ),
                 None => diff_lines(&a, &b, opts.context_lines, None),
             };
             if fold.is_some() && hunks.is_empty() && a != b {

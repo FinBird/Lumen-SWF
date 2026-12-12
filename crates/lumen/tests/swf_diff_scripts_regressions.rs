@@ -2094,3 +2094,160 @@ fn verdict_only_reports_keep_counts_and_drop_hunks() {
     let same = diff_swfs(&old, &old, &verdict_only).unwrap();
     assert!(!same.has_differences(), "{same:#?}");
 }
+
+// -- Generated register renumbering: `localN` cascade after a temp insertion ---------------------
+
+/// A class whose `run` method binds a contiguous run of generated registers and then reads one
+/// of them. `shift` inserts a temp before every binding, which renumbers all of them by one;
+/// `read` selects the register the final `return` reads. Registers start at 1 so the old body
+/// has no slot-0 local.
+fn generated_registers_abc(shift: bool, read: u8) -> Swf {
+    const LOCALS: u8 = 24;
+    let mut abc = Abc::parse(&Abc::empty().to_bytes()).unwrap();
+    for n in 0..3 {
+        abc.methods.push(MethodInfo { param_types: vec![], return_type: 0, name: 0, flags: 0, optional: vec![], param_names: vec![] });
+        abc.body_of.push(Some(abc.bodies.len()));
+        abc.bodies.push(MethodBody {
+            method: n,
+            max_stack: 8,
+            max_regs: 64,
+            init_scope_depth: 0,
+            max_scope_depth: 2,
+            code: vec![0x47],
+            exceptions: vec![],
+            traits: vec![],
+        });
+    }
+    let package = pool::ns(&mut abc, ns_kind::PACKAGE, "demo");
+    let cls_qname = pool::qname(&mut abc, package, "Example");
+    let run_qname = pool::qname(&mut abc, package, "run");
+    abc.instances.push(Instance {
+        name: cls_qname,
+        super_name: 0,
+        flags: 0,
+        protected_ns: 0,
+        interfaces: vec![],
+        iinit: 1,
+        traits: vec![],
+    });
+    abc.classes.push(Class {
+        cinit: 2,
+        traits: vec![Trait {
+            name: run_qname,
+            attrs: 0,
+            data: TraitData::Method { disp_id: 0, method: 0 },
+            metadata: vec![],
+        }],
+    });
+    abc.scripts.push(Script {
+        init: 2,
+        traits: vec![Trait {
+            name: cls_qname,
+            attrs: 0,
+            data: TraitData::Class { slot_id: 0, class: 0 },
+            metadata: vec![],
+        }],
+    });
+    let mut pcode = String::from("getlocal0\npushscope\n");
+    let base = if shift {
+        pcode.push_str("pushbyte 99\nsetlocal 1\n");
+        2u8
+    } else {
+        1
+    };
+    for value in 0..LOCALS {
+        pcode.push_str(&format!("pushbyte {value}\nsetlocal {}\n", base + value));
+    }
+    pcode.push_str(&format!("getlocal {read}\nreturnvalue"));
+    let text = lumen::abc::pcode::method_pcode(&abc, 0);
+    let head = text.find("      code\n").unwrap() + "      code\n".len();
+    let tail = text.find("      end ; code").unwrap();
+    let text = format!("{}{}\n{}", &text[..head], pcode, &text[tail..]);
+    lumen::abc::asm::assemble_method(&mut abc, 0, None, &text).unwrap();
+    abc_swf(0, "main", &abc)
+}
+
+/// The rendered `.as` hunk changes of the only modified unit, one entry per hunk line, with the
+/// side sign as a prefix. Panics when the report holds anything but one modified script.
+fn script_hunk_lines(report: &DiffReport) -> Vec<String> {
+    let ScriptChange::Modified { units, .. } = &report.scripts[0].change else {
+        panic!("expected one modified script: {report:#?}");
+    };
+    units
+        .iter()
+        .flat_map(|unit| unit.views.iter())
+        .flat_map(|view| view.hunks.iter())
+        .flat_map(|hunk| hunk.lines.iter())
+        .map(|line| match line {
+            DiffLine::Context(text) => format!("  {text}"),
+            DiffLine::Delete(text) => format!("- {text}"),
+            DiffLine::Insert(text) => format!("+ {text}"),
+        })
+        .collect()
+}
+
+#[test]
+fn inserted_temp_renumbering_does_not_split_the_whole_body() {
+    // The new version inserts one temp at the top, so every later `localN` becomes `local(N+1)`.
+    // Without register-aware alignment that is a `- / +` pair on every line; with it, the body
+    // stays context and only the temp insertion remains visible.
+    let old = generated_registers_abc(false, 1);
+    let new = generated_registers_abc(true, 2);
+    // Wide context so the assertions can see the untouched tail of the body.
+    let opts = DiffOptions { context_lines: 32, ..scripts() };
+    let report = diff_swfs(&old, &new, &opts).unwrap();
+    assert_eq!(report.summary.modified, 1, "{report:#?}");
+    let shown = script_hunk_lines(&report);
+    let changed: Vec<&String> = shown.iter().filter(|line| !line.starts_with("  ")).collect();
+    assert!(
+        changed.len() <= 3,
+        "a whole-function renumbering must not become per-line edits: {shown:#?}"
+    );
+    // The inserted temp and the one line it displaced are what changed.
+    assert!(
+        shown.iter().any(|line| line == "+ var local0:int = 99;"),
+        "the new temp must be visible: {shown:#?}"
+    );
+    assert!(
+        shown.iter().any(|line| line.starts_with("+ ") && line.contains("var local1:int = 0;")),
+        "the first renumbered binding must be visible: {shown:#?}"
+    );
+    // The unchanged skeleton is context, rendered from the new side.
+    assert!(
+        shown.iter().any(|line| line == "  var local23:int = 22;"),
+        "the tail of the body must stay context: {shown:#?}"
+    );
+    assert!(
+        shown.iter().any(|line| line == "  return local1;"),
+        "the unchanged return must stay context: {shown:#?}"
+    );
+    // No limit note: the alignment finished well inside the distance cap.
+    let ScriptChange::Modified { units, .. } = &report.scripts[0].change else {
+        panic!("{report:#?}");
+    };
+    for unit in units {
+        for view in &unit.views {
+            for hunk in &view.hunks {
+                assert!(hunk.header_note.is_none(), "no distance-limit note expected: {hunk:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn single_register_reassignment_is_never_folded_into_context() {
+    // Same body, no insertion; the final `return` reads `local1` instead of `local0`. That is a
+    // real program change and must render as exactly one `- / +` pair.
+    let old = generated_registers_abc(false, 1);
+    let new = generated_registers_abc(false, 2);
+    let report = diff_swfs(&old, &new, &scripts()).unwrap();
+    assert_eq!(report.summary.modified, 1, "{report:#?}");
+    let shown = script_hunk_lines(&report);
+    assert!(shown.iter().any(|line| line == "- return local0;"), "{shown:#?}");
+    assert!(shown.iter().any(|line| line == "+ return local1;"), "{shown:#?}");
+    assert_eq!(
+        shown.iter().filter(|line| !line.starts_with("  ")).count(),
+        2,
+        "the single real substitution must be the only edit: {shown:#?}"
+    );
+}
