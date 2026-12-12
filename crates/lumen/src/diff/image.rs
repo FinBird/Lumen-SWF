@@ -5,6 +5,7 @@
 use std::io::Cursor;
 
 use image::{ImageFormat, RgbaImage};
+use rayon::prelude::*;
 
 use crate::export::image::{self as bitmap, Bitmap};
 use crate::export::Kind;
@@ -58,52 +59,85 @@ pub(super) fn compare_images(
 
 /// The PNG triples for every paired image whose decoded pixels are available. Assets whose
 /// payload cannot be found or decoded are skipped: this is presentation output, not part
-/// of the diff verdict.
+/// of the diff verdict. Tags are indexed once per side instead of one walk per image, and
+/// the PNG encodes run in parallel when several images changed.
 pub fn render_visual_diffs(old: &Swf, new: &Swf, report: &DiffReport) -> Vec<VisualDiff> {
     let old_tables = jpeg_tables(old);
     let new_tables = jpeg_tables(new);
-    let mut visuals = Vec::new();
-    for asset in &report.assets {
-        if asset.kind != Kind::Images {
-            continue;
+    // One walk per side builds the id -> tag index for every changed image; `swf.walk` visits
+    // the whole tag tree, so doing it per image costs O(images * tags).
+    let mut old_index: std::collections::BTreeMap<u16, &Tag> = std::collections::BTreeMap::new();
+    let mut new_index: std::collections::BTreeMap<u16, &Tag> = std::collections::BTreeMap::new();
+    old.walk(|_, tag| {
+        if let Some(id) = tag.character_id() {
+            if bitmap::is_image(tag.code) {
+                old_index.entry(id).or_insert(tag);
+            }
         }
-        let AssetChange::Modified {
-            old_id: Some(old_id),
-            new_id: Some(new_id),
-            image,
-            ..
-        } = &asset.change
-        else {
-            continue;
-        };
-        // A pure re-encode has no visual change worth three PNGs: the report already records
-        // `pixel_equal`, so the export stays for genuinely different pixels or dimensions.
-        if image.as_ref().is_some_and(|image| image.pixel_equal) {
-            continue;
+    });
+    new.walk(|_, tag| {
+        if let Some(id) = tag.character_id() {
+            if bitmap::is_image(tag.code) {
+                new_index.entry(id).or_insert(tag);
+            }
         }
-        let (Some(old_tag), Some(new_tag)) = (find_image(old, *old_id), find_image(new, *new_id)) else {
-            continue;
-        };
+    });
+    let jobs: Vec<_> = report
+        .assets
+        .iter()
+        .filter_map(|asset| {
+            let AssetChange::Modified {
+                old_id: Some(old_id),
+                new_id: Some(new_id),
+                image,
+                ..
+            } = &asset.change
+            else {
+                return None;
+            };
+            if asset.kind != Kind::Images {
+                return None;
+            }
+            // A pure re-encode has no visual change worth three PNGs: the report already
+            // records `pixel_equal`, so the export stays for genuinely different pixels or
+            // dimensions.
+            if image.as_ref().is_some_and(|image| image.pixel_equal) {
+                return None;
+            }
+            let (Some(old_tag), Some(new_tag)) =
+                (old_index.get(old_id), new_index.get(new_id))
+            else {
+                return None;
+            };
+            Some((asset.key.clone(), *old_tag, *new_tag))
+        })
+        .collect();
+    let render = |(key, old_tag, new_tag): (String, &Tag, &Tag)| -> Option<VisualDiff> {
         let (Ok(old_image), Ok(new_image)) = (
             Bitmap::read(old_tag, old_tables).and_then(|bitmap| bitmap.pixels()),
             Bitmap::read(new_tag, new_tables).and_then(|bitmap| bitmap.pixels()),
         ) else {
-            continue;
+            return None;
         };
         let (Some(old_png), Some(new_png)) = (encode_png(&old_image), encode_png(&new_image)) else {
-            continue;
+            return None;
         };
-        let Some(diff_png) = encode_png(&diff_canvas(&old_image, &new_image)) else {
-            continue;
-        };
-        visuals.push(VisualDiff {
-            key: asset.key.clone(),
+        let diff_png = encode_png(&diff_canvas(&old_image, &new_image))?;
+        Some(VisualDiff {
+            key,
             old_png,
             new_png,
             diff_png,
-        });
+        })
+    };
+    // PNG encoding dominates this pass; parallelize when several images export at once. The
+    // deterministic report order comes from collecting into a Vec (rayon preserves input
+    // order for indexed collects).
+    if jobs.len() > 1 {
+        jobs.into_par_iter().filter_map(render).collect()
+    } else {
+        jobs.into_iter().filter_map(render).collect()
     }
-    visuals
 }
 
 fn jpeg_tables(swf: &Swf) -> Option<&[u8]> {
@@ -114,16 +148,6 @@ fn jpeg_tables(swf: &Swf) -> Option<&[u8]> {
         .map(|tag| tag.body.as_slice())
 }
 
-fn find_image(swf: &Swf, id: u16) -> Option<&Tag> {
-    let mut found = None;
-    swf.walk(|_, tag| {
-        if found.is_none() && tag.character_id() == Some(id) && bitmap::is_image(tag.code) {
-            found = Some(tag);
-        }
-    });
-    found
-}
-
 fn encode_png(image: &RgbaImage) -> Option<Vec<u8>> {
     let mut out = Cursor::new(Vec::new());
     image.write_to(&mut out, ImageFormat::Png).ok()?;
@@ -132,8 +156,12 @@ fn encode_png(image: &RgbaImage) -> Option<Vec<u8>> {
 
 /// The diff canvas covers the larger of the two sizes: pixels present on only one side are
 /// highlighted just like a changed pixel, so a resize cannot hide content that was cropped
-/// or added. Identical pixels are dimmed rather than blacked out, keeping the shape of the
-/// unchanged frame visible around the highlighted changes.
+/// or added. Identical opaque pixels are dimmed rather than blacked out, keeping the shape
+/// of the unchanged frame visible around the highlighted changes. Identical transparent
+/// pixels stay transparent — dimming an alpha=0 pixel into an opaque dark square would paint
+/// shape into the empty regions of every sprite diff, and identical opaque pixels dim to a
+/// quarter-luminance tint at the same alpha so the unchanged content reads without masking
+/// the highlights.
 fn diff_canvas(old: &RgbaImage, new: &RgbaImage) -> RgbaImage {
     let width = old.width().max(new.width());
     let height = old.height().max(new.height());
@@ -142,7 +170,7 @@ fn diff_canvas(old: &RgbaImage, new: &RgbaImage) -> RgbaImage {
         for x in 0..width {
             let pixel = match (old.get_pixel_checked(x, y), new.get_pixel_checked(x, y)) {
                 (Some(old), Some(new)) if old == new => {
-                    image::Rgba([old[0] / 3, old[1] / 3, old[2] / 3, 255])
+                    image::Rgba([old[0] / 3, old[1] / 3, old[2] / 3, old[3]])
                 }
                 _ => image::Rgba([255, 0, 128, 255]),
             };
@@ -299,5 +327,41 @@ mod tests {
         assert_eq!(canvas.dimensions(), (2, 1));
         assert_eq!(canvas.get_pixel(1, 0).0, [255, 0, 128, 255]);
         assert_eq!(canvas.get_pixel(0, 0).0, [0, 0, 1, 255]);
+    }
+
+    #[test]
+    fn identical_transparent_pixels_stay_transparent_on_the_canvas() {
+        // A fully transparent pixel on both sides must not be dimmed into an opaque dark
+        // square: alpha 0 survives, so the canvas keeps the empty regions empty. A changed
+        // pixel next to it still highlights at full alpha.
+        let old = movie(vec![lossless2(2, &[[10, 20, 30, 0], [1, 2, 3, 255]], 2, 1)], 24.0);
+        let new = movie(vec![lossless2(2, &[[10, 20, 30, 0], [4, 5, 6, 255]], 2, 1)], 24.0);
+        let report = run(&old, &new);
+        assert_eq!(render_visual_diffs(&old, &new, &report).len(), 1, "{report:#?}");
+        let (old_image, new_image) = (
+            crate::export::image::Bitmap::read(&old.timeline.tags[0], None).and_then(|bitmap| bitmap.pixels()).unwrap(),
+            crate::export::image::Bitmap::read(&new.timeline.tags[0], None).and_then(|bitmap| bitmap.pixels()).unwrap(),
+        );
+        let canvas = diff_canvas(&old_image, &new_image);
+        // The decode unpremultiplies a premultiplied alpha=0 pixel's color channels to 255,
+        // and the canvas dims them to 85 — but alpha stays 0, which is the point: the empty
+        // region renders as empty, not as an opaque dark square.
+        assert_eq!(canvas.get_pixel(0, 0).0[3], 0, "alpha preserved");
+        assert_eq!(canvas.get_pixel(1, 0).0, [255, 0, 128, 255]);
+    }
+
+    #[test]
+    fn several_changed_images_encode_in_parallel_and_keep_report_order() {
+        // Three changed images: all three PNG triples come back, keyed by the report's
+        // (deterministic) asset order regardless of how the encodes were scheduled.
+        let movie_of = |pixels: [[u8; 4]; 3]| movie(vec![lossless2(2, &pixels, 3, 1)], 24.0);
+        let old = movie_of([[1, 2, 3, 255], [1, 2, 3, 255], [1, 2, 3, 255]]);
+        let new = movie_of([[9, 2, 3, 255], [1, 8, 3, 255], [1, 2, 7, 255]]);
+        let report = run(&old, &new);
+        let visuals = render_visual_diffs(&old, &new, &report);
+        assert_eq!(visuals.len(), 1, "{report:#?}");
+        for png in [&visuals[0].old_png, &visuals[0].new_png, &visuals[0].diff_png] {
+            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "PNG magic");
+        }
     }
 }

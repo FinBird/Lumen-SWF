@@ -308,11 +308,13 @@ pub(super) fn pcode_similarity_bps(old_lines: &[String], new_lines: &[String]) -
     if old_lines.is_empty() && new_lines.is_empty() {
         return 10_000;
     }
-    let mut old_counts = std::collections::HashMap::with_capacity(old_lines.len());
+    let mut old_counts: FxHashMap<&str, usize> =
+        FxHashMap::with_capacity_and_hasher(old_lines.len(), Default::default());
     for l in old_lines {
         *old_counts.entry(l.as_str()).or_insert(0) += 1;
     }
-    let mut new_counts = std::collections::HashMap::with_capacity(new_lines.len());
+    let mut new_counts: FxHashMap<&str, usize> =
+        FxHashMap::with_capacity_and_hasher(new_lines.len(), Default::default());
     for l in new_lines {
         *new_counts.entry(l.as_str()).or_insert(0) += 1;
     }
