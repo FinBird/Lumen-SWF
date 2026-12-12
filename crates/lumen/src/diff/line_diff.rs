@@ -1,4 +1,6 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
+
+use rustc_hash::FxHashMap;
 
 use super::script::normalize::LocalMasker;
 use super::{DiffLine, TextHunk};
@@ -10,15 +12,6 @@ enum Edit {
     Insert,
 }
 
-// The trace stores one entry per reachable diagonal. Cap it at about 8.4 MiB (`u32` flat trace).
-const MAX_DISTANCE: usize = 2048;
-// A combined middle length at or above this gets a second, proportional distance cap.
-const PROPORTIONAL_CAP_MIN: usize = 256;
-// The proportional cap is this fraction of the combined length: tracing past it only pays for a
-// rewrite whose edit distance is already that wide, which the whole-block fallback handles better.
-const PROPORTIONAL_CAP_NUMERATOR: usize = 2;
-const PROPORTIONAL_CAP_DENOMINATOR: usize = 5;
-const DISTANCE_LIMIT_NOTE: &str = "edit distance limit reached";
 // A change footprint this wide (a fraction of the longer side) is a rewrite, not an incremental
 // edit: the generated-local realignment gets a chance at it.
 const REALIGN_RATIO_NUMERATOR: usize = 2;
@@ -31,26 +24,6 @@ const MIN_SHIFT_REGISTERS: usize = 3;
 // arbitrarily long, and a change belongs near where the alignment put it anyway.
 const MAX_SLIDE: usize = 64;
 
-/// Whether the path into `diagonal` came from the layer above (a delete) rather than from
-/// the diagonal to its left (an insert).
-#[inline]
-fn moves_down(layer: &[u32], diagonal: usize) -> bool {
-    diagonal == 0 || (diagonal < layer.len() && layer[diagonal - 1] < layer[diagonal])
-}
-
-/// Start index of Myers layer `d` in the flat trace (`0 + 1 + ... + d`).
-#[inline]
-fn layer_offset(d: usize) -> usize {
-    d * (d + 1) / 2
-}
-
-/// The `d`-th layer of the flat trace: one furthest-`x` entry per reachable diagonal.
-#[inline]
-fn layer(trace: &[u32], d: usize) -> &[u32] {
-    let start = layer_offset(d);
-    &trace[start..start + d + 1]
-}
-
 fn intern_lines(old: &[String], new: &[String]) -> (Vec<u32>, Vec<u32>) {
     let old_refs: Vec<&str> = old.iter().map(String::as_str).collect();
     let new_refs: Vec<&str> = new.iter().map(String::as_str).collect();
@@ -58,14 +31,18 @@ fn intern_lines(old: &[String], new: &[String]) -> (Vec<u32>, Vec<u32>) {
 }
 
 fn intern_strs<'s>(old: &[&'s str], new: &[&'s str]) -> (Vec<u32>, Vec<u32>) {
-    let mut ids: HashMap<&'s str, u32> = HashMap::with_capacity(old.len() + new.len());
+    let mut ids: FxHashMap<&'s str, u32> = FxHashMap::with_capacity_and_hasher(old.len() + new.len(), Default::default());
     let mut next_id = 0u32;
     let old_ids = intern_refs(old, &mut ids, &mut next_id);
     let new_ids = intern_refs(new, &mut ids, &mut next_id);
     (old_ids, new_ids)
 }
 
-fn intern_refs<'s>(lines: &[&'s str], ids: &mut HashMap<&'s str, u32>, next_id: &mut u32) -> Vec<u32> {
+fn intern_refs<'s>(
+    lines: &[&'s str],
+    ids: &mut FxHashMap<&'s str, u32>,
+    next_id: &mut u32,
+) -> Vec<u32> {
     lines
         .iter()
         .map(|s| {
@@ -78,80 +55,206 @@ fn intern_refs<'s>(lines: &[&'s str], ids: &mut HashMap<&'s str, u32>, next_id: 
         .collect()
 }
 
-/// Rebuild the edit script from the recorded trace. `(end_x, end_y, end_diagonal)` is the
-/// point where the forward pass reached the end of both inputs; walking the layers back
-/// from there recovers each step in reverse order.
-fn backtrack(
-    trace: &[u32],
-    distance: usize,
-    end_diagonal: usize,
-    end_x: usize,
-    end_y: usize,
-) -> Vec<Edit> {
-    let mut edits = Vec::with_capacity(end_x + end_y);
-    let (mut x, mut y, mut diagonal) = (end_x, end_y, end_diagonal);
-    for d in (0..distance).rev() {
-        let prev = layer(trace, d);
-        let insert = moves_down(prev, diagonal);
-        let prev_diagonal = if insert { diagonal } else { diagonal - 1 };
-        let prev_x = prev[prev_diagonal] as usize;
-        let prev_y = prev_x + d - 2 * prev_diagonal;
-        while x > prev_x && y > prev_y {
-            edits.push(Edit::Equal);
-            x -= 1;
-            y -= 1;
-        }
-        edits.push(if insert { Edit::Insert } else { Edit::Delete });
-        (x, y, diagonal) = (prev_x, prev_y, prev_diagonal);
-    }
-    edits.extend(std::iter::repeat_n(Edit::Equal, x));
-    edits.reverse();
+/// Linear-space Myers: find the middle snake of an optimal edit script, split at it, and
+/// recurse. One `find_middle_snake` step costs O(N) time and space, so the whole alignment
+/// costs O((N + M) * D) time and O(N + M) space for any edit distance `D` — no cap, no
+/// whole-block fallback, and the result is still a minimal edit script.
+///
+/// Determinism: the snake search breaks ties toward the move from the diagonal below (a
+/// deletion), and the recursion always solves the left half first, so `diff(A, B)` and a
+/// same-prefix re-run produce byte-identical scripts.
+fn myers(old: &[u32], new: &[u32]) -> Vec<Edit> {
+    let mut edits = Vec::with_capacity(old.len() + new.len());
+    divide(old, new, &mut edits);
     edits
 }
 
-/// The Myers distance cap for one middle: the absolute trace limit, tightened to a fraction of
-/// the combined length once the input grows past `PROPORTIONAL_CAP_MIN`. Tracing past the
-/// proportional limit only pays for a rewrite that is already distance-wide, which the
-/// whole-block fallback (or the register realignment) handles more usefully.
-fn distance_cap(old_len: usize, new_len: usize) -> usize {
-    let combined = old_len.saturating_add(new_len);
-    let absolute = combined.min(MAX_DISTANCE);
-    if combined < PROPORTIONAL_CAP_MIN {
-        return absolute;
+/// The recursion core: trims common edges (the dominant cheap case), then either emits the
+/// trivial script or splits at the middle snake. The split point is the snake's end, so the
+/// halves' common-prefix trim re-discovers the snake itself.
+fn divide(old: &[u32], new: &[u32], edits: &mut Vec<Edit>) {
+    let prefix = old
+        .iter()
+        .zip(new)
+        .take_while(|(a, b)| a == b)
+        .count();
+    for _ in 0..prefix {
+        edits.push(Edit::Equal);
     }
-    absolute.min(combined * PROPORTIONAL_CAP_NUMERATOR / PROPORTIONAL_CAP_DENOMINATOR)
+    let (old, new) = (&old[prefix..], &new[prefix..]);
+    let suffix = old
+        .iter()
+        .rev()
+        .zip(new.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let (old, new) = (
+        &old[..old.len() - suffix],
+        &new[..new.len() - suffix],
+    );
+    if old.is_empty() {
+        edits.extend(std::iter::repeat_n(Edit::Insert, new.len()));
+        edits.extend(std::iter::repeat_n(Edit::Equal, suffix));
+        return;
+    }
+    if new.is_empty() {
+        edits.extend(std::iter::repeat_n(Edit::Delete, old.len()));
+        edits.extend(std::iter::repeat_n(Edit::Equal, suffix));
+        return;
+    }
+    let (x_mid, y_mid, _snake) = find_middle_snake(old, new);
+    divide(&old[..x_mid], &new[..y_mid], edits);
+    divide(&old[x_mid..], &new[y_mid..], edits);
+    for _ in 0..suffix {
+        edits.push(Edit::Equal);
+    }
 }
 
-fn myers_with_cap(old: &[u32], new: &[u32], max_d: usize) -> Option<Vec<Edit>> {
-    let mut trace: Vec<u32> = Vec::with_capacity(layer_offset(max_d.min(64) + 1));
-    for distance in 0..=max_d {
-        for diagonal in 0..=distance {
-            let mut x = if distance > 0 {
-                let prev = layer(&trace, distance - 1);
-                if moves_down(prev, diagonal) {
-                    prev[diagonal] as usize
-                } else {
-                    prev[diagonal - 1] as usize + 1
+/// One step of the divide-and-conquer Myers: returns the `(x, y)` end of a middle snake and
+/// the snake length. The forward pass runs from the top-left, the reverse pass from the
+/// bottom-right, both to distance `ceil((N + M) / 2)`; the first diagonal where the two
+/// reaches cross lies on a middle snake of an optimal script (Myers 1986, Lemma 3).
+///
+/// `forward[k]` is the furthest x reached on diagonal `k = x - y` by a forward D-path;
+/// `reverse[k]` is the smallest x reached on diagonal `k` by a reverse D-path anchored at
+/// `(n, m)` (both measured from the top-left, so a cross is simply `forward[k] >= reverse[k]`).
+/// Unreached diagonals hold sentinels (`i64::MIN` / `i64::MAX`) so they never win a move
+/// choice or trigger a phantom overlap.
+///
+/// Determinism: the forward pass prefers the diagonal move over the horizontal one on equal
+/// reaches, the reverse pass prefers the up move, and `divide` solves the left half first, so
+/// equal inputs always produce the same script.
+fn find_middle_snake(old: &[u32], new: &[u32]) -> (usize, usize, usize) {
+    let n = old.len() as i64;
+    let m = new.len() as i64;
+    let max_d = ((n + m + 1) / 2) as usize;
+    let delta = n - m;
+    let odd = delta % 2 != 0;
+    // Diagonals k = x - y run from -(m) to n; index k by `k + m` in both arrays.
+    let idx = |k: i64| (k + m) as usize;
+    let width = (n + m + 1) as usize;
+    let mut forward = vec![i64::MIN; width];
+    let mut reverse = vec![i64::MAX; width];
+    for d in 0..=max_d {
+        let di = d as i64;
+        // ---- forward pass, diagonals of parity d, descending ----
+        let lo = (-di).max(-m);
+        let hi = di.min(n);
+        let mut k = if (hi - di) % 2 == 0 { hi } else { hi - 1 };
+        while k >= lo {
+            let mut x = i64::MIN;
+            if k == di || k == n {
+                // a right move from k-1 is the only predecessor (k+1 is out of the step
+                // window or off-grid)
+                if forward[idx(k - 1)] != i64::MIN {
+                    x = forward[idx(k - 1)] + 1;
+                }
+            } else if k == -di || k == -m {
+                // a down move from k+1 is the only predecessor
+                if forward[idx(k + 1)] != i64::MIN {
+                    x = forward[idx(k + 1)];
                 }
             } else {
-                0
-            };
-            let mut y = (x + distance).checked_sub(2 * diagonal).expect("valid Myers diagonal");
-            while x < old.len() && y < new.len() && old[x] == new[y] {
-                x += 1;
-                y += 1;
+                let down = forward[idx(k + 1)];
+                let right = if forward[idx(k - 1)] != i64::MIN {
+                    forward[idx(k - 1)] + 1
+                } else {
+                    i64::MIN
+                };
+                x = down.max(right);
             }
-            if x == old.len() && y == new.len() {
-                return Some(backtrack(&trace, distance, diagonal, x, y));
+            if d == 0 {
+                x = 0;
             }
-            trace.push(x as u32);
+            if x != i64::MIN {
+                let mut y = x - k;
+                while x < n && y < m && old[x as usize] == new[y as usize] {
+                    x += 1;
+                    y += 1;
+                }
+                forward[idx(k)] = x;
+                // Odd delta: a forward d-path can meet a reverse (d-1)-path.
+                if odd && (delta - (di - 1)) <= k && k <= (delta + (di - 1)) {
+                    let rev = reverse[idx(k)];
+                    if rev != i64::MAX && x >= rev {
+                        return (x as usize, (x - k) as usize, (x - rev) as usize);
+                    }
+                }
+            }
+            k -= 2;
+        }
+        // ---- reverse pass, diagonals k with parity of delta + d, descending ----
+        // A d-step reverse path from (n, m) stays within [delta - d, delta + d] intersected
+        // with the grid's diagonal range.
+        let lo = (delta - di).max(-m);
+        let hi = (delta + di).min(n);
+        let mut k = hi;
+        if (k - delta - di) % 2 != 0 {
+            k -= 1;
+        }
+        while k >= lo {
+            let mut x = i64::MAX;
+            if k == n {
+                // top edge: arrived by an up move from k-1 (x unchanged); k+1 is off-grid
+                if reverse[idx(k - 1)] != i64::MAX {
+                    x = reverse[idx(k - 1)];
+                }
+            } else if k == -m {
+                // bottom edge: arrived by a left move from k+1 (x-1); k-1 is off-grid
+                if reverse[idx(k + 1)] != i64::MAX {
+                    x = reverse[idx(k + 1)] - 1;
+                }
+            } else if k == delta + di {
+                // d up moves from the anchor: arrived from k-1 by an up move
+                if reverse[idx(k - 1)] != i64::MAX {
+                    x = reverse[idx(k - 1)];
+                }
+            } else if k == delta - di {
+                // d left moves: arrived from k+1 by a left move
+                if reverse[idx(k + 1)] != i64::MAX {
+                    x = reverse[idx(k + 1)] - 1;
+                }
+            } else {
+                let up = if reverse[idx(k - 1)] != i64::MAX {
+                    reverse[idx(k - 1)]
+                } else {
+                    i64::MAX
+                };
+                let left = if reverse[idx(k + 1)] != i64::MAX {
+                    reverse[idx(k + 1)] - 1
+                } else {
+                    i64::MAX
+                };
+                x = up.min(left);
+            }
+            if d == 0 {
+                x = n;
+            }
+            if x != i64::MAX {
+                let mut y = x - k;
+                let end_x = x;
+                while x > 0 && y > 0 && old[(x - 1) as usize] == new[(y - 1) as usize] {
+                    x -= 1;
+                    y -= 1;
+                }
+                if x < reverse[idx(k)] {
+                    reverse[idx(k)] = x;
+                }
+                // Even delta: a reverse d-path can meet a forward d-path. Returning the
+                // snake's end lets `divide` re-discover the snake as a common prefix.
+                if !odd && (delta - di) <= k && k <= (delta + di) {
+                    let fwd = forward[idx(k)];
+                    if fwd != i64::MIN && x <= fwd {
+                        return (end_x as usize, (end_x - k) as usize, (end_x - x) as usize);
+                    }
+                }
+            }
+            k -= 2;
         }
     }
-    None
-}
-
-fn myers(old: &[u32], new: &[u32]) -> Option<Vec<Edit>> {
-    myers_with_cap(old, new, distance_cap(old.len(), new.len()))
+    // Unreachable: the edit distance is at most N + M and both passes cover
+    // ceil((N + M) / 2) steps, which per the paper's Lemma is enough for a crossing.
+    unreachable!("Myers middle snake not found for {} vs {} lines", n, m);
 }
 
 pub(super) fn diff_lines(old: &[String], new: &[String], context_lines: usize, header_note: Option<String>) -> Vec<TextHunk> {
@@ -217,10 +320,10 @@ fn trim_common_edges(old_keys: &[String], new_keys: &[String]) -> (usize, usize)
     (prefix, suffix)
 }
 
-/// The edit script for the differing middle. A plain alignment that is a rewrite (or that hits
-/// the distance cap) is retried with generated register names masked; only when that also fails
-/// does every line of the middle become a delete followed by an insert and the hunk header say
-/// the limit was reached.
+/// The edit script for the differing middle. The alignment itself is exact — linear-space
+/// Myers handles any edit distance without a cap — but a wide footprint gets one second pass
+/// with generated register names masked, whose anchoring on the unchanged skeleton is often
+/// the more readable result.
 fn compute_middle_edits(middle: &Middle<'_>, align_locals: bool, header_note: Option<String>) -> (Vec<Edit>, Option<String>) {
     if middle.old_keys.is_empty() {
         return (vec![Edit::Insert; middle.new_keys.len()], header_note);
@@ -229,29 +332,16 @@ fn compute_middle_edits(middle: &Middle<'_>, align_locals: bool, header_note: Op
         return (vec![Edit::Delete; middle.old_keys.len()], header_note);
     }
     let (old_ids, new_ids) = intern_lines(middle.old_keys, middle.new_keys);
-    if let Some(edits) = myers(&old_ids, &new_ids) {
-        let widened = align_locals || is_wide_change(&edits, middle.old_keys.len(), middle.new_keys.len());
-        if widened {
-            if let Some(realigned) = align_generated_locals(middle) {
-                if changed_edits(&realigned) < changed_edits(&edits) {
-                    return (realigned, header_note);
-                }
+    let edits = myers(&old_ids, &new_ids);
+    let widened = align_locals || is_wide_change(&edits, middle.old_keys.len(), middle.new_keys.len());
+    if widened {
+        if let Some(realigned) = align_generated_locals(middle) {
+            if changed_edits(&realigned) < changed_edits(&edits) {
+                return (realigned, header_note);
             }
         }
-        return (edits, header_note);
     }
-    if let Some(realigned) = align_generated_locals(middle) {
-        // The plain pass bought nothing; a register-anchored script at any cost is the better
-        // answer, and the limit note no longer describes it.
-        return (realigned, header_note);
-    }
-    let mut edits = vec![Edit::Delete; middle.old_keys.len()];
-    edits.extend(std::iter::repeat_n(Edit::Insert, middle.new_keys.len()));
-    let note = Some(header_note.map_or_else(
-        || DISTANCE_LIMIT_NOTE.to_owned(),
-        |header| format!("{header} ({DISTANCE_LIMIT_NOTE})"),
-    ));
-    (edits, note)
+    (edits, header_note)
 }
 
 fn changed_edits(edits: &[Edit]) -> usize {
@@ -290,7 +380,7 @@ fn align_generated_locals(middle: &Middle<'_>) -> Option<Vec<Edit>> {
     let old_masked_keys: Vec<String> = middle.old_keys.iter().zip(&masked_old).map(|(line, masked)| key(line, masked)).collect();
     let new_masked_keys: Vec<String> = middle.new_keys.iter().zip(&masked_new).map(|(line, masked)| key(line, masked)).collect();
     let (old_ids, new_ids) = intern_lines(&old_masked_keys, &new_masked_keys);
-    let edits = myers(&old_ids, &new_ids)?;
+    let edits = myers(&old_ids, &new_ids);
     let candidates: Vec<(usize, usize)> = equal_pairs(&edits)
         .filter(|&(x, y)| middle.old_keys[x] != middle.new_keys[y])
         .collect();
@@ -720,8 +810,11 @@ mod tests {
     }
 
     #[test]
-    fn bounds_the_trace_for_disjoint_rewrites() {
-        let count = MAX_DISTANCE / 2 + 1;
+    fn large_disjoint_rewrites_stay_exact_without_a_cap() {
+        // A disjoint rewrite of 1500 lines per side has edit distance 3000, far past the
+        // removed 2048 trace cap: the linear-space Myers still aligns it and the middle
+        // realignment does not fold anything (no shared keys to anchor on).
+        let count = 1500usize;
         let old = vec!["old".into(); count];
         let new = vec!["new".into(); count];
         let hunks = diff_lines(&old, &new, 0, None);
@@ -729,7 +822,7 @@ mod tests {
             panic!("expected one replacement hunk")
         };
         assert_eq!((hunk.old_lines, hunk.new_lines), (count, count));
-        assert_eq!(hunk.header_note.as_deref(), Some("edit distance limit reached"));
+        assert!(hunk.header_note.is_none(), "no distance limit note: {hunk:#?}");
         assert!(hunk.lines[..count].iter().all(|line| matches!(line, DiffLine::Delete(_))));
         assert!(hunk.lines[count..].iter().all(|line| matches!(line, DiffLine::Insert(_))));
     }
@@ -747,7 +840,7 @@ mod tests {
                     }
                 }
                 let (old_ids, new_ids) = intern_lines(&old, &new);
-                let edits = myers(&old_ids, &new_ids).unwrap();
+                let edits = myers(&old_ids, &new_ids);
                 let (mut i, mut j, mut equal) = (0, 0, 0);
                 for edit in edits {
                     match edit {
@@ -764,6 +857,61 @@ mod tests {
                 assert_eq!((i, j, equal), (old.len(), new.len(), lcs[old.len()][new.len()]));
             }
         }
+    }
+
+    #[test]
+    #[ignore = "16.7M cases: run with `cargo test --release` (~30s), too slow in debug"]
+    fn myers_is_minimal_on_every_binary_pair_up_to_length_11() {
+        // Exhaustive over all pairs of binary strings up to length 11 (16.7M cases): the
+        // edit script must consume both sides exactly and its equal count must equal the
+        // LCS, i.e. the linear-space divide-and-conquer stays minimal for any edit distance.
+        let mut cases = 0u32;
+        for len_a in 0..=11u32 {
+            for len_b in 0..=11u32 {
+                for combo in 0..(1u32 << (len_a + len_b)) {
+                    let mut a = Vec::new();
+                    let mut b = Vec::new();
+                    for i in 0..len_a {
+                        a.push((combo >> i) & 1);
+                    }
+                    for i in 0..len_b {
+                        b.push((combo >> (len_a + i)) & 1);
+                    }
+                    let mut lcs = vec![vec![0u32; b.len() + 1]; a.len() + 1];
+                    for i in 0..a.len() {
+                        for j in 0..b.len() {
+                            lcs[i + 1][j + 1] = if a[i] == b[j] {
+                                lcs[i][j] + 1
+                            } else {
+                                lcs[i][j + 1].max(lcs[i + 1][j])
+                            };
+                        }
+                    }
+                    let mut edits = Vec::new();
+                    divide(&a, &b, &mut edits);
+                    let (mut x, mut y, mut eq) = (0usize, 0usize, 0u32);
+                    for edit in &edits {
+                        match edit {
+                            Edit::Equal => {
+                                assert!(x < a.len() && y < b.len() && a[x] == b[y], "{a:?} {b:?}");
+                                x += 1;
+                                y += 1;
+                                eq += 1;
+                            }
+                            Edit::Delete => x += 1,
+                            Edit::Insert => y += 1,
+                        }
+                    }
+                    assert_eq!(
+                        (x, y, eq),
+                        (a.len(), b.len(), lcs[a.len()][b.len()]),
+                        "a={a:?} b={b:?}"
+                    );
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 16_769_025);
     }
 
     #[test]
@@ -796,10 +944,11 @@ mod tests {
     }
 
     #[test]
-    fn proportional_cap_stops_large_block_rewrites_early() {
-        // A block swap of two 500-line halves has edit distance 1000; under the absolute cap
-        // alone Myers would run to 1000 steps and "succeed", while the proportional cap stops
-        // at 40% of the 1000-line middle and falls back to one whole-block replacement.
+    fn large_block_swap_keeps_minimal_edits_without_a_cap() {
+        // A block swap of two 500-line halves has edit distance 1000, past the removed 2048
+        // trace cap when combined with other changes. The exact alignment runs to completion:
+        // the unchanged middle (`second*`) stays context and the moved half is one delete
+        // block plus one insert block, with no limit note.
         let half = 500usize;
         let old: Vec<String> = (0..half)
             .map(|i| format!("first{i}"))
@@ -810,14 +959,18 @@ mod tests {
             .chain((0..half).map(|i| format!("first{i}")))
             .collect();
         let hunks = diff_lines(&old, &new, 0, None);
-        let [hunk] = hunks.as_slice() else {
-            panic!("expected one replacement hunk: {hunks:?}")
-        };
-        assert_eq!((hunk.old_lines, hunk.new_lines), (2 * half, 2 * half));
-        assert_eq!(hunk.header_note.as_deref(), Some("edit distance limit reached"));
-        // Both sides are a straight delete-then-insert block.
-        assert!(hunk.lines[..2 * half].iter().all(|line| matches!(line, DiffLine::Delete(_))));
-        assert!(hunk.lines[2 * half..].iter().all(|line| matches!(line, DiffLine::Insert(_))));
+        assert!(hunks.iter().all(|hunk| hunk.header_note.is_none()), "{hunks:#?}");
+        let (deletes, inserts, contexts) = hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .fold((0, 0, 0), |(d, i, c), line| match line {
+                DiffLine::Delete(_) => (d + 1, i, c),
+                DiffLine::Insert(_) => (d, i + 1, c),
+                DiffLine::Context(_) => (d, i, c + 1),
+            });
+        // 500 deletions + 500 insertions = the optimal edit distance; with zero context
+        // lines the unchanged middle never appears in a hunk.
+        assert_eq!((deletes, inserts, contexts), (half, half, 0), "{hunks:#?}");
     }
 
     #[test]
@@ -952,7 +1105,7 @@ mod tests {
             let old: Vec<String> = (0..rng.next(10)).map(|_| ALPHABET[rng.next(ALPHABET.len())].to_owned()).collect();
             let new: Vec<String> = (0..rng.next(10)).map(|_| ALPHABET[rng.next(ALPHABET.len())].to_owned()).collect();
             let (old_ids, new_ids) = intern_lines(&old, &new);
-            let edits = myers(&old_ids, &new_ids).expect("small inputs finish under every cap");
+            let edits = myers(&old_ids, &new_ids);
             assert!(applies(&old, &new, &edits));
             let slid = slide_hunks(&old, &new, edits.clone());
             assert!(applies(&old, &new, &slid), "old={old:?} new={new:?} edits={edits:?} slid={slid:?}");
