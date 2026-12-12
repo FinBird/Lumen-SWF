@@ -1,12 +1,16 @@
-use std::borrow::Cow;
+//! The report and DIFF renderers: JSON, stat, and the unified `+ / -` output, plus the
+//! report-driven text cleanup that semantic mode applies to ActionScript-facing text.
+
 use std::io::{self, Write};
 
 use serde::Serialize;
 
-use super::{
+use super::super::{
     AbcMetaChange, AssetChange, BindingChange, CodeViewKind, DiffLine, DiffReport, FallbackReason, FieldChange, ImageDiff,
     RenderOptions, ReportMode, ScriptChange, ScriptDiff, ScriptLanguage, SemanticSummary, SemanticVerdict, TextHunk, UnitDiff,
 };
+use super::style::{plain, id, percent, DigestStyle};
+pub(super) use super::style::{short_hash, shorten_blake3, StyledWriter};
 
 /// How the old input is named when no caller supplied a real path.
 const DEFAULT_OLD_LABEL: &str = "OLD.swf";
@@ -26,9 +30,9 @@ struct JsonEnvelope<'a> {
     report: &'a DiffReport,
 }
 
-pub(super) fn format_json(report: &DiffReport, out: &mut dyn Write, summary_limit: usize) -> io::Result<()> {
+pub(crate) fn format_json(report: &DiffReport, out: &mut dyn Write, summary_limit: usize) -> io::Result<()> {
     let envelope = JsonEnvelope {
-        schema_version: super::JSON_SCHEMA_VERSION,
+        schema_version: super::super::JSON_SCHEMA_VERSION,
         mode: report.mode,
         include_hunks: report.include_hunks,
         semantic_summary: report.semantic_summary(summary_limit),
@@ -38,7 +42,7 @@ pub(super) fn format_json(report: &DiffReport, out: &mut dyn Write, summary_limi
     writeln!(out)
 }
 
-pub(super) fn format_stat(report: &DiffReport, out: &mut dyn Write, summary_limit: usize) -> io::Result<()> {
+pub(crate) fn format_stat(report: &DiffReport, out: &mut dyn Write, summary_limit: usize) -> io::Result<()> {
     let s = &report.summary;
     writeln!(
         out,
@@ -113,7 +117,7 @@ fn write_frame_event_shifts(script: &ScriptDiff, out: &mut dyn Write) -> io::Res
 /// Presentation lives entirely here: `opts` carries color, the summary cap, and the labels the
 /// hints name the inputs by, while [`TextMode`] decides whether ActionScript-facing text is
 /// cleaned up or printed verbatim. The report itself is only ever read.
-pub(super) fn format_unified_with_options(report: &DiffReport, out: &mut dyn Write, opts: &RenderOptions) -> io::Result<()> {
+pub(crate) fn format_unified_with_options(report: &DiffReport, out: &mut dyn Write, opts: &RenderOptions) -> io::Result<()> {
     let mut styled = StyledWriter::new(out, opts.color);
     let mode = TextMode::for_report(report);
     format_stat(report, &mut styled, opts.summary_limit)?;
@@ -272,7 +276,7 @@ pub(super) fn format_unified_with_options(report: &DiffReport, out: &mut dyn Wri
 
 /// Thin wrapper for the plain entry points: callers that want color or real input labels go
 /// through [`format_unified_with_options`].
-pub(super) fn format_unified(report: &DiffReport, out: &mut dyn Write, summary_limit: usize) -> io::Result<()> {
+pub(crate) fn format_unified(report: &DiffReport, out: &mut dyn Write, summary_limit: usize) -> io::Result<()> {
     format_unified_with_options(report, out, &RenderOptions { summary_limit, ..Default::default() })
 }
 
@@ -422,7 +426,7 @@ fn write_inspect_hint(
 /// The one hint that closes `[scripts]`: a copy-pasteable command for the first changed AS3
 /// method whose label can name a `pcode` selector. The new side is named too when the caller
 /// passed a real path that differs from the old one.
-fn footer_tip(report: &DiffReport, opts: &RenderOptions) -> Option<String> {
+pub(super) fn footer_tip(report: &DiffReport, opts: &RenderOptions) -> Option<String> {
     let (class, method) = report.scripts.iter().find_map(|script| {
         if script.language != ScriptLanguage::As3 {
             return None;
@@ -445,7 +449,7 @@ fn footer_tip(report: &DiffReport, opts: &RenderOptions) -> Option<String> {
 /// One copy-pasteable `pcode` command. The class and method are always double-quoted (they can
 /// contain spaces), and a file argument that a shell would split or expand is single-quoted;
 /// a plain file name stays bare so the common case reads as before.
-fn inspect_command(file: &str, class: &str, method: &str) -> String {
+pub(super) fn inspect_command(file: &str, class: &str, method: &str) -> String {
     format!(
         "lumen-swf-cli pcode {} \"{}\" --method \"{}\"",
         shell_file_arg(&plain(file)),
@@ -607,7 +611,7 @@ fn line_counts(body: &[(char, String)]) -> (usize, usize) {
 
 /// An initializer whose hunk body is only the default `() -> *` signature repeats the class
 /// name from its own header and says nothing else.
-fn trivial_initializer(hunk: &TextHunk) -> bool {
+pub(super) fn trivial_initializer(hunk: &TextHunk) -> bool {
     let Some(note) = hunk.header_note.as_deref() else {
         return false;
     };
@@ -619,65 +623,26 @@ fn trivial_initializer(hunk: &TextHunk) -> bool {
     matches!(prefix, '-' | '+') && matches!(text.trim(), "signature () -> * [flags 00]" | "signature () -> *")
 }
 
-fn percent(bps: u16) -> String {
-    format!("{}.{:02}%", bps / 100, bps % 100)
-}
-
-fn id(id: Option<u16>) -> String {
-    id.map_or_else(|| "-".into(), |id| id.to_string())
-}
-
-/// The first 12 hex digits of a content digest. A 64-character hash pushes an `[assets]` line
-/// past every terminal width, and twelve are still enough to tell two assets apart; the report
-/// and its JSON keep the whole digest.
-fn short_hash(hash: &str) -> String {
-    hash.get(..12).unwrap_or(hash).to_owned()
-}
-
-fn plain(s: &str) -> Cow<'_, str> {
-    let control = |c: char| c.is_control() && c != '\t';
-    let Some(start) = s.find(control) else {
-        return s.into();
-    };
-    let mut escaped = s[..start].to_owned();
-    for c in s[start..].chars() {
-        if control(c) {
-            escaped.extend(c.escape_debug());
-        } else {
-            escaped.push(c);
-        }
-    }
-    escaped.into()
-}
-
-/// Whether a field's rendering keeps its whole content digest. Only the `[assets]` section
-/// shortens them; every other section prints the value exactly as the report stores it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DigestStyle {
-    Full,
-    Short,
-}
-
 /// Report-driven text cleanup. `Semantic` reports drop the ABC descriptor noise from the
 /// ActionScript-facing text; `Raw` — a p-code report, the asset hunks, and the plain
 /// `write_unified` entry points — keeps every byte, so raw ABC descriptors stay reachable.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TextMode {
+pub(super) enum TextMode {
     Raw,
     Semantic,
 }
 
 impl TextMode {
-    fn for_report(report: &DiffReport) -> Self {
+    pub(super) fn for_report(report: &DiffReport) -> Self {
         if report.mode == ReportMode::Semantic { Self::Semantic } else { Self::Raw }
     }
 
-    fn is_semantic(self) -> bool {
+    pub(super) fn is_semantic(self) -> bool {
         self == Self::Semantic
     }
 
     /// One `name: value` field's value, escaped and cleaned for this mode.
-    fn field(self, name: &str, value: &str, digests: DigestStyle) -> String {
+    pub(super) fn field(self, name: &str, value: &str, digests: DigestStyle) -> String {
         let value = plain(value);
         let value = match self {
             Self::Raw => value.into_owned(),
@@ -690,7 +655,7 @@ impl TextMode {
     }
 
     /// One line of a script or ABC hunk, escaped and cleaned for this mode.
-    fn line(self, text: &str) -> String {
+    pub(super) fn line(self, text: &str) -> String {
         let text = plain(text);
         match self {
             Self::Raw => text.into_owned(),
@@ -701,7 +666,7 @@ impl TextMode {
 
 /// A whole rendered line. A structure line is `name: value`, so the trait rule can take the
 /// trait's owner from the field name; every other line gets the plain descriptor cleanup.
-fn readable_line(line: &str) -> String {
+pub(super) fn readable_line(line: &str) -> String {
     match line.split_once(": ") {
         Some((name, value)) if trait_owner(name).is_some() => format!("{name}: {}", readable_field(name, value)),
         _ => readable_text(line),
@@ -932,384 +897,4 @@ fn unquote(text: &str) -> Option<String> {
 /// The inside of `Name(inner)`, or `None` when `text` is not exactly that call.
 fn strip_call<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     text.strip_prefix(name)?.strip_prefix('(')?.strip_suffix(')')
-}
-
-/// Replaces a `blake3 <hex>` digest with its first 12 hex digits.
-fn shorten_blake3(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    let mut rest = value;
-    while let Some(at) = rest.find("blake3 ") {
-        out.push_str(&rest[..at + "blake3 ".len()]);
-        rest = &rest[at + "blake3 ".len()..];
-        let hex_len = rest.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
-        if hex_len >= 12 {
-            out.push_str(&rest[..12]);
-            rest = &rest[hex_len..];
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// True when the ANSI paint is on. A color choice and a terminal check decide it; while it is
-/// off every helper below returns its input untouched, so a file or a pipe keeps receiving
-/// exactly the bytes it always has.
-#[derive(Clone, Copy)]
-struct Paint {
-    on: bool,
-}
-
-impl Paint {
-    fn wrap(self, sgr: &str, text: &str) -> String {
-        if self.on { format!("\x1b[{sgr}m{text}\x1b[0m") } else { text.to_owned() }
-    }
-
-    fn bold_cyan(self, text: &str) -> String {
-        self.wrap("1;36", text)
-    }
-
-    fn green(self, text: &str) -> String {
-        self.wrap("32", text)
-    }
-
-    fn red(self, text: &str) -> String {
-        self.wrap("31", text)
-    }
-
-    fn cyan(self, text: &str) -> String {
-        self.wrap("36", text)
-    }
-
-    fn bold_yellow(self, text: &str) -> String {
-        self.wrap("1;33", text)
-    }
-
-    fn bold(self, text: &str) -> String {
-        self.wrap("1", text)
-    }
-
-    fn dim(self, text: &str) -> String {
-        self.wrap("2", text)
-    }
-
-    /// The style one complete line gets, or `None` for context and summary lines: those keep
-    /// their exact bytes so a reader can still copy them out.
-    fn line(self, line: &str) -> Option<String> {
-        if !self.on || line.is_empty() {
-            return None;
-        }
-        let trimmed = line.trim_start();
-        if line.starts_with('[') && line.ends_with(']') {
-            Some(self.bold_cyan(line))
-        } else if line.starts_with("# Tip:") || trimmed.starts_with("# inspect:") {
-            Some(self.dim(line))
-        } else if line.starts_with("# Summary:") || line.starts_with("# Changes:") || line.starts_with("# Incomplete:") {
-            Some(self.bold(line))
-        } else if line.starts_with("@@ ") {
-            Some(self.cyan(line))
-        } else if line.starts_with('+') {
-            Some(self.green(line))
-        } else if line.starts_with('-') {
-            Some(self.red(line))
-        } else if line.starts_with("~ ") || line.starts_with("> ") {
-            Some(self.bold_yellow(line))
-        } else {
-            None
-        }
-    }
-}
-
-/// Colors whole lines as they are written. The renderer emits every line with `writeln!`, so
-/// classifying here keeps the styling out of the call sites that produce the text, and the
-/// escape pair wraps the line as a whole — never the text inside it.
-struct StyledWriter<'a> {
-    inner: &'a mut dyn Write,
-    paint: Paint,
-    pending: String,
-}
-
-impl<'a> StyledWriter<'a> {
-    fn new(inner: &'a mut dyn Write, color: bool) -> Self {
-        Self { inner, paint: Paint { on: color }, pending: String::new() }
-    }
-
-    fn emit(&mut self, line: &str, terminate: bool) -> io::Result<()> {
-        match self.paint.line(line) {
-            Some(styled) => self.inner.write_all(styled.as_bytes())?,
-            None => self.inner.write_all(line.as_bytes())?,
-        }
-        if terminate {
-            self.inner.write_all(b"\n")?;
-        }
-        Ok(())
-    }
-}
-
-impl Write for StyledWriter<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let text = std::str::from_utf8(buf).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-        let mut rest = text;
-        while let Some(end) = rest.find('\n') {
-            let mut line = std::mem::take(&mut self.pending);
-            line.push_str(&rest[..end]);
-            self.emit(&line, true)?;
-            rest = &rest[end + 1..];
-        }
-        self.pending.push_str(rest);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        if !self.pending.is_empty() {
-            let line = std::mem::take(&mut self.pending);
-            self.emit(&line, false)?;
-        }
-        self.inner.flush()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::io::Write as _;
-
-    use super::{footer_tip, readable_line, short_hash, shorten_blake3, trivial_initializer, StyledWriter};
-    use crate::diff::{
-        CodeViewDiff, CodeViewKind, DiffLine, DiffReport, FallbackReason, FieldChange, RenderOptions, ReportMode,
-        ScriptChange, ScriptDiff, ScriptLanguage, SemanticVerdict, TextHunk, UnitDiff,
-    };
-
-    fn script(structure: Vec<FieldChange>, units: Vec<UnitDiff>) -> ScriptDiff {
-        ScriptDiff {
-            key: "demo.Example".into(),
-            language: ScriptLanguage::As3,
-            change: ScriptChange::Modified { structure, units },
-            frame_event_shifts: Vec::new(),
-        }
-    }
-
-    fn modified_unit(name: &str) -> UnitDiff {
-        UnitDiff {
-            name: name.into(),
-            verdict: SemanticVerdict::Changed { signature: false, metadata: false, body: true },
-            views: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn qnames_collapse_to_the_name_action_script_writes() {
-        assert_eq!(readable_line("QName(PackageNamespace(\"\"),\"Foo\")"), "Foo");
-        assert_eq!(readable_line("QName(PackageNamespace(\"a.b\"),\"Foo\")"), "a.b.Foo");
-        assert_eq!(readable_line("QName(PrivateNamespace(null,\"4\"),\"_x\")"), "private _x");
-        assert_eq!(readable_line("QName(ProtectedNamespace(\"pkg:Cls\"),\"x\")"), "protected x");
-        // A namespace shape the renderer cannot turn into an identifier keeps the descriptor.
-        assert_eq!(readable_line("QName(ExplicitNamespace(\"x\"),\"y\")"), "QName(ExplicitNamespace(\"x\"),\"y\")");
-        assert_eq!(readable_line("ProtectedNamespace(\"pkg:Cls\")"), "pkg:Cls");
-    }
-
-    #[test]
-    fn a_default_signature_loses_the_descriptor_noise_but_keeps_real_flags() {
-        assert_eq!(
-            readable_line("signature method [attributes 0] () -> QName(PackageNamespace(\"\"),\"void\") [flags 00]"),
-            "signature () -> void"
-        );
-        assert_eq!(
-            readable_line(
-                "signature method [attributes 0] (a: QName(PackageNamespace(\"\"),\"int\")) -> QName(PackageNamespace(\"\"),\"void\") [flags 0b]"
-            ),
-            "signature (a: int) -> void [flags 0b]"
-        );
-    }
-
-    #[test]
-    fn a_trait_field_drops_the_owner_it_already_names() {
-        // The field name carries the trait, so the repeated `QName(...)` in front of the value goes.
-        assert_eq!(
-            readable_line(
-                "trait run (method): QName(PackageNamespace(\"demo\"),\"run\") method [attributes 0] () -> QName(PackageNamespace(\"\"),\"void\") [flags 00]"
-            ),
-            "trait run (method): method () -> void"
-        );
-        // A descriptor naming some other trait is a real value, not a repetition.
-        assert_eq!(
-            readable_line("trait run (method): QName(PackageNamespace(\"demo\"),\"other\") [flags 00]"),
-            "trait run (method): demo.other"
-        );
-    }
-
-    #[test]
-    fn an_as2_source_line_is_left_alone() {
-        assert_eq!(readable_line("trace(\"a: b\");"), "trace(\"a: b\");");
-        assert_eq!(readable_line("var count: int = 3;"), "var count: int = 3;");
-    }
-
-    #[test]
-    fn color_wraps_whole_lines_and_touches_nothing_when_off() {
-        let mut plain = Vec::new();
-        let mut writer = StyledWriter::new(&mut plain, false);
-        writeln!(writer, "[scripts]").unwrap();
-        writeln!(writer, "+ added").unwrap();
-        writer.flush().unwrap();
-        assert_eq!(String::from_utf8(plain).unwrap(), "[scripts]\n+ added\n");
-
-        let mut colored = Vec::new();
-        let mut writer = StyledWriter::new(&mut colored, true);
-        writeln!(writer, "[scripts]").unwrap();
-        writeln!(writer, "+ added").unwrap();
-        writeln!(writer, "  context").unwrap();
-        writer.flush().unwrap();
-        assert_eq!(
-            String::from_utf8(colored).unwrap(),
-            "\u{1b}[1;36m[scripts]\u{1b}[0m\n\u{1b}[32m+ added\u{1b}[0m\n  context\n"
-        );
-    }
-
-    #[test]
-    fn a_bare_initializer_hunk_is_trivial_and_a_real_one_is_not() {
-        let hunk = |note: &str, line: &str| TextHunk {
-            old_start: 0,
-            old_lines: 0,
-            new_start: 1,
-            new_lines: 1,
-            header_note: Some(note.to_owned()),
-            lines: vec![DiffLine::Insert(line.to_owned())],
-        };
-        assert!(trivial_initializer(&hunk("class initializer [as]", "signature () -> * [flags 00]")));
-        assert!(!trivial_initializer(&hunk("class initializer [as]", "signature () -> void [flags 00]")));
-        assert!(!trivial_initializer(&hunk("structure", "signature () -> * [flags 00]")));
-    }
-
-    #[test]
-    fn digests_are_shortened_to_twelve_hex_digits() {
-        let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        assert_eq!(short_hash(hash), "0123456789ab");
-        assert_eq!(short_hash("short"), "short");
-        assert_eq!(
-            shorten_blake3(&format!("frames:root (12 codes, blake3 {hash})")),
-            "frames:root (12 codes, blake3 0123456789ab)"
-        );
-    }
-
-    #[test]
-    fn the_closing_hint_names_the_inputs_and_the_new_side_only_when_it_differs() {
-        let report = DiffReport {
-            scripts: vec![script(Vec::new(), vec![modified_unit("static run")])],
-            ..DiffReport::default()
-        };
-        // The plain entry points print placeholder inputs and no new-side command.
-        let plain = footer_tip(&report, &RenderOptions::default()).unwrap();
-        assert_eq!(
-            plain,
-            "# Tip: inspect bytecode with: lumen-swf-cli pcode OLD.swf \"demo.Example\" --method \"static run\""
-        );
-        let labeled = footer_tip(
-            &report,
-            &RenderOptions {
-                old_label: Some("old.swf".into()),
-                new_label: Some("new.swf".into()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            labeled,
-            "# Tip: inspect bytecode with: lumen-swf-cli pcode old.swf \"demo.Example\" --method \"static run\" (new side: lumen-swf-cli pcode new.swf \"demo.Example\" --method \"static run\")"
-        );
-        // A script with no unit has nothing to name: no hint rather than a misleading one.
-        let empty = DiffReport {
-            scripts: vec![script(Vec::new(), Vec::new())],
-            ..DiffReport::default()
-        };
-        assert!(footer_tip(&empty, &RenderOptions::default()).is_none());
-    }
-
-    #[test]
-    fn the_per_unit_hint_uses_the_caller_labels_and_quotes_paths() {
-        // A unit that fell back to p-code is the only one that prints its own hint.
-        let mut unit = modified_unit("static run");
-        unit.views.push(CodeViewDiff {
-            kind: CodeViewKind::NormalizedPcode,
-            fallback: Some(FallbackReason::OldDegraded),
-            pcode_similarity_bps: None,
-            hunks: Vec::new(),
-        });
-        let report = DiffReport {
-            scripts: vec![script(Vec::new(), vec![unit])],
-            ..DiffReport::default()
-        };
-
-        let render = |opts: &RenderOptions| {
-            let mut text = Vec::new();
-            super::format_unified_with_options(&report, &mut text, opts).unwrap();
-            String::from_utf8(text).unwrap()
-        };
-        let plain = render(&RenderOptions::default());
-        assert!(
-            plain.contains("    # inspect: lumen-swf-cli pcode OLD.swf \"demo.Example\" --method \"static run\""),
-            "the placeholder label is the default: {plain}"
-        );
-
-        // A real path label replaces the placeholder, exactly as the footer tip already does.
-        let labeled = render(&RenderOptions {
-            old_label: Some("old.swf".into()),
-            ..Default::default()
-        });
-        assert!(
-            labeled.contains("    # inspect: lumen-swf-cli pcode old.swf \"demo.Example\" --method \"static run\""),
-            "the per-unit hint must read the caller label: {labeled}"
-        );
-        assert!(!labeled.contains("OLD.swf"), "no placeholder may survive a real label: {labeled}");
-        // A unit that printed its own hint suppresses the section footer: one command is enough.
-        assert!(!labeled.contains("# Tip:"), "the per-unit hint replaces the footer: {labeled}");
-    }
-
-    #[test]
-    fn inspect_commands_quote_paths_that_need_shell_quoting() {
-        // A plain label needs no quoting, a path with spaces or a quote character does.
-        assert_eq!(
-            super::inspect_command("old.swf", "demo.Example", "static run"),
-            "lumen-swf-cli pcode old.swf \"demo.Example\" --method \"static run\""
-        );
-        assert_eq!(
-            super::inspect_command("C:\\Program Files\\old.swf", "demo.Example", "static run"),
-            "lumen-swf-cli pcode 'C:\\Program Files\\old.swf' \"demo.Example\" --method \"static run\""
-        );
-        // A path already holding a double quote cannot be double-quoted without rewriting it.
-        assert_eq!(
-            super::inspect_command("weird\"name.swf", "demo.Example", "static run"),
-            "lumen-swf-cli pcode 'weird\"name.swf' \"demo.Example\" --method \"static run\""
-        );
-        assert_eq!(
-            super::inspect_command("dir with/it's.swf", "demo.Example", "static run"),
-            "lumen-swf-cli pcode 'dir with/it'\\''s.swf' \"demo.Example\" --method \"static run\""
-        );
-        // A supplied shell-special character is quoted, never left to be expanded.
-        assert_eq!(
-            super::inspect_command("$HOME/a&b;c.swf", "demo.Example", "static run"),
-            "lumen-swf-cli pcode '$HOME/a&b;c.swf' \"demo.Example\" --method \"static run\""
-        );
-    }
-
-    #[test]
-    fn a_pcode_report_keeps_the_raw_descriptors_in_its_script_text() {
-        let structure = FieldChange {
-            field: "trait run (method)".into(),
-            old: "QName(PackageNamespace(\"demo\"),\"run\") method [attributes 0] () -> QName(PackageNamespace(\"\"),\"void\") [flags 00]".into(),
-            new: "QName(PackageNamespace(\"demo\"),\"run\") method [attributes 0] () -> QName(PackageNamespace(\"\"),\"int\") [flags 00]".into(),
-        };
-        let render = |mode| {
-            let report = DiffReport {
-                mode,
-                scripts: vec![script(vec![structure.clone()], Vec::new())],
-                ..DiffReport::default()
-            };
-            let mut text = Vec::new();
-            super::format_unified_with_options(&report, &mut text, &RenderOptions::default()).unwrap();
-            String::from_utf8(text).unwrap()
-        };
-        let semantic = render(ReportMode::Semantic);
-        assert!(semantic.contains("+ trait run (method): method () -> int"), "{semantic}");
-        let pcode = render(ReportMode::Pcode);
-        assert!(pcode.contains("QName(PackageNamespace(\"demo\"),\"run\")"), "{pcode}");
-        assert!(!pcode.contains("trait run (method): method"), "{pcode}");
-    }
 }
