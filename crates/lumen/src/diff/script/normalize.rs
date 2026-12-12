@@ -138,10 +138,11 @@ pub(super) fn equivalent(a: &Unit<'_>, b: &Unit<'_>, ast_healthy: bool, normaliz
     structural_eq(&a.code.normalized, &b.code.normalized)
 }
 
-/// Identifiers a method body declares locally: `var` bindings and every quoted parameter
-/// name of the rendered signature (`("a": QName(...), "state": QName(...))`). Locals the
-/// decompiler generates are `local<N>` and `param<N>`; the stripper keeps those names
-/// untouched without listing them here.
+/// Identifiers a method body declares locally: every quoted parameter name of the rendered
+/// signature (`("a": QName(...), "state": QName(...))`), `var`/`const` bindings (including the
+/// second and later declarators of `var a, b`), `catch` bindings, and the parameters of nested
+/// `function` literals. Locals the decompiler generates are `local<N>` and `param<N>`; the
+/// stripper keeps those names untouched without listing them here.
 pub(super) fn declared_identifiers(signature: &str, lines: &[String]) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     // Parameter names are every `"<ident>":` in the signature (after the first one, the
@@ -160,51 +161,306 @@ pub(super) fn declared_identifiers(signature: &str, lines: &[String]) -> BTreeSe
         }
         offset = start + 1;
     }
+    let mut in_block_comment = false;
     for line in lines {
-        let mut rest = line.as_str();
-        let mut previous: Option<char> = None;
-        while let Some(ch) = rest.chars().next() {
-            if rest.starts_with("//") || rest.starts_with("/*") {
-                break;
-            }
-            if matches!(ch, '\'' | '"' | '§') {
-                let mut escaped = false;
-                let len = rest
-                    .char_indices()
-                    .skip(1)
-                    .find_map(|(index, c)| {
-                        let end = !escaped && c == ch;
-                        escaped = !escaped && c == '\\';
-                        end.then_some(index + c.len_utf8())
-                    })
-                    .unwrap_or(rest.len());
-                rest = &rest[len..];
-                previous = Some(ch);
-                continue;
-            }
-            if ch.is_alphanumeric() || matches!(ch, '_' | '$') {
-                let len = identifier_prefix(rest).len();
-                let word = &rest[..len];
-                let after = &rest[len..];
-                let starts_token =
-                    previous.is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '_' | '$')));
-                if word == "var" && starts_token {
-                    let ident = identifier_prefix(after.trim_start());
-                    if !ident.is_empty() {
-                        names.insert(ident.to_owned());
-                    }
-                }
-                rest = after;
-                previous = word.chars().last();
-                continue;
-            }
-            rest = &rest[ch.len_utf8()..];
-            if !ch.is_whitespace() {
-                previous = Some(ch);
-            }
-        }
+        scan_declarations(line, &mut in_block_comment, &mut names);
     }
     names
+}
+
+/// Adds the local bindings one rendered line introduces. Only keywords at a token boundary
+/// count, so `myvar(...)` and a `var` inside a string are not declarations. Block comment
+/// state is carried across lines, so a declaration inside a `/* ... */` span is not counted.
+fn scan_declarations(line: &str, in_block_comment: &mut bool, names: &mut BTreeSet<String>) {
+    let mut rest = line;
+    let mut previous: Option<char> = None;
+    while let Some(ch) = rest.chars().next() {
+        if *in_block_comment {
+            match rest.find("*/") {
+                Some(at) => {
+                    rest = &rest[at + 2..];
+                    *in_block_comment = false;
+                }
+                None => return,
+            }
+            continue;
+        }
+        if rest.starts_with("//") {
+            return;
+        }
+        if rest.starts_with("/*") {
+            *in_block_comment = true;
+            rest = &rest[2..];
+            continue;
+        }
+        if matches!(ch, '\'' | '"' | '§') {
+            rest = skip_quoted(rest);
+            previous = Some(ch);
+            continue;
+        }
+        if ch.is_alphanumeric() || matches!(ch, '_' | '$') {
+            let len = identifier_prefix(rest).len();
+            let word = &rest[..len];
+            let after = &rest[len..];
+            let starts_token =
+                previous.is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '_' | '$')));
+            if starts_token {
+                match word {
+                    "var" | "const" => {
+                        rest = collect_declarators(after, in_block_comment, names);
+                        previous = Some(';');
+                        continue;
+                    }
+                    "catch" => {
+                        rest = collect_catch_binding(after, names);
+                        previous = Some(')');
+                        continue;
+                    }
+                    "function" => {
+                        rest = collect_function_params(after, in_block_comment, names);
+                        previous = Some(')');
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            rest = after;
+            previous = word.chars().last();
+            continue;
+        }
+        rest = &rest[ch.len_utf8()..];
+        if !ch.is_whitespace() {
+            previous = Some(ch);
+        }
+    }
+}
+
+/// The remainder after a quoted literal that starts at `text`'s first character. The opening
+/// quote may be `§` for an escaped identifier; a backslash escape keeps the closing quote from
+/// ending the literal.
+fn skip_quoted(text: &str) -> &str {
+    let Some(quote) = text.chars().next() else { return text };
+    let mut escaped = false;
+    let len = text
+        .char_indices()
+        .skip(1)
+        .find_map(|(index, c)| {
+            let end = !escaped && c == quote;
+            escaped = !escaped && c == '\\';
+            end.then_some(index + c.len_utf8())
+        })
+        .unwrap_or(text.len());
+    &text[len..]
+}
+
+/// A declaration starts at a token boundary and with a name character (a digit-led run is
+/// not a declared name).
+fn is_declaration_start(text: &str) -> bool {
+    text.chars()
+        .next()
+        .is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | '$'))
+}
+
+/// Collects the declarators of a `var`/`const` statement: a name, then an initializer/type up
+/// to the next top-level comma. The declaration ends at a top-level `;`, at the `)`/`}` of the
+/// construct the declaration sits in (a `for (var i = 0; ...)` header), or at the line end.
+fn collect_declarators<'a>(
+    text: &'a str,
+    in_block_comment: &mut bool,
+    names: &mut BTreeSet<String>,
+) -> &'a str {
+    let mut rest = text;
+    loop {
+        rest = rest.trim_start();
+        if !is_declaration_start(rest) {
+            return rest;
+        }
+        let ident = identifier_prefix(rest);
+        names.insert(ident.to_owned());
+        rest = skip_initializer(&rest[ident.len()..], in_block_comment, names);
+        match rest.trim_start().strip_prefix(',') {
+            Some(after_comma) => rest = after_comma,
+            None => return rest,
+        }
+    }
+}
+
+/// Skips a declarator's type and initializer, honouring nested calls, literals, and comments,
+/// and stops at a top-level `,` or at the `;`/`)`/`}` that ends the declaration. A `function`
+/// literal inside the initializer (the common `var cb = function (state:String) {...}` form)
+/// still declares its parameters, so its list is collected while the rest is skipped.
+fn skip_initializer<'a>(
+    text: &'a str,
+    in_block_comment: &mut bool,
+    names: &mut BTreeSet<String>,
+) -> &'a str {
+    let mut rest = text;
+    let mut depth = 0i32;
+    let mut previous: Option<char> = None;
+    loop {
+        if *in_block_comment {
+            match rest.find("*/") {
+                Some(at) => {
+                    rest = &rest[at + 2..];
+                    *in_block_comment = false;
+                }
+                None => return rest,
+            }
+            continue;
+        }
+        if rest.starts_with("//") {
+            return rest;
+        }
+        if rest.starts_with("/*") {
+            *in_block_comment = true;
+            rest = &rest[2..];
+            continue;
+        }
+        let Some(ch) = rest.chars().next() else { return rest };
+        if ch.is_alphanumeric() || matches!(ch, '_' | '$') {
+            let ident = identifier_prefix(rest);
+            let after = &rest[ident.len()..];
+            let starts_token =
+                previous.is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '_' | '$')));
+            if ident == "function" && starts_token {
+                rest = collect_function_params(after, in_block_comment, names);
+                previous = Some(')');
+                continue;
+            }
+            rest = after;
+            previous = ident.chars().last();
+            continue;
+        }
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                if depth == 0 {
+                    return rest;
+                }
+                depth -= 1;
+            }
+            ',' | ';' if depth == 0 => return rest,
+            '\'' | '"' | '§' => {
+                rest = skip_quoted(rest);
+                previous = Some(ch);
+                continue;
+            }
+            _ => {}
+        }
+        rest = &rest[ch.len_utf8()..];
+        if !ch.is_whitespace() {
+            previous = Some(ch);
+        }
+    }
+}
+
+/// Collects the binding of a `catch (`clause: `catch (e:Type)` declares `e`.
+fn collect_catch_binding<'a>(text: &'a str, names: &mut BTreeSet<String>) -> &'a str {
+    let rest = text.trim_start();
+    let Some(inner) = rest.strip_prefix('(') else { return rest };
+    let binding = inner.trim_start();
+    if !is_declaration_start(binding) {
+        return rest;
+    }
+    let ident = identifier_prefix(binding);
+    let tail = binding[ident.len()..].trim_start();
+    if tail.starts_with(':') {
+        names.insert(ident.to_owned());
+    }
+    binding
+}
+
+/// Collects the parameters of a nested `function` literal: an optional name, then a
+/// parenthesized parameter list whose names precede their declared `:Type`.
+fn collect_function_params<'a>(
+    text: &'a str,
+    in_block_comment: &mut bool,
+    names: &mut BTreeSet<String>,
+) -> &'a str {
+    let mut rest = text.trim_start();
+    if is_declaration_start(rest) {
+        let ident = identifier_prefix(rest);
+        rest = rest[ident.len()..].trim_start();
+    }
+    let Some(inner) = rest.strip_prefix('(') else { return rest };
+    collect_parameter_list(inner, in_block_comment, names)
+        .map_or(rest, |after| after)
+}
+
+/// Walks a parameter list up to its closing parenthesis and records the names that precede a
+/// declared type. Nested groups (a default value's call or object literal) are skipped so only
+/// depth-one names count; a `...` rest marker marks the following name as a parameter even
+/// though the decompiler prints it without a type.
+fn collect_parameter_list<'a>(
+    text: &'a str,
+    in_block_comment: &mut bool,
+    names: &mut BTreeSet<String>,
+) -> Option<&'a str> {
+    let mut rest = text;
+    let mut depth = 1i32;
+    let mut at_start = true;
+    while let Some(ch) = rest.chars().next() {
+        if *in_block_comment {
+            let at = rest.find("*/")?;
+            rest = &rest[at + 2..];
+            *in_block_comment = false;
+            continue;
+        }
+        if rest.starts_with("//") {
+            return None;
+        }
+        if rest.starts_with("/*") {
+            *in_block_comment = true;
+            rest = &rest[2..];
+            continue;
+        }
+        if matches!(ch, '\'' | '"' | '§') {
+            rest = skip_quoted(rest);
+            at_start = false;
+            continue;
+        }
+        if depth == 1 && at_start && (ch.is_alphabetic() || matches!(ch, '_' | '$')) {
+            let ident = identifier_prefix(rest);
+            let after = &rest[ident.len()..];
+            let tail = after.trim_start();
+            if tail.starts_with(':') {
+                names.insert(ident.to_owned());
+            }
+            rest = after;
+            at_start = false;
+            continue;
+        }
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth -= 1;
+                rest = &rest[ch.len_utf8()..];
+                if depth == 0 {
+                    return Some(rest);
+                }
+                at_start = false;
+                continue;
+            }
+            ',' if depth == 1 => {
+                rest = &rest[1..];
+                at_start = true;
+                continue;
+            }
+            '.' if depth == 1 && rest.starts_with("...") => {
+                rest = &rest[3..];
+                at_start = true;
+                continue;
+            }
+            c if c.is_whitespace() => {
+                rest = &rest[c.len_utf8()..];
+                continue;
+            }
+            _ => {}
+        }
+        rest = &rest[ch.len_utf8()..];
+        at_start = false;
+    }
+    None
 }
 
 pub(super) fn identifier_prefix(text: &str) -> &str {
@@ -223,86 +479,102 @@ pub(super) fn is_generated_local(name: &str) -> bool {
         .any(|prefix| name.strip_prefix(prefix).is_some_and(digits))
 }
 
-/// Rewrites one rendered AS3 line for the implicit receiver: `this.<member>` becomes
-/// `<member>` when the member is not a declared local or parameter (a shadowed name would
-/// change meaning). String literals, comments, and `obj.this` are untouched, so the rewrite
-/// stays textual, symmetric, and blind to formatting.
-pub(super) fn strip_implicit_this(line: &str, shadowed: &BTreeSet<String>) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut rest = line;
-    let mut previous: Option<char> = None;
-    let mut block_comment = false;
-    while let Some(ch) = rest.chars().next() {
-        if block_comment {
-            let len = rest.find("*/").map_or(rest.len(), |index| index + 2);
-            out.push_str(&rest[..len]);
-            block_comment = len == rest.len();
-            rest = &rest[len..];
-            continue;
-        }
-        if rest.starts_with("//") {
-            out.push_str(rest);
-            break;
-        }
-        if rest.starts_with("/*") {
-            out.push_str("/*");
-            rest = &rest[2..];
-            block_comment = true;
-            continue;
-        }
-        if matches!(ch, '\'' | '"' | '§') {
-            let mut escaped = false;
-            let len = rest
-                .char_indices()
-                .skip(1)
-                .find_map(|(index, c)| {
-                    let end = !escaped && c == ch;
-                    escaped = !escaped && c == '\\';
-                    end.then_some(index + c.len_utf8())
-                })
-                .unwrap_or(rest.len());
-            out.push_str(&rest[..len]);
-            rest = &rest[len..];
-            previous = Some(ch);
-            continue;
-        }
-        if ch.is_alphanumeric() || matches!(ch, '_' | '$') {
-            let len = identifier_prefix(rest).len();
-            let word = &rest[..len];
-            let after = &rest[len..];
-            if word == "this" && previous != Some('.') {
-                if let Some(after_dot) = after.strip_prefix('.') {
-                    let ident_len = identifier_prefix(after_dot).len();
-                    let ident = &after_dot[..ident_len];
-                    if !ident.is_empty() && !is_generated_local(ident) && !shadowed.contains(ident) {
-                        out.push_str(ident);
-                        rest = &after_dot[ident_len..];
-                        previous = ident.chars().last();
-                        continue;
+/// Implicit-receiver folding: `this.<member>` becomes `<member>` when the member is not a
+/// declared local or parameter (a shadowed name would change meaning). String literals,
+/// comments, and `obj.this` are untouched, so the rewrite stays textual, symmetric, and blind
+/// to formatting.
+///
+/// The open block-comment state is carried from line to line. A rendered view is one text
+/// block, so a block comment opened on one line and closed on a later one must not be re-read
+/// as code in between: its text is documentation, and a `this.` inside it stays as written.
+/// Callers fold a whole view with one instance; a single line is just a one-line view.
+pub(super) struct LineStripper<'a> {
+    shadowed: &'a BTreeSet<String>,
+    block_comment: bool,
+}
+
+impl<'a> LineStripper<'a> {
+    pub(super) fn new(shadowed: &'a BTreeSet<String>) -> Self {
+        Self { shadowed, block_comment: false }
+    }
+
+    pub(super) fn line(&mut self, line: &str) -> String {
+        let mut out = String::with_capacity(line.len());
+        let mut rest = line;
+        let mut previous: Option<char> = None;
+        while let Some(ch) = rest.chars().next() {
+            if self.block_comment {
+                let len = rest.find("*/").map_or(rest.len(), |index| index + 2);
+                out.push_str(&rest[..len]);
+                self.block_comment = len == rest.len();
+                rest = &rest[len..];
+                continue;
+            }
+            if rest.starts_with("//") {
+                out.push_str(rest);
+                break;
+            }
+            if rest.starts_with("/*") {
+                out.push_str("/*");
+                rest = &rest[2..];
+                self.block_comment = true;
+                continue;
+            }
+            if matches!(ch, '\'' | '"' | '§') {
+                let mut escaped = false;
+                let len = rest
+                    .char_indices()
+                    .skip(1)
+                    .find_map(|(index, c)| {
+                        let end = !escaped && c == ch;
+                        escaped = !escaped && c == '\\';
+                        end.then_some(index + c.len_utf8())
+                    })
+                    .unwrap_or(rest.len());
+                out.push_str(&rest[..len]);
+                rest = &rest[len..];
+                previous = Some(ch);
+                continue;
+            }
+            if ch.is_alphanumeric() || matches!(ch, '_' | '$') {
+                let len = identifier_prefix(rest).len();
+                let word = &rest[..len];
+                let after = &rest[len..];
+                if word == "this" && previous != Some('.') {
+                    if let Some(after_dot) = after.strip_prefix('.') {
+                        let ident_len = identifier_prefix(after_dot).len();
+                        let ident = &after_dot[..ident_len];
+                        if !ident.is_empty() && !is_generated_local(ident) && !self.shadowed.contains(ident) {
+                            out.push_str(ident);
+                            rest = &after_dot[ident_len..];
+                            previous = ident.chars().last();
+                            continue;
+                        }
                     }
                 }
+                out.push_str(word);
+                rest = after;
+                previous = word.chars().last().or(Some(ch));
+                continue;
             }
-            out.push_str(word);
-            rest = after;
-            previous = word.chars().last().or(Some(ch));
-            continue;
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+            if !ch.is_whitespace() {
+                previous = Some(ch);
+            }
         }
-        out.push(ch);
-        rest = &rest[ch.len_utf8()..];
-        if !ch.is_whitespace() {
-            previous = Some(ch);
-        }
+        out
     }
-    out
 }
 
 /// The comparison keys of one rendered view: the implicit receiver folded and every
 /// standalone update spelled as its canonical marker. Used only as alignment keys, never as
 /// output text.
 pub(super) fn canonical_lines(lines: &[String], shadowed: &BTreeSet<String>) -> Vec<String> {
+    let mut stripper = LineStripper::new(shadowed);
     lines
         .iter()
-        .map(|line| canonicalize_update(&strip_implicit_this(line, shadowed)))
+        .map(|line| canonicalize_update(&stripper.line(line)))
         .collect()
 }
 
@@ -320,9 +592,10 @@ pub(super) fn as_lines_eq_ignoring_this(a_signature: &str, b_signature: &str, a:
     }
     let mut shadowed = declared_identifiers(a_signature, a);
     shadowed.extend(declared_identifiers(b_signature, b));
+    let mut a_stripper = LineStripper::new(&shadowed);
+    let mut b_stripper = LineStripper::new(&shadowed);
     a.iter().zip(b).all(|(left, right)| {
-        canonicalize_update(&strip_implicit_this(left, &shadowed))
-            == canonicalize_update(&strip_implicit_this(right, &shadowed))
+        canonicalize_update(&a_stripper.line(left)) == canonicalize_update(&b_stripper.line(right))
     })
 }
 
@@ -550,6 +823,70 @@ mod non_semantic_tests {
     }
 
     #[test]
+    fn every_local_binding_form_shadows_members() {
+        // `const` declares a local exactly as `var` does.
+        assert!(!eq(
+            &["const state:String = \"a\";", "return this.state;"],
+            &["const state:String = \"a\";", "return state;"],
+        ));
+        // A `catch (`e:Type)` binding shadows.
+        assert!(!eq(
+            &["try {", "} catch(error:Error) {", "   return this.error;", "}"],
+            &["try {", "} catch(error:Error) {", "   return error;", "}"],
+        ));
+        // Only a binding with a type is a catch binding.
+        assert!(eq(&["catch(e);"], &["catch(e);"]));
+        // The second declarator of `var a, b` shadows too.
+        assert!(!eq(
+            &["var first:int, state:String;", "return this.state;"],
+            &["var first:int, state:String;", "return state;"],
+        ));
+        // An initializer containing a comma or a call does not hide the next declarator.
+        assert!(!eq(
+            &["var a:int = f(1, 2), state:String = g(3);", "return this.state;"],
+            &["var a:int = f(1, 2), state:String = g(3);", "return state;"],
+        ));
+        // A nested function literal's parameter shadows inside its own body (and anywhere in
+        // the unit, which is the conservative direction).
+        assert!(!eq(
+            &["var cb = function (state:String):void {", "   return this.state;", "};"],
+            &["var cb = function (state:String):void {", "   return state;", "};"],
+        ));
+        // A `for (var i = 0; ...)` header declares `i`.
+        assert!(!eq(
+            &["for (var index:int = 0; index < 3; index++) {", "   return this.index;", "}"],
+            &["for (var index:int = 0; index < 3; index++) {", "   return index;", "}"],
+        ));
+    }
+
+    #[test]
+    fn block_comments_keep_their_state_across_lines() {
+        // Comment text is documentation and stays verbatim: a `this.` inside a multi-line
+        // block comment is not an implicit receiver to fold, so a comment that differs from
+        // the other side stays a real difference.
+        assert!(eq(
+            &["/* explain", "this.value;", "*/"],
+            &["/* explain", "this.value;", "*/"],
+        ));
+        assert!(!eq(
+            &["/* explain", "this.value;", "*/"],
+            &["/* explain", "value;", "*/"],
+        ));
+        // A closed comment resumes normal scanning, so code after `*/` still folds.
+        assert!(eq(
+            &["/* note */ return this.audioPlayer;"],
+            &["/* note */ return audioPlayer;"],
+        ));
+
+        // The same holds for the line-by-line key view used by alignment.
+        let old = lines(&["/* note", "this.value;", "*/", "return this.audioPlayer;"]);
+        let new = lines(&["/* note", "value;", "*/", "return audioPlayer;"]);
+        let keys_old = super::canonical_lines(&old, &BTreeSet::new());
+        let keys_new = super::canonical_lines(&new, &BTreeSet::new());
+        assert_ne!(keys_old, keys_new, "{keys_old:?} vs {keys_new:?}");
+    }
+
+    #[test]
     fn slot_renumbering_is_layout_noise_only() {
         assert!(is_slot_renumber_only(
             "QName(PrivateNamespace(null,\"4\"),\"_combatData\") slot [attributes 0] QName(...CombatData) [slot 10]",
@@ -628,14 +965,14 @@ mod numeric_and_update_tests {
     fn update_spellings_canonicalize_to_the_same_marker() {
         for spelling in ["--this.effectnm;", "this.effectnm--;", "this.effectnm -= 1;", "this.effectnm = this.effectnm - 1;"] {
             assert_eq!(
-                canonicalize_update(&super::strip_implicit_this(spelling, &Default::default())),
+                canonicalize_update(&super::LineStripper::new(&Default::default()).line(spelling)),
                 "\u{1}dec(effectnm);",
                 "{spelling}"
             );
         }
         for spelling in ["++this.totalCount;", "this.totalCount++;", "this.totalCount += 1;", "this.totalCount = this.totalCount + 1;"] {
             assert_eq!(
-                canonicalize_update(&super::strip_implicit_this(spelling, &Default::default())),
+                canonicalize_update(&super::LineStripper::new(&Default::default()).line(spelling)),
                 "\u{1}inc(totalCount);",
                 "{spelling}"
             );
