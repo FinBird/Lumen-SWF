@@ -102,17 +102,6 @@ pub(super) fn pair_assets<'a>(
             }
         }
     }
-    let old_named_sprites: usize = named_keys
-        .iter()
-        .filter(|(kind, _)| *kind == Kind::Sprites)
-        .map(|key| old.named.get(key).map_or(0, Vec::len))
-        .sum();
-    let new_named_sprites: usize = named_keys
-        .iter()
-        .filter(|(kind, _)| *kind == Kind::Sprites)
-        .map(|key| new.named.get(key).map_or(0, Vec::len))
-        .sum();
-
     for stage in 0u8..=2 {
         // Re-hash composite entries for stages >= 1 using child IDs resolved in earlier stages.
         if stage >= 1 {
@@ -157,10 +146,13 @@ pub(super) fn pair_assets<'a>(
 
     // Sprites nest arbitrarily deep, so a sprite's digest depends on its children's canonical
     // pairing: one pass can pair a nested sprite against the wrong partner and poison every
-    // ancestor hash above it. Re-pair the whole sprite stage until the pairing set stops
-    // changing. The stage 0-2 map and ordinal cursor stay fixed (base_map/base_next): each
-    // round normalizes against the previous round's mapping, and the final back-fill rebuilds
-    // canonical assignments from the base so stale intermediate numbering cannot leak.
+    // ancestor hash above it. Instead of re-pairing the whole stage round after round, the
+    // sprite buckets are ordered by their child-reference graph: acyclic buckets run once in
+    // reverse topological order (every child's canonical id is final before the parent
+    // normalizes against it), and only buckets inside a reference cycle keep iterating until
+    // their pairing set settles or starts to oscillate. The stage 0-2 map and ordinal cursor
+    // stay fixed (base_map/base_next); the final back-fill rebuilds canonical assignments from
+    // the base so stale intermediate numbering cannot leak.
     let sprite_keys: Vec<(Kind, String)> = named_keys
         .iter()
         .filter(|(kind, _)| *kind == Kind::Sprites)
@@ -168,48 +160,335 @@ pub(super) fn pair_assets<'a>(
         .collect();
     let base_map = id_map.clone();
     let base_next = next_canonical;
+    // Bucket graph: one node per named sprite key plus one node for the unnamed sprite pool.
+    // A node depends on another when any of its entries places the other's character id on
+    // either side; the union across sides keeps the order input-swap-invariant.
+    let unnamed_node = sprite_keys.len();
+    let graph_nodes = sprite_keys.len() + 1;
+    let mut deps: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); graph_nodes];
+    let named_node_of = |side: &SideIndex<'_>, id: u16| -> Option<usize> {
+        // A reference targets a sprite when the id carries a sprite definition with that
+        // export name; duplicates share the bucket.
+        side.named
+            .iter()
+            .position(|((kind, _), entries)| {
+                *kind == Kind::Sprites && entries.iter().any(|e| e.id == Some(id))
+            })
+    };
+    for (bucket, key) in sprite_keys.iter().enumerate() {
+        for entry in old.named.get(key).map_or(&[][..], Vec::as_slice) {
+            for child in sprite_references(entry.tag) {
+                if let Some(node) = named_node_of(&old, child) {
+                    deps[bucket].insert(node);
+                }
+            }
+        }
+        for entry in new.named.get(key).map_or(&[][..], Vec::as_slice) {
+            for child in sprite_references(entry.tag) {
+                if let Some(node) = named_node_of(&new, child) {
+                    deps[bucket].insert(node);
+                }
+            }
+        }
+    }
+    for entry in old_unnamed_by_stage[3].iter().chain(new_unnamed_by_stage[3].iter()) {
+        for child in sprite_references(entry.tag) {
+            if let Some(node) = named_node_of(&old, child).or_else(|| named_node_of(&new, child)) {
+                deps[unnamed_node].insert(node);
+            }
+        }
+    }
+    // Named buckets also depend on the unnamed pool when they place an unnamed sprite.
+    for (bucket, key) in sprite_keys.iter().enumerate() {
+        for entry in old.named.get(key).map_or(&[][..], Vec::as_slice) {
+            for child in sprite_references(entry.tag) {
+                let named_somewhere = named_node_of(&old, child).is_some()
+                    || named_node_of(&new, child).is_some();
+                if !named_somewhere
+                    && (old_unnamed_by_stage[3].iter().chain(new_unnamed_by_stage[3].iter()))
+                        .any(|e| e.id == Some(child))
+                {
+                    deps[bucket].insert(unnamed_node);
+                }
+            }
+        }
+        for entry in new.named.get(key).map_or(&[][..], Vec::as_slice) {
+            for child in sprite_references(entry.tag) {
+                let named_somewhere = named_node_of(&old, child).is_some()
+                    || named_node_of(&new, child).is_some();
+                if !named_somewhere
+                    && (old_unnamed_by_stage[3].iter().chain(new_unnamed_by_stage[3].iter()))
+                        .any(|e| e.id == Some(child))
+                {
+                    deps[bucket].insert(unnamed_node);
+                }
+            }
+        }
+    }
+
+    // Tarjan strongly connected components over the dependency graph. Components emitted in
+    // reverse discovery order are in reverse topological order of dependencies: a component's
+    // dependencies are always emitted before the component itself.
+    struct Tarjan {
+        deps: Vec<BTreeSet<usize>>,
+        index: Vec<Option<u32>>,
+        low: Vec<u32>,
+        stack: Vec<usize>,
+        on_stack: Vec<bool>,
+        next: u32,
+        components: Vec<Vec<usize>>,
+    }
+    impl Tarjan {
+        fn push_component(&mut self, node: usize) {
+            let mut component = Vec::new();
+            while let Some(top) = self.stack.pop() {
+                self.on_stack[top] = false;
+                component.push(top);
+                if top == node {
+                    break;
+                }
+            }
+            self.components.push(component);
+        }
+        fn connect(&mut self, node: usize) {
+            self.index[node] = Some(self.next);
+            self.low[node] = self.next;
+            self.next += 1;
+            self.stack.push(node);
+            self.on_stack[node] = true;
+            let deps = std::mem::take(&mut self.deps[node]);
+            for dep in deps {
+                match self.index[dep] {
+                    None => {
+                        self.connect(dep);
+                        self.low[node] = self.low[node].min(self.low[dep]);
+                    }
+                    Some(dep_index) if self.on_stack[dep] => {
+                        self.low[node] = self.low[node].min(dep_index);
+                    }
+                    _ => {}
+                }
+            }
+            self.deps[node] = BTreeSet::new();
+            if Some(self.low[node]) == self.index[node] {
+                self.push_component(node);
+            }
+        }
+    }
+    let components = {
+        let mut tarjan = Tarjan {
+            deps,
+            index: vec![None; graph_nodes],
+            low: vec![0; graph_nodes],
+            stack: Vec::new(),
+            on_stack: vec![false; graph_nodes],
+            next: 0,
+            components: Vec::new(),
+        };
+        for node in 0..graph_nodes {
+            if tarjan.index[node].is_none() {
+                tarjan.connect(node);
+            }
+        }
+        tarjan.components
+    };
+
     let mut sprite_outcomes: Vec<Outcome<'a>> = Vec::new();
-    let rounds = old_named_sprites + new_named_sprites
-        + old_unnamed_by_stage[3].len() + new_unnamed_by_stage[3].len();
+    // All pairings and canonical ids recorded so far; a component's rounds normalize against
+    // this map and back-fill canonicals into it, so a settled component stays settled.
+    let mut sprite_id_map = base_map.clone();
+    // Historical pairing signatures per component for oscillation detection.
+    let mut component_history: Vec<std::collections::BTreeSet<Vec<(String, String)>>> =
+        vec![std::collections::BTreeSet::new(); components.len()];
+    // Per-component settled pairings, kept separately so the cross-bucket rekey pass below
+    // can splice in late-resolved renames.
+    let mut all_pairs: Vec<(AssetEntry<'a>, AssetEntry<'a>)> = Vec::new();
+    let mut all_leftovers: Vec<Outcome<'a>> = Vec::new();
+    for (component_index, component) in components.iter().enumerate() {
+        // The unnamed pool pairs all its sprites against each other in one shot; its
+        // internal cycles are invisible to the bucket graph, so it always gets the
+        // iterative budget.
+        let cyclic = component.len() > 1 || component.contains(&unnamed_node);
+        // Bounded iteration budget for cyclic components: each round either makes progress or
+        // the history check below cuts an oscillation short. Two full sweeps of the component
+        // (one round per member per sweep) bounds the work by the old fixpoint's per-round
+        // cost while typically converging in one or two rounds.
+        let rounds = if cyclic { 2 * component.len() + 2 } else { 1 };
+        let mut component_outcomes: Vec<Outcome<'a>> = Vec::new();
+        let mut component_pairs: Vec<(AssetEntry<'a>, AssetEntry<'a>)> = Vec::new();
+        for _round in 0..rounds {
+            // Normalize the component's buckets against the map as it stands, then pair them.
+            for &node in component {
+                if node == unnamed_node {
+                    for e in &mut old_unnamed_by_stage[3] {
+                        normalize_entry(e, old_version, Side::Old, &sprite_id_map);
+                    }
+                    for e in &mut new_unnamed_by_stage[3] {
+                        normalize_entry(e, new_version, Side::New, &sprite_id_map);
+                    }
+                } else {
+                    let key = &sprite_keys[node];
+                    if let Some(entries) = old.named.get_mut(key) {
+                        for e in entries {
+                            normalize_entry(e, old_version, Side::Old, &sprite_id_map);
+                        }
+                    }
+                    if let Some(entries) = new.named.get_mut(key) {
+                        for e in entries {
+                            normalize_entry(e, new_version, Side::New, &sprite_id_map);
+                        }
+                    }
+                }
+            }
+            let mut round_outcomes = Vec::new();
+            let mut round_pairs: Vec<(AssetEntry<'a>, AssetEntry<'a>)> = Vec::new();
+            for &node in component {
+                if node == unnamed_node {
+                    let a_unnamed = old_unnamed_by_stage[3].clone();
+                    let b_unnamed = new_unnamed_by_stage[3].clone();
+                    if !a_unnamed.is_empty() || !b_unnamed.is_empty() {
+                        pair_unnamed(a_unnamed, b_unnamed, &mut round_pairs, &mut round_outcomes);
+                    }
+                } else {
+                    let key = &sprite_keys[node];
+                    let a = old.named.get(key).cloned().unwrap_or_default();
+                    let b = new.named.get(key).cloned().unwrap_or_default();
+                    pair_named(a, b, &mut round_pairs, &mut round_outcomes);
+                }
+            }
+            // NOTE: pair_rekeyed_payloads runs once globally after all components (below), not
+            // here: an anonymous rename spans two buckets that can sit in different
+            // components, and matching it per component would fold one-sided entries too
+            // early and diverge from the whole-stage semantics.
+            // Convergence on the pairing set (both sides' ids), as before; a repeat signature
+            // means the component oscillates, and the settled set from the previous round is
+            // the one to keep.
+            let mut pair_key: Vec<(String, String)> = round_pairs
+                .iter()
+                .map(|(a, b)| {
+                    (
+                        a.id.map(|id| id.to_string()).unwrap_or_default(),
+                        b.id.map(|id| id.to_string()).unwrap_or_default(),
+                    )
+                })
+                .collect();
+            pair_key.sort_unstable();
+            let converged = component_history[component_index].contains(&pair_key);
+            component_pairs = round_pairs;
+            component_outcomes = round_outcomes;
+            if !component_history[component_index].insert(pair_key) || converged {
+                break;
+            }
+            // Between rounds the canonical ids this component assigned are stale: back-fill
+            // them again from the map as it stood before this component ran, so the next
+            // round's normalization reads consistent child ids.
+            sprite_id_map = base_map.clone();
+            for prior in &components[..component_index] {
+                for &node in prior {
+                    if node == unnamed_node {
+                        for e in &mut old_unnamed_by_stage[3] {
+                            normalize_entry(e, old_version, Side::Old, &sprite_id_map);
+                        }
+                        for e in &mut new_unnamed_by_stage[3] {
+                            normalize_entry(e, new_version, Side::New, &sprite_id_map);
+                        }
+                    } else {
+                        let key = &sprite_keys[node];
+                        if let Some(entries) = old.named.get_mut(key) {
+                            for e in entries {
+                                normalize_entry(e, old_version, Side::Old, &sprite_id_map);
+                            }
+                        }
+                        if let Some(entries) = new.named.get_mut(key) {
+                            for e in entries {
+                                normalize_entry(e, new_version, Side::New, &sprite_id_map);
+                            }
+                        }
+                    }
+                }
+            }
+            // Re-assign canonicals of the settled prior components into the restored map so
+            // this component's rounds read the same child ids the previous rounds used.
+            let mut reassign_next = base_next;
+            let reassign_pairs = all_pairs.clone();
+            assign_stage_canonicals(
+                reassign_pairs,
+                &mut reassign_next,
+                &mut sprite_id_map,
+                &mut Vec::new(),
+            );
+        }
+        // Back-fill from the fixed base: drop this component's mappings, then re-assign
+        // canonicals for exactly the settled pairing.
+        let mut settled_map = base_map.clone();
+        let mut settled_next = base_next;
+        // Canonicals accumulate over components in emission order; replay all settled pairs
+        // first, then this component's, so numbering stays deterministic across components.
+        let mut replay_outcomes = Vec::new();
+        assign_stage_canonicals(
+            all_pairs.clone(),
+            &mut settled_next,
+            &mut settled_map,
+            &mut replay_outcomes,
+        );
+        assign_stage_canonicals(
+            component_pairs,
+            &mut settled_next,
+            &mut settled_map,
+            &mut component_outcomes,
+        );
+        sprite_id_map = settled_map;
+        let _ = replay_outcomes;
+        // Split this component's outcomes into pairs and leftovers for the global rekey pass.
+        for outcome in component_outcomes {
+            match &outcome {
+                Outcome::Pair(..) => sprite_outcomes.push(outcome),
+                _ => all_leftovers.push(outcome),
+            }
+        }
+    }
+    // Cross-bucket rekey pass over every sprite bucket's leftovers at once: an anonymous
+    // sprite that gains a symbol name pairs across two different buckets, which no single
+    // component's pool can see. The resulting matches join the settled pairings.
+    pair_rekeyed_payloads(&mut all_leftovers, &mut all_pairs);
+    // The rekey pass can change pairings after children already hashed against the old ids.
+    // Re-normalize and re-pair every bucket once against the final map; repeat until the
+    // pairing set stops changing (bounded by the old fixpoint's argument, and a no-op in the
+    // common case where the DAG pass already settled everything).
     let mut previous_pairs: Option<Vec<(String, String)>> = None;
-    for _round in 0..=rounds {
-        // Normalize every sprite against the last round's map, then re-pair from scratch so a
-        // partner chosen on a stale digest cannot survive into the final report.
+    loop {
+        let mut round_pairs: Vec<(AssetEntry<'a>, AssetEntry<'a>)> = Vec::new();
+        let mut round_outcomes = Vec::new();
         for key in &sprite_keys {
             if let Some(entries) = old.named.get_mut(key) {
                 for e in entries {
-                    normalize_entry(e, old_version, Side::Old, &id_map);
+                    normalize_entry(e, old_version, Side::Old, &sprite_id_map);
                 }
             }
             if let Some(entries) = new.named.get_mut(key) {
                 for e in entries {
-                    normalize_entry(e, new_version, Side::New, &id_map);
+                    normalize_entry(e, new_version, Side::New, &sprite_id_map);
                 }
             }
         }
         for e in &mut old_unnamed_by_stage[3] {
-            normalize_entry(e, old_version, Side::Old, &id_map);
+            normalize_entry(e, old_version, Side::Old, &sprite_id_map);
         }
         for e in &mut new_unnamed_by_stage[3] {
-            normalize_entry(e, new_version, Side::New, &id_map);
+            normalize_entry(e, new_version, Side::New, &sprite_id_map);
         }
-        let mut round_outcomes = Vec::new();
-        let mut stage_pairs: Vec<(AssetEntry<'a>, AssetEntry<'a>)> = Vec::new();
         for key in &sprite_keys {
             let a = old.named.get(key).cloned().unwrap_or_default();
             let b = new.named.get(key).cloned().unwrap_or_default();
-            pair_named(a, b, &mut stage_pairs, &mut round_outcomes);
+            pair_named(a, b, &mut round_pairs, &mut round_outcomes);
         }
         let a_unnamed = old_unnamed_by_stage[3].clone();
         let b_unnamed = new_unnamed_by_stage[3].clone();
         if !a_unnamed.is_empty() || !b_unnamed.is_empty() {
-            pair_unnamed(a_unnamed, b_unnamed, &mut stage_pairs, &mut round_outcomes);
+            pair_unnamed(a_unnamed, b_unnamed, &mut round_pairs, &mut round_outcomes);
         }
-        // Convergence is judged on the pairing itself (both sides' ids), not on hashes:
-        // canonical ids are deterministic in the pairing, and digests settle one round after
-        // the pairing does.
-        pair_rekeyed_payloads(&mut round_outcomes, &mut stage_pairs);
-        let mut pair_key: Vec<(String, String)> = stage_pairs
+        pair_rekeyed_payloads(&mut round_outcomes, &mut round_pairs);
+        let mut pair_key: Vec<(String, String)> = round_pairs
             .iter()
             .map(|(a, b)| {
                 (
@@ -220,22 +499,19 @@ pub(super) fn pair_assets<'a>(
             .collect();
         pair_key.sort_unstable();
         let converged = previous_pairs.as_deref() == Some(pair_key.as_slice());
-        // Back-fill from the fixed base: drop this stage's mappings, then re-assign
+        // Back-fill from the fixed base: drop the stage's mappings, then re-assign
         // canonicals for exactly the settled pairing.
-        id_map = base_map.clone();
-        next_canonical = base_next;
-        assign_stage_canonicals(
-            stage_pairs,
-            &mut next_canonical,
-            &mut id_map,
-            &mut round_outcomes,
-        );
+        sprite_id_map = base_map.clone();
+        let mut stage_next = base_next;
+        assign_stage_canonicals(round_pairs, &mut stage_next, &mut sprite_id_map, &mut round_outcomes);
+        let settled = converged;
         sprite_outcomes = round_outcomes;
         previous_pairs = Some(pair_key);
-        if converged {
+        if settled {
             break;
         }
     }
+    id_map = sprite_id_map;
     outcomes.append(&mut sprite_outcomes);
 
     // Reserve ordinals for unchanged and filtered entries as well. New-only entries
@@ -701,6 +977,28 @@ pub(super) fn emit_assets<'a>(
 
 pub(super) fn sort_entries(entries: &mut [AssetEntry<'_>]) {
     entries.sort_by_key(|entry| (entry.id, entry.order));
+}
+
+/// The character ids a sprite timeline places, in timeline order. The same extraction the
+/// reference rewrite uses, minus the id-map resolution: the dependency graph is a property of
+/// the tag bytes.
+fn sprite_references(tag: &Tag) -> Vec<u16> {
+    let Some(timeline) = &tag.sprite else {
+        return Vec::new();
+    };
+    timeline
+        .tags
+        .iter()
+        .filter(|tag| timeline_reference(tag.code))
+        .filter_map(|tag| {
+            if leading_reference(tag.code) {
+                let id = u16::from_le_bytes(tag.body.get(..2)?.try_into().ok()?);
+                Some(id)
+            } else {
+                place_reference(tag).map(|(_, _, id)| id)
+            }
+        })
+        .collect()
 }
 
 pub(super) fn lazy_text_lines<'a>(

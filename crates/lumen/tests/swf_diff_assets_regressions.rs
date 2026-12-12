@@ -1671,3 +1671,210 @@ fn renamed_assets_get_their_own_summary_group_and_one_arrow_line() {
         "a rename line is painted like every other `>` line: {colored}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Sprite dependency-graph pairing: deep DAG chains in one pass, reference
+// cycles with bounded oscillation-safe fixpoint rounds.
+// ---------------------------------------------------------------------------
+
+/// A deep chain of `depth` sprites: sprite i places sprite i-1, the outermost is placed on
+/// the root timeline. All ids renumbered in lockstep must pair silently.
+fn deep_sprite_chain(depth: u16, base: u16) -> Swf {
+    let mut tags = Vec::new();
+    for level in 0..depth {
+        let id = base + level;
+        let mut inner = Vec::new();
+        if level > 0 {
+            inner.push(place2(1, base + level - 1));
+        }
+        inner.push(Tag::new(code::SHOW_FRAME, vec![]));
+        inner.push(Tag::new(code::END, vec![]));
+        tags.push(sprite(id, inner));
+    }
+    tags.push(place2(1, base + depth - 1));
+    tags.push(Tag::new(code::SHOW_FRAME, vec![]));
+    tags.push(Tag::new(code::END, vec![]));
+    swf(10, tags)
+}
+
+#[test]
+fn deep_sprite_chain_renumbering_stays_silent_and_mirror_symmetric() {
+    // 40 nested levels, every id shifted by the same delta: the reverse topological pass
+    // pairs the leaf first, so each parent's digest is settled before its own pairing.
+    let depth = 40;
+    let old = deep_sprite_chain(depth, 100);
+    let new = deep_sprite_chain(depth, 300);
+    let opts = DiffOptions {
+        kinds: [DiffKind::Export(Kind::Sprites), DiffKind::Export(Kind::Frames)].into(),
+        ..Default::default()
+    };
+    let forward = diff_swfs(&old, &new, &opts).unwrap();
+    let reverse = diff_swfs(&new, &old, &opts).unwrap();
+    assert!(
+        !forward.has_differences(),
+        "a synchronized renumbering of a 40-deep chain is silent: {forward:#?}"
+    );
+    assert!(
+        !reverse.has_differences(),
+        "the mirror run is silent too: {reverse:#?}"
+    );
+
+    // Renumbering only the innermost leaf: the change must propagate as exactly one Edited
+    // leaf plus nothing on the enclosing timelines (they pair by reference equality).
+    let mut edited_tags = vec![binary(3, b"leaf")];
+    for level in 0..depth {
+        let id = 100 + level;
+        let mut inner = Vec::new();
+        if level > 0 {
+            inner.push(place2(1, 100 + level - 1));
+        }
+        if level == 0 {
+            inner.push(place2(2, 3));
+        }
+        inner.push(Tag::new(code::SHOW_FRAME, vec![]));
+        inner.push(Tag::new(code::END, vec![]));
+        tags_edited_push(&mut edited_tags, id, inner);
+    }
+    edited_tags.push(place2(1, 100 + depth - 1));
+    edited_tags.push(Tag::new(code::SHOW_FRAME, vec![]));
+    edited_tags.push(Tag::new(code::END, vec![]));
+    let edited = swf(10, edited_tags);
+    let plain = swf(10, {
+        let mut tags = vec![binary(3, b"leaf")];
+        for level in 0..depth {
+            let id = 100 + level;
+            let mut inner = Vec::new();
+            if level > 0 {
+                inner.push(place2(1, 100 + level - 1));
+            }
+            inner.push(Tag::new(code::SHOW_FRAME, vec![]));
+            inner.push(Tag::new(code::END, vec![]));
+            tags.push(sprite(id, inner));
+        }
+        tags.push(place2(1, 100 + depth - 1));
+        tags.push(Tag::new(code::SHOW_FRAME, vec![]));
+        tags.push(Tag::new(code::END, vec![]));
+        tags
+    });
+    let report = diff_swfs(&plain, &edited, &opts).unwrap();
+    let changed: Vec<_> = report
+        .assets
+        .iter()
+        .filter(|a| a.kind == Kind::Sprites)
+        .map(|a| a.change.clone())
+        .collect();
+    assert_eq!(
+        changed.len(),
+        1,
+        "only the edited leaf sprite changes: {report:#?}"
+    );
+}
+
+fn tags_edited_push(tags: &mut Vec<Tag>, id: u16, inner: Vec<Tag>) {
+    tags.push(sprite(id, inner));
+}
+
+/// Two NAMED sprites that place each other (a reference cycle): their digests depend on
+/// their own pairing, so the cyclic component's bounded fixpoint must settle. A lockstep
+/// renumbering stays silent, and the mirror run reports the identical (empty) set.
+#[test]
+fn cyclic_sprite_pair_renumbers_silently_within_the_bounded_budget() {
+    let cycle = |a: u16, b: u16| {
+        // sprite a places b, sprite b places a; both carry export names so they pair as
+        // named buckets.
+        swf(
+            10,
+            vec![
+                placed_sprite(a, 1, b),
+                placed_sprite(b, 1, a),
+                place2(1, a),
+                export_name(a, "cycle.A"),
+                export_name(b, "cycle.B"),
+                Tag::new(code::SHOW_FRAME, vec![]),
+                Tag::new(code::END, vec![]),
+            ],
+        )
+    };
+    let old = cycle(10, 11);
+    let new = cycle(20, 21);
+    let opts = DiffOptions {
+        kinds: [DiffKind::Export(Kind::Sprites), DiffKind::Export(Kind::Frames)].into(),
+        ..Default::default()
+    };
+    let forward = diff_swfs(&old, &new, &opts).unwrap();
+    let reverse = diff_swfs(&new, &old, &opts).unwrap();
+    assert!(
+        !forward.has_differences(),
+        "a synchronized renumbering of a named sprite cycle is silent: {forward:#?}"
+    );
+    assert!(
+        !reverse.has_differences(),
+        "the mirror run over a named sprite cycle is silent too: {reverse:#?}"
+    );
+
+    // Editing one member's timeline payload breaks the symmetry: exactly one Modified on the
+    // sprite, none on its cycle partner.
+    let edited = swf(
+        10,
+        vec![
+            placed_sprite(20, 1, 21),
+            sprite(
+                21,
+                vec![
+                    place2(1, 20),
+                    place2(2, 21),
+                    Tag::new(code::SHOW_FRAME, vec![]),
+                    Tag::new(code::END, vec![]),
+                ],
+            ),
+            place2(1, 20),
+            export_name(20, "cycle.A"),
+            export_name(21, "cycle.B"),
+            Tag::new(code::SHOW_FRAME, vec![]),
+            Tag::new(code::END, vec![]),
+        ],
+    );
+    let report = diff_swfs(&cycle(10, 11), &edited, &opts).unwrap();
+    assert_eq!(report.summary.modified, 1, "{report:#?}");
+    let reverse = diff_swfs(&edited, &cycle(10, 11), &opts).unwrap();
+    assert_eq!(reverse.summary.modified, 1, "mirror: {reverse:#?}");
+}
+
+/// UNNAMED sprites in a reference cycle (no export names to pair by): the lockstep
+/// renumbering reports one Added/Removed per sprite — the pairing itself cannot see through
+/// the id move without a name — and must terminate inside the bounded budget, mirror
+/// symmetrically. This pins the pre-existing behavior while guarding the no-hang guarantee.
+#[test]
+fn cyclic_unnamed_sprites_stay_bounded_and_mirror_symmetric() {
+    let cycle = |a: u16, b: u16| {
+        swf(
+            10,
+            vec![
+                placed_sprite(a, 1, b),
+                placed_sprite(b, 1, a),
+                place2(1, a),
+                Tag::new(code::SHOW_FRAME, vec![]),
+                Tag::new(code::END, vec![]),
+            ],
+        )
+    };
+    let old = cycle(10, 11);
+    let new = cycle(20, 21);
+    let opts = DiffOptions {
+        kinds: [DiffKind::Export(Kind::Sprites)].into(),
+        ..Default::default()
+    };
+    let forward = diff_swfs(&old, &new, &opts).unwrap();
+    let reverse = diff_swfs(&new, &old, &opts).unwrap();
+    assert_eq!(
+        (forward.summary.added, forward.summary.removed),
+        (reverse.summary.removed, reverse.summary.added),
+        "added/removed swap under the mirror: {forward:#?} vs {reverse:#?}"
+    );
+    assert_eq!(
+        (forward.summary.added, forward.summary.removed),
+        (2, 2),
+        "no name to pair by: one Added/Removed per cycle member: {forward:#?}"
+    );
+    assert_eq!(forward.summary.modified, 0, "{forward:#?}");
+}
