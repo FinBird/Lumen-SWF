@@ -27,7 +27,6 @@ pub(super) struct AstBody {
 
 pub(super) fn as3_bodies(
     ast: PackAst<'_>,
-    strict: bool,
     targets: Option<&[Owner]>,
 ) -> Vec<(Owner, AstBody)> {
     let declarations: Vec<_> = ast.declaration_initializers().collect();
@@ -72,10 +71,10 @@ pub(super) fn as3_bodies(
             let ctx_opt = ast.ctx();
             extracted.sort_by(|a, b| {
                 let ka = ctx_opt
-                    .map(|ctx| decl_qualified_key(ctx.abc, a, strict))
+                    .map(|ctx| decl_qualified_key(ctx.abc, a))
                     .unwrap_or_else(|| a.name.raw());
                 let kb = ctx_opt
-                    .map(|ctx| decl_qualified_key(ctx.abc, b, strict))
+                    .map(|ctx| decl_qualified_key(ctx.abc, b))
                     .unwrap_or_else(|| b.name.raw());
                 (ka, a.is_static, a.extraction).cmp(&(kb, b.is_static, b.extraction))
             });
@@ -97,7 +96,7 @@ pub(super) fn as3_bodies(
                                 || (c.root_occurrence.is_none() && c.root == instance.method)
                         })
                         .collect();
-                    project_as3(ctx, &req, conv, &extracted, &instance_closures, state, strict)
+                    project_as3(ctx, &req, conv, &extracted, &instance_closures, state)
                 }
                 _ => unavailable(state),
             };
@@ -106,7 +105,7 @@ pub(super) fn as3_bodies(
         .collect()
 }
 
-fn decl_qualified_key(abc: &Abc, d: &DeclarationInitializer<'_>, strict: bool) -> String {
+fn decl_qualified_key(abc: &Abc, d: &DeclarationInitializer<'_>) -> String {
     if let Owner::Trait(t) = d.owner {
         let trait_opt = if t.class >= 0 {
             let ci = t.class as usize;
@@ -119,16 +118,13 @@ fn decl_qualified_key(abc: &Abc, d: &DeclarationInitializer<'_>, strict: bool) -
             abc.scripts.get(t.script).and_then(|s| s.traits.get(t.ordinal))
         };
         if let Some(tr) = trait_opt {
-            return canonical_multiname_key(abc, tr.name, strict);
+            return canonical_multiname_key(abc, tr.name);
         }
     }
-    canonicalize_dotted_str(&d.name.raw(), strict)
+    canonicalize_dotted_str(&d.name.raw())
 }
 
-fn canonical_multiname_key(abc: &Abc, mn: usize, strict: bool) -> String {
-    if strict {
-        return abc.multiname_pcode(mn);
-    }
+fn canonical_multiname_key(abc: &Abc, mn: usize) -> String {
     if let Some(Multiname::QName { ns, name, .. }) = abc.constants.multinames.get(mn) {
         if let Some(ns_rec) = abc.constants.namespaces.get(*ns) {
             if ns_rec.kind == ns_kind::PRIVATE {
@@ -149,10 +145,7 @@ fn canonicalize_file_private(s: &str) -> String {
     s.to_owned()
 }
 
-fn canonicalize_dotted_str(s: &str, strict: bool) -> String {
-    if strict {
-        return s.to_owned();
-    }
+fn canonicalize_dotted_str(s: &str) -> String {
     if let Some((head, tail)) = s.rsplit_once('.') {
         let c = canonicalize_file_private(head);
         if c != head {
@@ -182,15 +175,14 @@ fn project_as3(
     extracted: &[&DeclarationInitializer<'_>],
     instance_closures: &[&ClosureRecord],
     state: BodyState,
-    strict: bool,
 ) -> AstBody {
     let result = catch_unwind(AssertUnwindSafe(|| {
         let (lines, names) = {
             let _pool = ProbeIdents::new(&ctx.ids);
-            let lines = print_body(ctx, req, conv, extracted, true);
+            let lines = print_body(ctx, req, conv, extracted);
             (lines, ctx.ids.renamed())
         };
-        if strict || state != BodyState::Ok {
+        if state != BodyState::Ok {
             return AstBody {
                 state,
                 normalized: lines.clone(),
@@ -212,7 +204,7 @@ fn project_as3(
         ctx.ids.restore(markers.clone());
         let normalized = {
             let _rec_guard = method::canonical_recursive_refs();
-            print_body(ctx, req, &canonical, extracted, false)
+            print_body(ctx, req, &canonical, extracted)
         };
         let closure_maps = build_closure_reg_maps(ctx, instance_closures);
         let markers: BTreeSet<_> = markers.into_iter().map(|(_, marker)| marker).collect();
@@ -317,7 +309,6 @@ fn print_body(
     req: &MethodReq<'_>,
     conv: &Converted,
     extracted: &[&DeclarationInitializer<'_>],
-    strict: bool,
 ) -> Vec<String> {
     let mut w = Writer::new();
     if !extracted.is_empty() {
@@ -327,7 +318,7 @@ fn print_body(
         ld.call_stack.clone_from(&req.call_stack);
         ld.class_index = req.class_index;
         for declaration in extracted {
-            let name = canonicalize_dotted_str(&declaration.name.raw(), strict);
+            let name = canonicalize_dotted_str(&declaration.name.raw());
             w.append(&name).append(" = ");
             print::ts(declaration.value, &mut w, &ld);
             w.append(";").new_line();
@@ -401,9 +392,6 @@ pub(super) fn as2_body(actions: &ActionList, source: &Source, uninit: &Uninitial
         &|_| {},
         |items| {
             let cfg = Config::default();
-            if opts.strict {
-                return ControlFlow::Continue((HashMap::default(), Vec::new()));
-            }
             let (root_map, fn_maps) = collect_as2_scopes(items, &cfg);
             ControlFlow::Continue((root_map, fn_maps))
         },

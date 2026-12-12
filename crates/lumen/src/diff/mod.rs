@@ -63,19 +63,21 @@ impl DiffKind {
     }
 }
 
-/// Strategy for rendering script differences.
+/// How scripts are compared and rendered. The three tiers replace the former
+/// `script_mode`/`strict`/`semantic_strict` flag trio, so an illegal combination (say, raw
+/// p-code with heuristic folding) is no longer representable.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ScriptMode {
-    /// AST-gated `.as` when both sides are healthy; automatic normalized p-code fallback otherwise.
+    /// Semantic. AST-gated `.as` when both bodies are healthy; automatic normalized p-code
+    /// fallback when either decompiles degraded or only the normalized p-code disagrees.
     #[default]
     Auto,
-    /// Force normalized ActionScript `.as` output.
+    /// Semantic, ActionScript only: no p-code view and no fallback. A degraded method renders
+    /// an unavailability placeholder instead.
     As,
-    /// Force normalized p-code output.
+    /// Raw p-code verbatim: no decompilation, no normalization, no non-semantic folding.
     Pcode,
-    /// Emit both `.as` and normalized p-code views per changed unit.
-    Both,
 }
 
 /// The phase a report was produced in, recorded in the `--format json` envelope so a
@@ -96,11 +98,8 @@ pub struct DiffOptions {
     pub script_mode: ScriptMode,
     /// Run deobfuscation before indexing and diffing scripts.
     pub deobfuscate: bool,
-    /// Disable register, jump-offset, and debug-instruction normalization.
-    pub strict: bool,
-    /// Disable heuristic AST equivalence pruning for script diffs.
-    pub semantic_strict: bool,
-    /// Retain AST-equivalent non-semantic diffs and pure character-ID shifts.
+    /// Retain AST-equivalent non-semantic diffs and pure character-ID shifts. Never set in
+    /// [`ScriptMode::Pcode`], which folds nothing and reports everything verbatim.
     pub show_non_semantic: bool,
     /// Fuzzy rename threshold in basis points (`0..=10_000`, e.g. `7500` = 75.00%).
     /// `0` disables fuzzy rename matching.
@@ -121,8 +120,6 @@ impl Default for DiffOptions {
             kinds: BTreeSet::new(),
             script_mode: ScriptMode::Auto,
             deobfuscate: false,
-            strict: false,
-            semantic_strict: false,
             show_non_semantic: false,
             rename_threshold_bps: 7500,
             filter: None,
@@ -479,7 +476,7 @@ impl DiffReport {
     /// An empty report recording the phase and hunk policy of this run.
     fn new(opts: &DiffOptions) -> Self {
         Self {
-            mode: if opts.strict && opts.script_mode == ScriptMode::Pcode {
+            mode: if opts.script_mode == ScriptMode::Pcode {
                 ReportMode::Pcode
             } else {
                 ReportMode::Semantic
@@ -809,7 +806,7 @@ pub struct UnitDiff {
     /// Stable unit name (e.g. `"instance initializer"`, `"static get hp"`, `"on(release)"`).
     pub name: String,
     pub verdict: SemanticVerdict,
-    /// One view in `Auto`/`As`/`Pcode` mode; up to two views in `Both` mode.
+    /// One view per changed unit, selected by the run's [`ScriptMode`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub views: Vec<CodeViewDiff>,
 }

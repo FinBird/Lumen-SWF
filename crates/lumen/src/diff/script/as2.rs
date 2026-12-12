@@ -165,7 +165,8 @@ pub(super) fn as2_unit(
     let source = &entry.source;
     let actions = source.actions_with(swf, opts.deobfuscate);
     let record = as2_record(swf, entry);
-    let ast = if opts.strict && opts.script_mode == ScriptMode::Pcode {
+    let pcode = opts.script_mode == ScriptMode::Pcode;
+    let ast = if pcode {
         None
     } else {
         let empty = Uninitialized::default();
@@ -178,12 +179,12 @@ pub(super) fn as2_unit(
         Some(ast::as2_body(&actions, source, uninit, opts))
     };
     let code = Code {
-        raw: if opts.strict || opts.show_non_semantic {
+        raw: if pcode || opts.show_non_semantic {
             format_as2_pcode(&actions, true, record)
         } else {
             Vec::new()
         },
-        normalized: if opts.strict {
+        normalized: if pcode {
             Vec::new()
         } else {
             format_as2_pcode(&actions, false, record)

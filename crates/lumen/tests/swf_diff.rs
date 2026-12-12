@@ -194,7 +194,6 @@ fn skips_relocated_method_indices_and_normalizes_registers_and_offsets() {
         &old,
         &new,
         &DiffOptions {
-            strict: true,
             script_mode: ScriptMode::Pcode,
             ..opts
         },
@@ -320,7 +319,7 @@ fn avm1_compares_all_reachable_pools_at_a_branch_merge() {
     };
     let old = movie("alpha");
     let new = movie("bravo");
-    for opts in [scripts(), DiffOptions { semantic_strict: true, ..scripts() }, DiffOptions { strict: true, show_non_semantic: true, ..scripts() }] {
+    for opts in [scripts(), DiffOptions { show_non_semantic: true, ..scripts() }, DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() }] {
         let opts = DiffOptions { script_mode: ScriptMode::Pcode, ..opts };
         let report = diff_swfs(&old, &new, &opts).unwrap();
         let unit = only_unit(&report);
@@ -389,7 +388,7 @@ fn clip_action_edits_do_not_also_change_frame_assets() {
 }
 
 #[test]
-fn matches_avm1_frame_scripts_and_emits_both_views() {
+fn matches_avm1_frame_scripts_and_renders_the_actionscript_view() {
     use lumen::action::compile::{compile, Target};
     let movie = |text: &str| {
         let actions = compile(text, 10, Target::Actions, &[], None).unwrap().actions.to_bytes();
@@ -397,16 +396,12 @@ fn matches_avm1_frame_scripts_and_emits_both_views() {
     };
     let old = movie("trace(\"before\");");
     let new = movie("trace(\"after\");");
-    let opts = DiffOptions {
-        script_mode: ScriptMode::Both,
-        ..scripts()
-    };
-    let report = diff_swfs(&old, &new, &opts).unwrap();
+    let report = diff_swfs(&old, &new, &scripts()).unwrap();
     let unit = only_unit(&report);
     assert_eq!(report.scripts[0].key, "frame_1/DoAction");
     assert_eq!(
         unit.views.iter().map(|v| v.kind).collect::<Vec<_>>(),
-        [CodeViewKind::As, CodeViewKind::NormalizedPcode]
+        [CodeViewKind::As]
     );
     assert!(unit.views.iter().all(|v| !v.hunks.is_empty()));
 }
@@ -751,23 +746,19 @@ fn avm1_illegal_jumps_stay_visible_and_distinguishable() {
     legal.extend(push_str("b"));
     legal.push(0x00);
 
-    // The SWF pair must not read as identical, in either script mode, and the hunk text must
-    // carry the jump lines rather than dropping them.
-    for mode in [ScriptMode::Pcode, ScriptMode::Both] {
-        let opts = DiffOptions {
-            script_mode: mode,
-            ..scripts()
-        };
-        let (old, new) = (avm1(legal.clone()), avm1(illegal.clone()));
-        let report = diff_swfs(&old, &new, &opts).unwrap();
-        assert!(report.has_differences(), "mode={mode:?}: {report:#?}");
-        let text = unified_text(&report);
-        assert!(
-            text.lines()
-                .any(|l| l.trim_start_matches(['-', '+']).trim().starts_with("Jump")),
-            "mode={mode:?}: the jump lines vanished from the diff: {text}"
-        );
-    }
+    // The SWF pair must not read as identical in either tier. Raw p-code carries the jump
+    // lines themselves; the semantic tier reports the change through its ActionScript view.
+    let pcode_opts = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
+    let (old, new) = (avm1(legal.clone()), avm1(illegal.clone()));
+    let report = diff_swfs(&old, &new, &pcode_opts).unwrap();
+    assert!(report.has_differences(), "{report:#?}");
+    let text = unified_text(&report);
+    assert!(
+        text.lines().any(|l| l.contains("Jump")),
+        "the jump lines vanished from the p-code diff: {text}"
+    );
+    let report = diff_swfs(&old, &new, &scripts()).unwrap();
+    assert!(report.has_differences(), "{report:#?}");
     // The reverse direction and the self case stay clean: no panic, no bogus difference.
     let (old, new) = (avm1(illegal.clone()), avm1(legal.clone()));
     let report = diff_swfs(&old, &new, &scripts()).unwrap();
@@ -789,16 +780,13 @@ fn avm1_distinguishes_bad_targets_in_nonzero_action_records() {
         swf(24.0, vec![Tag::new(code::DO_INIT_ACTION, body)])
     };
     for (old, new, expected) in [(256, 512, "invalid-ofs"), (-12, -13, "invalid-neg-"), (1, 2, "invalid-mid")] {
-        let mut opts = scripts();
-        opts.script_mode = ScriptMode::Pcode;
-        for strict in [false, true] {
-            opts.strict = strict;
-            let report = diff_swfs(&movie(old), &movie(new), &opts).unwrap();
-            assert!(report.has_differences(), "{old} vs {new} ({strict}): {report:#?}");
-            let output = unified_text(&report);
-            assert!(output.lines().any(|line| line.starts_with('-') && line.contains(expected)), "{output}");
-            assert!(output.lines().any(|line| line.starts_with('+') && line.contains(expected)), "{output}");
-        }
+        // P-code tier: the jump target renders verbatim, whichever direction it moved.
+        let opts = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
+        let report = diff_swfs(&movie(old), &movie(new), &opts).unwrap();
+        assert!(report.has_differences(), "{old} vs {new}: {report:#?}");
+        let output = unified_text(&report);
+        assert!(output.lines().any(|line| line.starts_with('-') && line.contains(expected)), "{output}");
+        assert!(output.lines().any(|line| line.starts_with('+') && line.contains(expected)), "{output}");
     }
 }
 
@@ -912,37 +900,28 @@ fn implicit_arguments_and_rest_slots_are_named_and_distinguished() {
     assert_eq!(read_slot(&args), body);
     assert_eq!(read_slot(&rest), body);
 
-    // The normalized p-code must name the implicit slot directly: plain-vs-arguments with
-    // the p-code view forced calls the slot `arguments` on the new side (the plain side
-    // keeps a plain temporary), and plain-vs-rest names it `rest`.
-    let report = diff_swfs(
-        &plain,
-        &args,
-        &DiffOptions {
-            script_mode: ScriptMode::Pcode,
-            ..scripts()
-        },
-    )
-    .unwrap();
+    // The semantic tier names the implicit slot directly: the new side reads its register
+    // as `arguments` (plain keeps a plain temporary), and plain-vs-rest names it `rest`.
+    let report = diff_swfs(&plain, &args, &opts).unwrap();
     let text = unified_text(&report);
     assert!(
         text.contains("arguments"),
-        "implicit slot not named in normalized p-code: {text}"
+        "implicit slot not named in the semantic view: {text}"
     );
-    let report = diff_swfs(
-        &plain,
-        &rest,
-        &DiffOptions {
-            script_mode: ScriptMode::Pcode,
-            ..scripts()
-        },
-    )
-    .unwrap();
+    let report = diff_swfs(&plain, &rest, &opts).unwrap();
     let text = unified_text(&report);
     assert!(
         text.contains("rest"),
-        "implicit rest slot not named in normalized p-code: {text}"
+        "implicit rest slot not named in the semantic view: {text}"
     );
+
+    // The raw p-code tier keeps the raw register id on both sides, so the flag change is
+    // what the signature hunks carry.
+    let raw_opts = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
+    let report = diff_swfs(&plain, &args, &raw_opts).unwrap();
+    let text = unified_text(&report);
+    assert!(text.contains("getlocal2"), "the raw register stays verbatim: {text}");
+    assert_eq!(report.mode, lumen::diff::ReportMode::Pcode, "{report:#?}");
 }
 
 /// Register renumbering must not absorb an implicit-slot move: a body that reads the

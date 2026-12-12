@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::abc::decomp::inspection::{BodyState, Owner};
 use crate::action::decomp::{self, uninit::Uninitialized};
@@ -262,7 +262,8 @@ struct BodyChange {
     raw: bool,
     normalized: Option<bool>,
     /// The declaring trait's metadata differs only by compiler position noise
-    /// (`is_compiler_position_metadata_drift`); folded unless `--strict` reports it raw.
+    /// (`is_compiler_position_metadata_drift`); folded in the semantic modes, verbatim in
+    /// raw p-code.
     metadata_drift: bool,
 }
 
@@ -282,13 +283,14 @@ fn compare_bodies(index: &As3PairIndex<'_>, old: Option<&PackEntry>, new: Option
     let sides = old.zip(new).map(|(a, b)| {
         ((index.abc_of_pack(a), index.pools_of_pack(a)), (index.abc_of_pack(b), index.pools_of_pack(b)))
     });
+    let pcode = opts.script_mode == ScriptMode::Pcode;
     for key in keys {
         let a = old.and_then(|p| p.units.get(key));
         let b = new.and_then(|p| p.units.get(key));
         let mut body = BodyChange::default();
         if let Some((a, b)) = a.zip(b) {
             body.metadata_drift =
-                !opts.strict && a.metadata != b.metadata && a.drift_key == b.drift_key;
+                !pcode && a.metadata != b.metadata && a.drift_key == b.drift_key;
             let declaration_changed = a.signature != b.signature
                 || (a.metadata != b.metadata && !body.metadata_drift)
                 || a.has_body != b.has_body;
@@ -304,7 +306,7 @@ fn compare_bodies(index: &As3PairIndex<'_>, old: Option<&PackEntry>, new: Option
                     buffers.old != buffers.new
                 };
                 body.raw = changed(true);
-                if body.raw && !opts.strict && !opts.show_non_semantic {
+                if body.raw && !pcode && !opts.show_non_semantic {
                     body.normalized = Some(changed(false));
                 }
             }
@@ -339,12 +341,13 @@ fn structure_changes(
             old: old.cloned().unwrap_or_default(),
             new: new.cloned().unwrap_or_default(),
         };
-        // Non-semantic structure drift is folded per mode: dropped (counted non-semantic) by default,
-        // kept annotated under `show_non_semantic`, verbatim under --strict. One-sided entries
-        // (added/removed metadata or a field appearing on one side only) never match.
+        // Non-semantic structure drift is folded per mode: dropped (counted non-semantic) in
+        // the semantic modes by default, kept annotated under `show_non_semantic`, verbatim
+        // under raw p-code. One-sided entries (added/removed metadata or a field appearing on
+        // one side only) never match.
         let is_non_semantic = old.zip(new).is_some_and(|(o, n)| is_non_semantic_structure_change(key, o, n, a, b));
         if is_non_semantic {
-            if opts.strict {
+            if opts.script_mode == ScriptMode::Pcode {
                 fields.push(field(key));
             } else if opts.show_non_semantic {
                 fields.push(field(&format!("{key}{NON_SEMANTIC_FIELD_SUFFIX}")));
@@ -367,8 +370,9 @@ fn as3_code(
     opts: &DiffOptions,
     parallel: bool,
 ) -> PackCode {
-    let need_raw = opts.strict || opts.show_non_semantic;
-    let need_norm = !opts.strict;
+    let pcode = opts.script_mode == ScriptMode::Pcode;
+    let need_raw = pcode || opts.show_non_semantic;
+    let need_norm = !pcode;
     let jobs: Vec<_> = requests.iter().collect();
     let compute = |(name, keys): (&PackKey, &BTreeSet<UnitKey>)| -> (PackKey, (PackId, BTreeMap<UnitKey, Code>)) {
         let pack = &packs[name];
@@ -392,7 +396,7 @@ fn as3_code(
     }
 }
 
-type PackBodies = BTreeMap<PackId, Vec<(Owner, AstBody)>>;
+type PackBodies = BTreeMap<PackId, rustc_hash::FxHashMap<Owner, AstBody>>;
 
 struct Inspection {
     bodies: PackBodies,
@@ -413,23 +417,21 @@ fn inspect(
             .map(|d| format!("{side} {:?}: {}", d.location, d.message))
             .collect()
     };
-    if requests.is_empty() || (opts.strict && opts.script_mode == ScriptMode::Pcode) {
+    if requests.is_empty() || opts.script_mode == ScriptMode::Pcode {
         return Inspection {
             bodies: BTreeMap::new(),
             warnings: warnings(inventory.diagnostics()),
         };
     }
     let mut requested = BTreeSet::new();
-    let mut targets_by_pack: FxHashMap<PackId, Vec<Owner>> = FxHashMap::default();
+    let mut targets_by_pack: FxHashMap<PackId, FxHashSet<Owner>> = FxHashMap::default();
     for (pk, unit_keys) in requests {
         let pack = &packs[pk];
         requested.insert(pack.id);
         let entry = targets_by_pack.entry(pack.id).or_default();
         for uk in unit_keys {
             if let Some(u) = pack.units.get(uk) {
-                if !entry.contains(&u.owner) {
-                    entry.push(u.owner.clone());
-                }
+                entry.insert(u.owner.clone());
             }
         }
     }
@@ -439,15 +441,19 @@ fn inspect(
         &requested,
         parallel,
         |pv, ast| {
-            ast::as3_bodies(
-                ast,
-                opts.strict,
-                targets_by_pack.get(&pv.id()).map(Vec::as_slice),
-            )
+            // The per-pack owner set is consumed as a sorted snapshot: `as3_bodies` matches
+            // owners structurally, and a deterministic order keeps its own ordering stable.
+            let targets = targets_by_pack
+                .get(&pv.id())
+                .map(|owners| owners.iter().cloned().collect::<Vec<_>>());
+            ast::as3_bodies(ast, targets.as_deref())
         },
     );
     Inspection {
-        bodies: pack_results.into_iter().collect(),
+        bodies: pack_results
+            .into_iter()
+            .map(|(id, bodies)| (id, bodies.into_iter().collect()))
+            .collect(),
         warnings: warnings(&diags),
     }
 }
@@ -490,10 +496,10 @@ fn take_unit(
         ..
     } = pack.units.get(key)?;
     let code = code.get_mut(pack_key)?.1.remove(key)?;
-    let ast = ast.get_mut(&pack.id).and_then(|bodies| {
-        let i = bodies.iter().position(|(candidate, _)| candidate == owner)?;
-        Some(bodies.swap_remove(i).1)
-    });
+    // Owners arrive one unit at a time and never repeat within a pack, so a hash lookup
+    // replaces the linear scan; the entry is removed to keep the "consume once" property the
+    // linear `swap_remove` version had.
+    let ast = ast.get_mut(&pack.id).and_then(|bodies| bodies.remove(owner));
     Some(UnitOwned {
         name: name.clone(),
         signature: signature.clone(),
@@ -563,6 +569,183 @@ fn fallback(old: Option<&Unit<'_>>, new: Option<&Unit<'_>>) -> Option<FallbackRe
     }
 }
 
+/// The verdict of one paired unit, decided before any rendering: what changed, or whether the
+/// unit survived at all. Pure, so the rendering stage can be reasoned about separately.
+fn judge_unit(
+    old: Option<&Unit<'_>>,
+    new: Option<&Unit<'_>>,
+    change: &BodyChange,
+    opts: &DiffOptions,
+    degradation: Option<FallbackReason>,
+    non_semantic_suppressed: &mut usize,
+) -> Option<SemanticVerdict> {
+    match (old, new) {
+        (Some(a), Some(b)) => {
+            let pcode = opts.script_mode == ScriptMode::Pcode;
+            let signature = a.signature != b.signature;
+            let metadata = a.metadata != b.metadata && !change.metadata_drift;
+            // Raw p-code compares bytes verbatim; the semantic modes gate on the AST (or on
+            // the normalized p-code when the AST could not decide).
+            let code_changed = if pcode {
+                a.code.raw != b.code.raw
+            } else {
+                !equivalent(a, b, degradation.is_none(), change.normalized)
+            };
+            let body = a.has_body != b.has_body || (change.raw && code_changed);
+            if signature || metadata || body {
+                Some(SemanticVerdict::Changed { signature, metadata, body })
+            } else if !opts.show_non_semantic {
+                *non_semantic_suppressed += 1;
+                None
+            } else {
+                Some(SemanticVerdict::NonSemantic)
+            }
+        }
+        (None, Some(_)) => Some(SemanticVerdict::Added),
+        (Some(_), None) => Some(SemanticVerdict::Removed),
+        (None, None) => None,
+    }
+}
+
+/// The shadowed-identifier set for one unit pair's fold: both signatures and both rendered
+/// bodies when both sides exist, else just the present side's.
+fn unit_signature<'u>(unit: Option<&'u Unit<'_>>) -> &'u str {
+    unit.map_or("", |u| u.signature)
+}
+/// view carries when the run degraded to p-code. Position-metadata drift shows in the
+/// declaration line itself, so it keeps the `.as` view even when the body is unchanged.
+fn select_code_views(
+    old: Option<&Unit<'_>>,
+    new: Option<&Unit<'_>>,
+    change: &BodyChange,
+    opts: &DiffOptions,
+    degradation: Option<FallbackReason>,
+    verdict: SemanticVerdict,
+) -> (Vec<CodeViewKind>, Option<FallbackReason>) {
+    let non_semantic = verdict == SemanticVerdict::NonSemantic;
+    let body_changed = matches!(verdict, SemanticVerdict::Changed { body: true, .. });
+    let pcode_view = if opts.script_mode == ScriptMode::Pcode || non_semantic {
+        CodeViewKind::RawPcode
+    } else {
+        CodeViewKind::NormalizedPcode
+    };
+    let needs_raw_view = (opts.script_mode == ScriptMode::Pcode || non_semantic)
+        && old
+            .zip(new)
+            .is_some_and(|(a, b)| a.source(true) == b.source(true) && change.raw && !change.metadata_drift);
+    let semantic_pcode_only = opts.script_mode != ScriptMode::Pcode
+        && body_changed
+        && old
+            .zip(new)
+            .is_some_and(|(a, b)| a.source(false) == b.source(false));
+    match opts.script_mode {
+        ScriptMode::As => (vec![CodeViewKind::As], None),
+        ScriptMode::Pcode => (vec![pcode_view], None),
+        ScriptMode::Auto if non_semantic && degradation.is_none() && change.metadata_drift => {
+            (vec![CodeViewKind::As], None)
+        }
+        ScriptMode::Auto if degradation.is_some() || needs_raw_view => {
+            (vec![pcode_view], degradation)
+        }
+        ScriptMode::Auto if semantic_pcode_only => (vec![CodeViewKind::NormalizedPcode], None),
+        ScriptMode::Auto => (vec![CodeViewKind::As], None),
+    }
+}
+
+/// One view's hunks: align the rendered lines, folding the implicit receiver and the update
+/// spellings in the semantic modes so a hunk shows only the real change, and score the
+/// p-code similarity when the `.as` text diverged further than the bytecode did.
+fn build_view_hunks(
+    old: Option<&Unit<'_>>,
+    new: Option<&Unit<'_>>,
+    kind: CodeViewKind,
+    opts: &DiffOptions,
+    non_semantic: bool,
+    fallback: Option<FallbackReason>,
+) -> CodeViewDiff {
+    let pcode_run = opts.script_mode == ScriptMode::Pcode;
+    let raw_source = pcode_run || non_semantic;
+    let a = old.map_or_else(Vec::new, |unit| unit.lines(kind, raw_source));
+    let b = new.map_or_else(Vec::new, |unit| unit.lines(kind, raw_source));
+    // The semantic `.as` view folds the same `this.` receiver and standalone update spellings
+    // the verdict already ignores; raw p-code, non-semantic retention, and p-code views keep
+    // the raw lines.
+    let fold = (kind == CodeViewKind::As
+        && !pcode_run
+        && !opts.show_non_semantic
+        && !a.is_empty()
+        && !b.is_empty())
+        .then(|| {
+            let shadowed = old.map_or_else(
+                || shared_shadowed("", &[], unit_signature(new), &b),
+                |unit| shared_shadowed(unit.signature, &a, unit_signature(new), &b),
+            );
+            (canonical_lines(&a, &shadowed), canonical_lines(&b, &shadowed))
+        });
+    let (sim_a, sim_b): (&Vec<String>, &Vec<String>) = match fold.as_ref() {
+        Some((old_keys, new_keys)) => (old_keys, new_keys),
+        None => (&a, &b),
+    };
+    let pcode_similarity_bps = if kind == CodeViewKind::As && sim_a != sim_b && !sim_a.is_empty() && !sim_b.is_empty() {
+        let prefix = sim_a.iter().zip(sim_b).take_while(|(x, y)| x == y).count();
+        let suffix = sim_a[prefix..]
+            .iter()
+            .rev()
+            .zip(sim_b[prefix..].iter().rev())
+            .take_while(|(x, y)| x == y)
+            .count();
+        let trivial_overlap = prefix + suffix;
+        let max_len = sim_a.len().max(sim_b.len());
+        let guaranteed_ok = (trivial_overlap as u64 * 10_000) / (max_len as u64) >= 7500;
+        if guaranteed_ok {
+            None
+        } else {
+            let min_len = sim_a.len().min(sim_b.len());
+            let max_possible = (min_len as u64 * 10_000) / (max_len as u64);
+            let as_low = max_possible < 7500 || pcode_similarity_bps(sim_a, sim_b) < 7500;
+            if as_low {
+                old.zip(new).and_then(|(a, b)| {
+                    let (a, b) = if pcode_run {
+                        (&a.code.raw, &b.code.raw)
+                    } else {
+                        (&a.code.normalized, &b.code.normalized)
+                    };
+                    let score = pcode_similarity_bps(a, b);
+                    (score >= 9000 && !a.is_empty() && !b.is_empty()).then_some(score)
+                })
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let align_locals = fold.is_some();
+    let mut hunks = match fold.as_ref() {
+        Some((old_keys, new_keys)) => diff_lines_by_key(
+            &a,
+            &b,
+            old_keys,
+            new_keys,
+            opts.context_lines,
+            None,
+            align_locals,
+        ),
+        None => diff_lines(&a, &b, opts.context_lines, None),
+    };
+    if fold.is_some() && hunks.is_empty() && a != b {
+        // The keys folded every line while the text still differs (for example two spellings
+        // of one update): never hide that, fall back to the raw alignment.
+        hunks = diff_lines(&a, &b, opts.context_lines, None);
+    }
+    CodeViewDiff {
+        kind,
+        fallback,
+        pcode_similarity_bps,
+        hunks,
+    }
+}
+
 fn compare_unit(
     old: Option<&Unit<'_>>,
     new: Option<&Unit<'_>>,
@@ -573,174 +756,18 @@ fn compare_unit(
 ) -> Option<UnitDiff> {
     let name = new.or(old)?.name.to_owned();
     let degradation = fallback(old, new);
-    let verdict = match (old, new) {
-        (Some(a), Some(b)) => {
-            let signature = a.signature != b.signature;
-            let metadata = a.metadata != b.metadata && !change.metadata_drift;
-            let code_changed = if opts.strict {
-                a.code.raw != b.code.raw
-            } else if opts.semantic_strict {
-                change.normalized.unwrap_or_else(|| a.code.normalized != b.code.normalized)
-            } else {
-                !equivalent(a, b, degradation.is_none(), change.normalized)
-            };
-            let body = a.has_body != b.has_body || (change.raw && code_changed);
-            if signature || metadata || body {
-                SemanticVerdict::Changed { signature, metadata, body }
-            } else if change.metadata_drift && !opts.strict {
-                // Pure compiler position metadata drift on an otherwise identical unit.
-                if !opts.show_non_semantic {
-                    *non_semantic_suppressed += 1;
-                    return None;
-                }
-                SemanticVerdict::NonSemantic
-            } else if change.raw && (!opts.strict || a.code.raw != b.code.raw) {
-                if !opts.show_non_semantic {
-                    *non_semantic_suppressed += 1;
-                    return None;
-                }
-                SemanticVerdict::NonSemantic
-            } else {
-                return None;
-            }
-        }
-        (None, Some(_)) => SemanticVerdict::Added,
-        (Some(_), None) => SemanticVerdict::Removed,
-        (None, None) => return None,
-    };
-    let non_semantic = verdict == SemanticVerdict::NonSemantic;
-    let body_changed = matches!(verdict, SemanticVerdict::Changed { body: true, .. });
-    let degraded_auto = opts.script_mode == ScriptMode::Auto && degradation.is_some();
-    let pcode = if opts.strict || (non_semantic && !degraded_auto) {
-        CodeViewKind::RawPcode
-    } else {
-        CodeViewKind::NormalizedPcode
-    };
-    let needs_raw_view = (opts.strict || non_semantic)
-        && old
-            .zip(new)
-            .is_some_and(|(a, b)| a.source(true) == b.source(true) && change.raw && !change.metadata_drift);
-    let semantic_pcode_only = !opts.strict
-        && body_changed
-        && old
-            .zip(new)
-            .is_some_and(|(a, b)| a.source(false) == b.source(false));
-    let kinds: Vec<CodeViewKind> = if opts.script_mode == ScriptMode::Auto && non_semantic && degradation.is_none() && change.metadata_drift {
-        // Position metadata drift shows in the declaration line itself; a p-code view of an
-        // identical body would render an empty hunk.
-        vec![CodeViewKind::As]
-    } else {
-        match opts.script_mode {
-            ScriptMode::As => vec![CodeViewKind::As],
-            ScriptMode::Pcode => vec![pcode],
-            ScriptMode::Both => vec![CodeViewKind::As, pcode],
-            ScriptMode::Auto if degradation.is_some() || needs_raw_view => vec![pcode],
-            ScriptMode::Auto if semantic_pcode_only => vec![CodeViewKind::NormalizedPcode],
-            ScriptMode::Auto => vec![CodeViewKind::As],
-        }
-    };
-    let fallback = if opts.script_mode == ScriptMode::Auto && non_semantic && degradation.is_none() && change.metadata_drift {
-        None
-    } else if opts.script_mode == ScriptMode::Auto {
-        match kinds.first() {
-            Some(CodeViewKind::As) => None,
-            _ => degradation,
-        }
-    } else {
-        None
-    };
+    let verdict = judge_unit(old, new, &change, opts, degradation, non_semantic_suppressed)?;
+    let (kinds, fallback) = select_code_views(old, new, &change, opts, degradation, verdict);
     *fallback_to_pcode += usize::from(fallback.is_some());
     if !opts.include_hunks {
         // Verdict-only run (`--format stat` / `json-stat`): the counts and the flow above are
         // untouched, but no source text is rendered or diffed.
         return Some(UnitDiff { name, verdict, views: Vec::new() });
     }
+    let non_semantic = verdict == SemanticVerdict::NonSemantic;
     let views = kinds
         .into_iter()
-        .map(|kind| {
-            let raw_source = opts.strict || non_semantic;
-            let a = old.map_or_else(Vec::new, |unit| unit.lines(kind, raw_source));
-            let b = new.map_or_else(Vec::new, |unit| unit.lines(kind, raw_source));
-            // The default semantic view folds the same `this.` receiver and standalone update
-            // spellings the verdict already ignores, so a hunk inside a method that also has
-            // a real change shows only the real change. Strict/non-semantic modes and p-code
-            // views keep the raw lines.
-            let fold = (kind == CodeViewKind::As
-                && !opts.strict
-                && !opts.semantic_strict
-                && !opts.show_non_semantic
-                && !a.is_empty()
-                && !b.is_empty())
-                .then(|| {
-                    let mut shadowed = old.map_or_else(BTreeSet::new, |unit| declared_identifiers(unit.signature, &a));
-                    if let Some(unit) = new {
-                        shadowed.extend(declared_identifiers(unit.signature, &b));
-                    }
-                    (canonical_lines(&a, &shadowed), canonical_lines(&b, &shadowed))
-                });
-            let (sim_a, sim_b): (&Vec<String>, &Vec<String>) = match fold.as_ref() {
-                Some((old_keys, new_keys)) => (old_keys, new_keys),
-                None => (&a, &b),
-            };
-            let pcode_similarity_bps = if kind == CodeViewKind::As && sim_a != sim_b && !sim_a.is_empty() && !sim_b.is_empty() {
-                let prefix = sim_a.iter().zip(sim_b).take_while(|(x, y)| x == y).count();
-                let suffix = sim_a[prefix..]
-                    .iter()
-                    .rev()
-                    .zip(sim_b[prefix..].iter().rev())
-                    .take_while(|(x, y)| x == y)
-                    .count();
-                let trivial_overlap = prefix + suffix;
-                let max_len = sim_a.len().max(sim_b.len());
-                let guaranteed_ok = (trivial_overlap as u64 * 10_000) / (max_len as u64) >= 7500;
-                if guaranteed_ok {
-                    None
-                } else {
-                    let min_len = sim_a.len().min(sim_b.len());
-                    let max_possible = (min_len as u64 * 10_000) / (max_len as u64);
-                    let as_low = max_possible < 7500 || pcode_similarity_bps(sim_a, sim_b) < 7500;
-                    if as_low {
-                        old.zip(new).and_then(|(a, b)| {
-                            let (a, b) = if opts.strict {
-                                (&a.code.raw, &b.code.raw)
-                            } else {
-                                (&a.code.normalized, &b.code.normalized)
-                            };
-                            let score = pcode_similarity_bps(a, b);
-                            (score >= 9000 && !a.is_empty() && !b.is_empty()).then_some(score)
-                        })
-                    } else {
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            let align_locals = fold.is_some();
-            let mut hunks = match fold.as_ref() {
-                Some((old_keys, new_keys)) => diff_lines_by_key(
-                    &a,
-                    &b,
-                    old_keys,
-                    new_keys,
-                    opts.context_lines,
-                    None,
-                    align_locals,
-                ),
-                None => diff_lines(&a, &b, opts.context_lines, None),
-            };
-            if fold.is_some() && hunks.is_empty() && a != b {
-                // The keys folded every line while the text still differs (for example two
-                // spellings of one update): never hide that, fall back to the raw alignment.
-                hunks = diff_lines(&a, &b, opts.context_lines, None);
-            }
-            CodeViewDiff {
-                kind,
-                fallback,
-                pcode_similarity_bps,
-                hunks,
-            }
-        })
+        .map(|kind| build_view_hunks(old, new, kind, opts, non_semantic, fallback))
         .collect();
     Some(UnitDiff { name, verdict, views })
 }

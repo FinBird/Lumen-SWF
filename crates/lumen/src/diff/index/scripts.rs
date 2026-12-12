@@ -18,7 +18,7 @@ pub(in crate::diff) use super::incomplete::record_incomplete_scripts;
 use crate::diff::align::{self, Pair, ScriptFingerprint};
 use crate::diff::pcode_norm::{as3_body_fingerprint, effective_slots, AbcFastPools, CanonEncoder};
 use crate::diff::util::matches_filter;
-use crate::diff::DiffOptions;
+use crate::diff::{DiffOptions, ScriptMode};
 
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -250,7 +250,7 @@ impl<'a> As3PairIndex<'a> {
                 let (package, name, kind) = primary.map_or_else(
                     || (String::new(), "<script initializer>".into(), None),
                     |t| {
-                        let pkg = pack_package_name(abc, u_state, t.name, opts.strict);
+                        let pkg = pack_package_name(abc, u_state, t.name, opts.script_mode == ScriptMode::Pcode);
                         (pkg, trait_name(abc, t), Some(t.kind()))
                     },
                 );
@@ -412,7 +412,7 @@ impl<'a> As3PairIndex<'a> {
             let build_one = |key: PackKey| -> (PackKey, PackEntry) {
                 let stub = &stubs[&key];
                 let u_state = unique[stub.unique_idx].as_ref().expect("unique ABC present");
-                let entry = build_pack(&u_state.abc, u_state, stub, opts.strict);
+                let entry = build_pack(&u_state.abc, u_state, stub, opts.script_mode == ScriptMode::Pcode);
                 (key, entry)
             };
             if parallel && keys.len() > 1 {

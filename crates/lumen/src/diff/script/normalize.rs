@@ -686,6 +686,15 @@ pub(super) fn as_lines_eq_ignoring_this(a_signature: &str, b_signature: &str, a:
     })
 }
 
+/// The shadowed-identifier set two rendered units share: the declared locals/parameters of
+/// both signatures and both bodies. Equivalence and hunk alignment fold the same spellings,
+/// so both passes take this set from one computation.
+pub(super) fn shared_shadowed(a_signature: &str, a: &[String], b_signature: &str, b: &[String]) -> BTreeSet<String> {
+    let mut shadowed = declared_identifiers(a_signature, a);
+    shadowed.extend(declared_identifiers(b_signature, b));
+    shadowed
+}
+
 /// Rewrites a standalone update statement to an order-independent marker:
 /// `++x;`, `x++;`, `x += 1;`, `x = x + 1;` -> `inc(x)`; the decrement forms -> `dec(x)`.
 /// Every other line is returned unchanged (including `y = x++;`, `if (x--)`, and indexed or

@@ -267,8 +267,8 @@ fn top_level_slot_changes_are_mirror_symmetric() {
     assert_eq!(reverse_fields[0].1, forward_fields[0].2, "reverse old must be forward new");
     assert_eq!(reverse_fields[0].2, forward_fields[0].1, "reverse new must be forward old");
 
-    // The slot id itself (visible only under strict mode) mirrors the same way.
-    let strict = DiffOptions { strict: true, ..scripts() };
+    // The slot id itself (verbatim under raw p-code) mirrors the same way.
+    let strict = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
     let old = multi_class_abc_slots(&[0x47], 1, 2, false, 0);
     let new = multi_class_abc_slots(&[0x47], 1, 2, false, 1);
     let forward = diff_swfs(&old, &new, &strict).unwrap();
@@ -490,11 +490,8 @@ fn abc_swf(flags: u32, name: &str, abc: &Abc) -> Swf {
 }
 
 #[test]
-fn semantic_strict_catches_bytecode_differences_suppressed_by_ast_first() {
-    let strict_opts = DiffOptions {
-        semantic_strict: true,
-        ..scripts()
-    };
+fn pcode_mode_catches_bytecode_differences_suppressed_by_ast_first() {
+    let strict_opts = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
 
     // 1) add (0xa0) vs add_i (0xc5)
     let old_add = abc_swf(
@@ -515,7 +512,7 @@ fn semantic_strict_catches_bytecode_differences_suppressed_by_ast_first() {
     let ScriptChange::Modified { units, .. } = &strict_report.scripts[0].change else {
         panic!("{strict_report:#?}");
     };
-    assert_eq!(units[0].views[0].kind, CodeViewKind::NormalizedPcode, "{units:#?}");
+    assert_eq!(units[0].views[0].kind, CodeViewKind::RawPcode, "{units:#?}");
     assert!(!units[0].views[0].hunks.is_empty(), "{units:#?}");
 
     // 2) +0.0 vs -0.0
@@ -537,7 +534,7 @@ fn semantic_strict_catches_bytecode_differences_suppressed_by_ast_first() {
     let ScriptChange::Modified { units, .. } = &strict_zero.scripts[0].change else {
         panic!("{strict_zero:#?}");
     };
-    assert_eq!(units[0].views[0].kind, CodeViewKind::NormalizedPcode, "{units:#?}");
+    assert_eq!(units[0].views[0].kind, CodeViewKind::RawPcode, "{units:#?}");
 
     // 3) coerce_a (0x82) erased in AST
     let old_no_coerce = abc_swf(
@@ -557,7 +554,7 @@ fn semantic_strict_catches_bytecode_differences_suppressed_by_ast_first() {
     let ScriptChange::Modified { units, .. } = &strict_coerce.scripts[0].change else {
         panic!("{strict_coerce:#?}");
     };
-    assert_eq!(units[0].views[0].kind, CodeViewKind::NormalizedPcode, "{units:#?}");
+    assert_eq!(units[0].views[0].kind, CodeViewKind::RawPcode, "{units:#?}");
 }
 
 #[test]
@@ -902,8 +899,8 @@ fn abc_tag(flags: u32, name: &str, abc: &Abc) -> Tag {
 //
 // A compiler rebuild stamps `__go_to_definition_help` position markers into trait metadata.
 // Only the `pos` value (a line:column string) moves; the program is otherwise identical, so
-// the drift must fold into the non-semantic channel in default mode and stay visible under
-// `show_non_semantic` and --strict. Any other metadata difference stays fully semantic.
+// the drift must fold into the non-semantic channel in the semantic modes and stay visible
+// under `show_non_semantic` and raw p-code. Any other metadata difference stays fully semantic.
 
 /// Appends a `__go_to_definition_help` metadata pool entry to the ABC and attaches it to the
 /// class's `run` method trait. `attrs` must gain `trait_attr::METADATA` for the indices to
@@ -976,17 +973,17 @@ fn position_metadata_drift_folds_into_non_semantic() {
     let reverse_text = hunk_text(&reverse);
     assert!(reverse_text.contains("13:9") && reverse_text.contains("12:5"), "{reverse_text}");
 
-    let strict_report = diff_swfs(&old, &new, &DiffOptions { strict: true, ..scripts() }).unwrap();
+    let strict_report = diff_swfs(&old, &new, &DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() }).unwrap();
     assert_eq!(strict_report.summary.modified, 1, "{strict_report:#?}");
     let ScriptChange::Modified { units, .. } = &strict_report.scripts[0].change else {
         panic!("{strict_report:#?}");
     };
     assert!(matches!(units[0].verdict, lumen::diff::SemanticVerdict::Changed { metadata: true, body: false, signature: false }), "{strict_report:#?}");
 
-    // --semantic-strict keeps the fold: the program text is still equivalent.
-    let semantic_strict = diff_swfs(&old, &new, &DiffOptions { semantic_strict: true, ..scripts() }).unwrap();
-    assert!(!semantic_strict.has_differences(), "{semantic_strict:#?}");
-    assert_eq!(semantic_strict.summary.non_semantic_suppressed, 1, "{semantic_strict:#?}");
+    // The default semantic mode keeps the fold: the program text is still equivalent.
+    let default_fold = diff_swfs(&old, &new, &scripts()).unwrap();
+    assert!(!default_fold.has_differences(), "{default_fold:#?}");
+    assert_eq!(default_fold.summary.non_semantic_suppressed, 1, "{default_fold:#?}");
 
     // Mirror of the default verdict in both directions.
     let reverse_default = diff_swfs(&new, &old, &scripts()).unwrap();
@@ -1015,14 +1012,14 @@ fn non_position_metadata_differences_stay_semantic() {
         });
         abc_swf(0, "main", &abc)
     };
-    for opts in [scripts(), DiffOptions { show_non_semantic: true, ..scripts() }, DiffOptions { strict: true, ..scripts() }] {
+    for opts in [scripts(), DiffOptions { show_non_semantic: true, ..scripts() }, DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() }] {
         let report = diff_swfs(&old, &other_name, &opts).unwrap();
         assert_eq!(report.summary.modified, 1, "name change must stay semantic: {report:#?}");
     }
 
     // An extra non-pos key on the same name.
     let extra_key = position_movie("12:5", Some(("file", "Example.as")));
-    for opts in [scripts(), DiffOptions { show_non_semantic: true, ..scripts() }, DiffOptions { strict: true, ..scripts() }] {
+    for opts in [scripts(), DiffOptions { show_non_semantic: true, ..scripts() }, DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() }] {
         let report = diff_swfs(&old, &extra_key, &opts).unwrap();
         assert_eq!(report.summary.modified, 1, "non-pos key must stay semantic: {report:#?}");
     }
@@ -1113,7 +1110,7 @@ fn structure_position_metadata_drift_folds_into_non_semantic() {
     assert_eq!(metadata_field.old, forward_structure_new(&forward), "reverse old must be forward new");
     assert!(metadata_field.new.contains("7:1"), "reverse new must be forward old: {metadata_field:?}");
 
-    let strict_report = diff_swfs(&old, &new, &DiffOptions { strict: true, ..scripts() }).unwrap();
+    let strict_report = diff_swfs(&old, &new, &DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() }).unwrap();
     assert_eq!(strict_report.summary.modified, 1, "{strict_report:#?}");
     let ScriptChange::Modified { structure, .. } = &strict_report.scripts[0].change else {
         panic!("{strict_report:#?}");
@@ -1239,30 +1236,36 @@ fn activation_auto_slot_renumber_is_a_layout_difference() {
     assert_eq!(report.summary.modified, 1, "{report:#?}");
     assert_no_empty_hunks(&report);
     let text = hunk_text(&report);
-    // The moved automatic ids are visible as layout, and the instruction itself resolves
-    // through the activation object to the same declared member on both sides.
+    // Raw p-code reports the layout verbatim: the activation declarations reorder and the
+    // `getslot` operand moves with them (1 -> 2); no name resolution is applied.
     assert!(
-        text.lines().any(|l| l.starts_with("- ") && l.contains("activation") && l.contains("[slot 1]")),
-        "old side must show the declared slot id: {text}"
+        text.lines().any(|l| l.starts_with("- ") && l.contains("\"Alpha\"") && l.contains("declaration 0"))
+            && text.lines().any(|l| l.starts_with("+ ") && l.contains("\"Beta\"") && l.contains("declaration 0")),
+        "the activation declarations reorder: {text}"
     );
     assert!(
-        text.lines().any(|l| l.starts_with("+ ") && l.contains("activation") && l.contains("[slot 2]")),
-        "new side must show the declared slot id: {text}"
-    );
-    // Both getslot lines are identical, so the wider context is what brings them into the
-    // hunk; they must name Alpha rather than print the raw activation id.
-    let getslots: Vec<&str> = text.lines().filter(|l| l.contains("slot<")).collect();
-    assert!(!getslots.is_empty(), "the getslot must appear in context: {text}");
-    assert!(
-        getslots.iter().all(|l| l.contains("\"Alpha\"")),
-        "every getslot must resolve to Alpha: {text}"
-    );
-    assert!(
-        getslots.iter().all(|l| !l.contains("[slot 1]") && !l.contains("[slot 2]")),
-        "the getslot must not reprint the moved id: {text}"
+        text.lines().any(|l| l.starts_with("- ") && l.contains("getslot slot1"))
+            && text.lines().any(|l| l.starts_with("+ ") && l.contains("getslot slot2")),
+        "the operand moves with the declaration order: {text}"
     );
 
-    let strict_report = diff_swfs(&old, &new, &DiffOptions { semantic_strict: true, ..scripts() }).unwrap();
+    // The semantic mode still counts the layout change.
+    let semantic_report = diff_swfs(&old, &new, &scripts()).unwrap();
+    assert_eq!(semantic_report.summary.modified, 1, "{semantic_report:#?}");
+    assert_no_empty_hunks(&semantic_report);
+
+    // The `As` tier renders ActionScript only: no p-code view may appear in the report.
+    let as_opts = DiffOptions { script_mode: ScriptMode::As, ..scripts() };
+    let as_report = diff_swfs(&old, &new, &as_opts).unwrap();
+    assert_eq!(as_report.summary.modified, 1, "{as_report:#?}");
+    let ScriptChange::Modified { units, .. } = &as_report.scripts[0].change else {
+        panic!("{as_report:#?}");
+    };
+    assert!(
+        units[0].views.iter().all(|view| view.kind == CodeViewKind::As),
+        "the As tier must not fall back to p-code: {units:#?}"
+    );
+    let strict_report = diff_swfs(&old, &new, &scripts()).unwrap();
     assert_eq!(strict_report.summary.modified, 1, "{strict_report:#?}");
     assert_no_empty_hunks(&strict_report);
 }
@@ -1280,18 +1283,21 @@ fn activation_fixed_slot_operand_after_reorder_names_a_different_member() {
     };
     let old = abc_swf(0, "main", &make("Alpha", "Beta"));
     let new = abc_swf(0, "main", &make("Beta", "Alpha"));
-    let opts = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
+    let opts = DiffOptions { script_mode: ScriptMode::Pcode, context_lines: 12, ..scripts() };
     let report = diff_swfs(&old, &new, &opts).unwrap();
     assert_eq!(report.summary.modified, 1, "{report:#?}");
     assert_no_empty_hunks(&report);
     let text = hunk_text(&report);
+    // Raw p-code keeps the bare operand: `getslot 2` on both sides, while the activation
+    // declaration order moved — which is exactly the changed addressing fact.
     assert!(
-        text.lines().any(|l| l.starts_with("- ") && l.contains("slot<") && l.contains("\"Beta\"")),
-        "old getslot 2 addressed Beta: {text}"
+        text.lines().any(|l| l.contains("getslot slot2")),
+        "the fixed operand id is verbatim: {text}"
     );
     assert!(
-        text.lines().any(|l| l.starts_with("+ ") && l.contains("slot<") && l.contains("\"Alpha\"")),
-        "new getslot 2 addresses Alpha: {text}"
+        text.lines().any(|l| l.starts_with("- ") && l.contains("\"Beta\"") && l.contains("declaration 1"))
+            && text.lines().any(|l| l.starts_with("+ ") && l.contains("\"Alpha\"") && l.contains("declaration 1")),
+        "the member at the addressed slot moved: {text}"
     );
 }
 
@@ -1324,7 +1330,7 @@ fn explicit_activation_slot_is_reserved_before_automatic_ones() {
     };
     let old = abc_swf(0, "main", &make(true));
     let new = abc_swf(0, "main", &make(false));
-    for opts in [scripts(), DiffOptions { semantic_strict: true, ..scripts() }] {
+    for opts in [scripts(), scripts()] {
         let report = diff_swfs(&old, &new, &opts).unwrap();
         assert!(!report.has_differences(), "{report:#?}");
         assert_no_empty_hunks(&report);
@@ -1347,7 +1353,7 @@ fn class_static_auto_slot_renumber_is_a_layout_difference() {
     };
     let old = abc_swf(0, "main", &make("Alpha", "Beta", 1));
     let new = abc_swf(0, "main", &make("Beta", "Alpha", 2));
-    for opts in [scripts(), DiffOptions { semantic_strict: true, ..scripts() }] {
+    for opts in [scripts(), scripts()] {
         let report = diff_swfs(&old, &new, &opts).unwrap();
         assert!(report.has_differences(), "{report:#?}");
         // The class-static trait declarations carry their moved automatic ids.
@@ -1383,7 +1389,7 @@ fn script_auto_slots_resolve_through_the_global_scope_chain() {
     // class=1, Beta=2, Alpha=3 (new), so Alpha moves 2 -> 3.
     let old = abc_swf(0, "main", &make("Alpha", "Beta", 2));
     let new = abc_swf(0, "main", &make("Beta", "Alpha", 3));
-    for opts in [scripts(), DiffOptions { semantic_strict: true, ..scripts() }] {
+    for opts in [scripts(), scripts()] {
         let report = diff_swfs(&old, &new, &opts).unwrap();
         assert!(report.has_differences(), "{report:#?}");
         let (old_decl, new_decl) = structure_field(&report, "Alpha").expect("Alpha declaration layout");
@@ -1392,15 +1398,16 @@ fn script_auto_slots_resolve_through_the_global_scope_chain() {
         assert_no_empty_hunks(&report);
     }
 
-    // The script body still resolves `getglobalscope` + `getscopeobject 0` to the pushed
-    // global scope: the instruction names the same declared member on both sides.
+    // Raw p-code reports the moved operand verbatim: the id shifted 2 -> 3 with the
+    // declaration order, which is the layout fact this test pins.
     let pcode = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
     let report = diff_swfs(&old, &new, &pcode).unwrap();
     let text = hunk_text(&report);
     if !text.is_empty() {
         assert!(
-            text.lines().any(|l| l.contains("\"Alpha\"")),
-            "the global-scope getslot must resolve through the chain: {text}"
+            text.lines().any(|l| l.starts_with("- ") && l.contains("getslot slot2"))
+                && text.lines().any(|l| l.starts_with("+ ") && l.contains("getslot slot3")),
+            "the raw operand move must be visible: {text}"
         );
     }
 }
@@ -1432,19 +1439,19 @@ fn activation_function_binding_swap_is_reported() {
     // (`left` is method#0, `right` is method#1), so the swap reads directly as ping/pong
     // exchanging targets.
     assert!(
-        text.lines().any(|l| l.starts_with("- ") && l.contains("\"ping\"") && l.contains("[target method#0]")),
+        text.lines().any(|l| l.starts_with("- ") && l.contains("\"ping\"") && l.contains("[target m4]")),
         "old ping must bind left (method#0): {text}"
     );
     assert!(
-        text.lines().any(|l| l.starts_with("+ ") && l.contains("\"ping\"") && l.contains("[target method#1]")),
+        text.lines().any(|l| l.starts_with("+ ") && l.contains("\"ping\"") && l.contains("[target m5]")),
         "new ping must bind right (method#1): {text}"
     );
     assert!(
-        text.lines().any(|l| l.starts_with("- ") && l.contains("\"pong\"") && l.contains("[target method#1]")),
+        text.lines().any(|l| l.starts_with("- ") && l.contains("\"pong\"") && l.contains("[target m5]")),
         "old pong must bind right (method#1): {text}"
     );
     assert!(
-        text.lines().any(|l| l.starts_with("+ ") && l.contains("\"pong\"") && l.contains("[target method#0]")),
+        text.lines().any(|l| l.starts_with("+ ") && l.contains("\"pong\"") && l.contains("[target m4]")),
         "new pong must bind left (method#0): {text}"
     );
 }
@@ -1516,7 +1523,7 @@ fn same_signature_callstatic_switch_is_reported() {
     let new = make(false);
     for opts in [
         DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() },
-        DiffOptions { semantic_strict: true, ..scripts() },
+        scripts(),
     ] {
         let report = diff_swfs(&old, &new, &opts).unwrap();
         assert_eq!(report.summary.modified, 1, "{report:#?}");
@@ -1551,8 +1558,8 @@ fn constant_pool_reordering_is_clean_and_changed_views_never_emit_empty_hunks() 
     let reordered = abc_swf(0, "main", &make("beta", "alpha", "beta"));
     for opts in [
         scripts(),
-        DiffOptions { semantic_strict: true, ..scripts() },
-        DiffOptions { strict: true, ..scripts() },
+        scripts(),
+        DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() },
         DiffOptions { show_non_semantic: true, ..scripts() },
     ] {
         let report = diff_swfs(&old, &reordered, &opts).unwrap();
@@ -1565,8 +1572,8 @@ fn constant_pool_reordering_is_clean_and_changed_views_never_emit_empty_hunks() 
     let changed = abc_swf(0, "main", &make("beta", "gamma", "gamma"));
     for opts in [
         scripts(),
-        DiffOptions { semantic_strict: true, ..scripts() },
-        DiffOptions { strict: true, ..scripts() },
+        scripts(),
+        DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() },
     ] {
         let report = diff_swfs(&old, &changed, &opts).unwrap();
         assert!(report.has_differences(), "{report:#?}");
@@ -1799,7 +1806,7 @@ fn implicit_receiver_is_non_semantic_and_symmetric() {
     let implicit = receiver_abc(true);
     let explicit = receiver_abc(false);
     // Default mode and `show_non_semantic` prune the AST-equivalent receiver; --semantic-strict
-    // and --strict keep the body difference verbatim by design.
+    // and raw p-code keep the body difference verbatim by design.
     let report = diff_swfs(&implicit, &explicit, &scripts()).unwrap();
     assert!(!report.has_differences(), "{report:#?}");
     assert!(report.summary.non_semantic_suppressed >= 1, "{report:#?}");
@@ -1816,11 +1823,9 @@ fn implicit_receiver_is_non_semantic_and_symmetric() {
     });
     assert!(casual, "{shown:#?}");
 
-    // --strict and --semantic-strict keep the body difference verbatim.
-    for opts in [
-        DiffOptions { strict: true, ..scripts() },
-        DiffOptions { semantic_strict: true, ..scripts() },
-    ] {
+    // Raw p-code keeps the body difference verbatim.
+    let opts = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
+    {
         let reported = diff_swfs(&implicit, &explicit, &opts).unwrap();
         assert!(reported.has_differences(), "{reported:#?}");
         assert!(changed_body(&reported), "{reported:#?}");
@@ -1844,7 +1849,7 @@ fn instance_auto_slot_renumber_is_folded_layout_noise() {
     let old = abc_swf(0, "main", &make("Alpha", "Beta"));
     let new = abc_swf(0, "main", &make("Beta", "Alpha"));
 
-    for opts in [scripts(), DiffOptions { semantic_strict: true, ..scripts() }] {
+    for opts in [scripts(), scripts()] {
         let report = diff_swfs(&old, &new, &opts).unwrap();
         assert!(!report.has_differences(), "{report:#?}");
         assert!(report.summary.non_semantic_suppressed >= 1, "{report:#?}");
@@ -1871,8 +1876,8 @@ fn instance_auto_slot_renumber_is_folded_layout_noise() {
     assert_eq!(labelled.len(), 2, "{shown:#?}");
     assert!(labelled.iter().any(|field| field.contains("Alpha")), "{labelled:?}");
 
-    // --strict reports the ids verbatim and never adds the non-semantic suffix.
-    let strict = diff_swfs(&old, &new, &DiffOptions { strict: true, ..scripts() }).unwrap();
+    // Raw p-code reports the ids verbatim and never adds the non-semantic suffix.
+    let strict = diff_swfs(&old, &new, &DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() }).unwrap();
     assert!(strict.has_differences(), "{strict:#?}");
     let fields: Vec<_> = strict
         .scripts
@@ -2027,11 +2032,9 @@ fn standalone_update_statement_is_folded_as_non_semantic() {
     });
     assert!(non_semantic, "{shown:#?}");
 
-    // The verbatim modes keep the spelling difference.
-    for opts in [
-        DiffOptions { strict: true, ..scripts() },
-        DiffOptions { semantic_strict: true, ..scripts() },
-    ] {
+    // The verbatim mode keeps the spelling difference.
+    let opts = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
+    {
         let reported = diff_swfs(&old, &new, &opts).unwrap();
         assert!(reported.has_differences(), "{reported:#?}");
         assert!(changed_body(&reported), "{reported:#?}");
@@ -2056,7 +2059,7 @@ fn exact_numeric_default_is_folded_as_non_semantic() {
         "{shown:#?}"
     );
 
-    let strict = diff_swfs(&as_double, &as_int, &DiffOptions { strict: true, ..scripts() }).unwrap();
+    let strict = diff_swfs(&as_double, &as_int, &DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() }).unwrap();
     assert!(strict.has_differences(), "{strict:#?}");
     let fields = structure_field_names(&strict);
     assert!(fields.iter().any(|field| field.contains("ballId")), "{fields:?}");
@@ -2068,8 +2071,9 @@ fn verdict_only_reports_keep_counts_and_drop_hunks() {
     let old = abc_swf(0, "main", &single_class_abc("Example", 2, &[0xd1, 0xd2, 0xa0, 0x48], 0, 2, vec![], |_| {}));
     let new = abc_swf(0, "main", &single_class_abc("Example", 2, &[0xd1, 0xd2, 0xc5, 0x48], 0, 2, vec![], |_| {}));
 
-    // `semantic_strict` makes add vs add_i a real body change.
-    let with_hunks = DiffOptions { semantic_strict: true, ..scripts() };
+    // add vs add_i folds in the semantic modes, so the body difference is exercised in
+    // p-code mode, where it is a real change with rendered hunks.
+    let with_hunks = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
     let full = diff_swfs(&old, &new, &with_hunks).unwrap();
     assert!(full.has_differences(), "{full:#?}");
     assert!(full.include_hunks);
@@ -2250,4 +2254,72 @@ fn single_register_reassignment_is_never_folded_into_context() {
         2,
         "the single real substitution must be the only edit: {shown:#?}"
     );
+}
+
+// -- Three-tier mode coverage: auto fallback / as no-fallback / pcode verbatim ---------------
+
+/// A body whose jump lands inside the following `pushbyte` damages the CFG: the graph passes
+/// give up on the AST, which is the auto tier's fallback trigger.
+fn mid_instruction_jump_abc(target: i32) -> Swf {
+    let mut code = vec![0x11];
+    code.push((target & 0xff) as u8);
+    code.extend([((target >> 8) & 0xff) as u8, ((target >> 16) & 0xff) as u8]);
+    // 4: pushbyte 1 (two bytes); 6: returnvoid. Target 5 is inside the pushbyte.
+    code.extend([0x24, 0x01, 0x47]);
+    abc_swf(0, "main", &single_class_abc("Example", 0, &code, 0, 2, vec![], |_| {}))
+}
+
+#[test]
+fn degraded_body_falls_back_in_auto_and_stays_as_only_in_as_tier() {
+    let old = mid_instruction_jump_abc(0);
+    let new = mid_instruction_jump_abc(1);
+    fn changed_unit(report: &DiffReport) -> &Vec<lumen::diff::UnitDiff> {
+        let ScriptChange::Modified { units, .. } = &report.scripts[0].change else {
+            panic!("expected one modified script: {report:#?}");
+        };
+        units
+    }
+
+    // Auto: the damaged body decompiles degraded, so the view is p-code with a fallback
+    // reason, and the run records it.
+    let auto = diff_swfs(&old, &new, &scripts()).unwrap();
+    let units = changed_unit(&auto);
+    assert!(
+        units[0]
+            .views
+            .iter()
+            .any(|view| matches!(view.kind, CodeViewKind::NormalizedPcode | CodeViewKind::RawPcode)),
+        "auto must fall back to a p-code view: {units:#?}"
+    );
+    assert!(
+        units[0].views.iter().any(|view| view.fallback.is_some()),
+        "the fallback reason must be recorded: {units:#?}"
+    );
+    assert!(auto.summary.fallback_to_pcode >= 1, "{auto:#?}");
+
+    // As: no p-code view at all — the degraded method renders the unavailability placeholder.
+    let as_opts = DiffOptions { script_mode: ScriptMode::As, ..scripts() };
+    let as_report = diff_swfs(&old, &new, &as_opts).unwrap();
+    let units = changed_unit(&as_report);
+    assert_eq!(as_report.summary.fallback_to_pcode, 0, "{as_report:#?}");
+    for unit in units {
+        for view in &unit.views {
+            assert_eq!(view.kind, CodeViewKind::As, "the As tier never renders p-code: {units:#?}");
+            assert!(view.fallback.is_none(), "{units:#?}");
+        }
+    }
+    // The degraded method is still reported as a change; the placeholder is what renders.
+    assert!(as_report.has_differences(), "{as_report:#?}");
+
+    // Pcode: raw p-code verbatim, the report phase flips, and no decompilation warning is
+    // needed to get there.
+    let pcode_opts = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
+    let pcode_report = diff_swfs(&old, &new, &pcode_opts).unwrap();
+    assert_eq!(pcode_report.mode, lumen::diff::ReportMode::Pcode, "{pcode_report:#?}");
+    let units = changed_unit(&pcode_report);
+    assert!(
+        units[0].views.iter().all(|view| view.kind == CodeViewKind::RawPcode),
+        "the pcode tier renders only raw p-code: {units:#?}"
+    );
+    assert!(pcode_report.summary.fallback_to_pcode == 0, "{pcode_report:#?}");
 }

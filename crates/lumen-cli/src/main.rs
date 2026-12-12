@@ -35,14 +35,15 @@ With a Flex SDK (FLEX_HOME, or +flexlib=<sdk>/frameworks) the SDK's flex-config.
     /// Compare the headers, assets, and scripts of two SWFs
     #[command(after_help = "Examples:
   lumen-swf-cli diff old.swf new.swf
-  lumen-swf-cli diff old.swf new.swf --kinds scripts --pcode
+  lumen-swf-cli diff old.swf new.swf --kinds scripts --mode pcode
   lumen-swf-cli diff old.swf new.swf --format stat --summary-limit 10
   lumen-swf-cli diff old.swf new.swf --format json-stat --out report.json
 
-The default mode decompiles changed scripts to ActionScript when both bodies are healthy and
-falls back to normalized p-code otherwise; --pcode compares raw p-code verbatim instead.
---format json is complete; json-stat drops line hunks and keeps counts, verdicts, and the
-semantic summary.")]
+Scripts compare in one of three modes (--mode). auto (the default) decompiles changed scripts
+to ActionScript when both bodies are healthy and falls back to normalized p-code otherwise;
+as renders ActionScript only and never falls back; pcode compares raw p-code verbatim and
+skips decompilation. --format json is complete; json-stat drops line hunks and keeps counts,
+verdicts, and the semantic summary.")]
     Diff(DiffArgs),
     /// Print the header and any parse warnings
     #[command(after_help = "Examples:
@@ -897,9 +898,10 @@ struct DiffArgs {
     /// Minimum rename similarity in percent (0 disables rename pairing)
     #[arg(long, default_value_t = 75.0)]
     rename_threshold: f64,
-    /// Compare raw p-code verbatim instead of semantic ActionScript (skips decompilation)
-    #[arg(long)]
-    pcode: bool,
+    /// Script comparison mode: auto (semantic, with p-code fallback), as (semantic,
+    /// ActionScript only), or pcode (raw p-code verbatim, skips decompilation)
+    #[arg(long, value_enum, default_value_t = ScriptModeChoice::Auto)]
+    mode: ScriptModeChoice,
     /// Context lines around each changed hunk
     #[arg(short = 'U', long, default_value_t = 3)]
     context: usize,
@@ -933,6 +935,24 @@ enum ColorChoice {
     Auto,
     Always,
     Never,
+}
+
+/// The script comparison tier, one-to-one with [`lumen::diff::ScriptMode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ScriptModeChoice {
+    Auto,
+    As,
+    Pcode,
+}
+
+impl ScriptModeChoice {
+    fn into_mode(self) -> ScriptMode {
+        match self {
+            Self::Auto => ScriptMode::Auto,
+            Self::As => ScriptMode::As,
+            Self::Pcode => ScriptMode::Pcode,
+        }
+    }
 }
 
 impl std::fmt::Display for ColorChoice {
@@ -977,11 +997,9 @@ fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
     }
     let opts = DiffOptions {
         kinds: args.kinds.iter().map(|k| DiffKind::parse(k).ok_or_else(|| anyhow!("unknown diff kind '{k}'; valid kinds are {}", DiffKind::canonical_names().join(", ")))).collect::<Result<_>>()?,
-        // Two modes only: semantic ActionScript (default) and raw p-code verbatim.
-        script_mode: if args.pcode { ScriptMode::Pcode } else { ScriptMode::Auto },
+        // One three-tier mode: auto/as are semantic with AST gating, pcode is raw verbatim.
+        script_mode: args.mode.into_mode(),
         deobfuscate,
-        strict: args.pcode,
-        semantic_strict: args.pcode,
         show_non_semantic: false,
         rename_threshold_bps: (args.rename_threshold * 100.0).round() as u16,
         filter: args.filter,

@@ -285,7 +285,7 @@ fn register_renumbering_exit_codes_agree_in_stat_and_unified() {
     for (flags, exit, summary) in [
         (&[][..], 0, "0 modified, 0 renamed, 1 non-semantic suppressed"),
         (
-            &["--pcode"][..],
+            &["--mode", "pcode"][..],
             1,
             "1 modified, 0 renamed, 0 non-semantic suppressed",
         ),
@@ -411,14 +411,14 @@ fn pcode_flag_exits_1_and_emits_raw_pcode() {
     let default_stat = String::from_utf8(default_run.stdout).unwrap();
     assert!(default_stat.contains("0 modified"), "{default_stat}");
 
-    let pcode_run = diff(root, &["old.swf", "new.swf", "--pcode", "--exit-code"]);
+    let pcode_run = diff(root, &["old.swf", "new.swf", "--mode", "pcode", "--exit-code"]);
     assert_eq!(pcode_run.status.code(), Some(1), "{pcode_run:?}");
     let unified = String::from_utf8(pcode_run.stdout).unwrap();
     assert!(unified.contains("raw p-code"), "{unified}");
     assert!(unified.contains("-ofs0002 add") && unified.contains("+ofs0002 add_i"), "{unified}");
 
     // The machine-readable mode reports which phase produced the verdict.
-    let json = diff(root, &["old.swf", "new.swf", "--pcode", "--format", "json"]);
+    let json = diff(root, &["old.swf", "new.swf", "--mode", "pcode", "--format", "json"]);
     let value: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
     assert_eq!(value["mode"], "pcode", "{value}");
 }
@@ -542,8 +542,8 @@ fn summary_groups_limit_and_help_list_all_kinds() {
     register_movie(&root.join("old.swf"), 1);
     register_movie(&root.join("new.swf"), 2);
 
-    // --pcode makes the renumbered method a real change; the semantic summary groups it.
-    let unified = diff(root, &["old.swf", "new.swf", "--pcode"]);
+    // --mode pcode makes the renumbered method a real change; the semantic summary groups it.
+    let unified = diff(root, &["old.swf", "new.swf", "--mode", "pcode"]);
     assert_eq!(unified.status.code(), Some(0), "{unified:?}");
     let text = String::from_utf8(unified.stdout.clone()).unwrap();
     assert!(text.starts_with("# Summary:"), "{text}");
@@ -563,16 +563,16 @@ fn summary_groups_limit_and_help_list_all_kinds() {
         "{text}"
     );
     // The unified format starts with the same header block the stat format emits.
-    let stat = diff(root, &["old.swf", "new.swf", "--pcode", "--format", "stat"]);
+    let stat = diff(root, &["old.swf", "new.swf", "--mode", "pcode", "--format", "stat"]);
     let stat_text = String::from_utf8(stat.stdout).unwrap();
     assert_eq!(text.lines().next(), stat_text.lines().next());
 
     // A limit of 1 truncates entries to one line; with a single entry nothing is hidden.
-    let capped = diff(root, &["old.swf", "new.swf", "--pcode", "--summary-limit", "1", "--format", "stat"]);
+    let capped = diff(root, &["old.swf", "new.swf", "--mode", "pcode", "--summary-limit", "1", "--format", "stat"]);
     assert_eq!(capped.status.code(), Some(0), "{capped:?}");
 
     // A limit of 0 shows every entry without truncation.
-    let all = diff(root, &["old.swf", "new.swf", "--pcode", "--summary-limit", "0", "--format", "stat"]);
+    let all = diff(root, &["old.swf", "new.swf", "--mode", "pcode", "--summary-limit", "0", "--format", "stat"]);
     assert_eq!(all.status.code(), Some(0), "{all:?}");
     let all_text = String::from_utf8(all.stdout).unwrap();
     assert_eq!(all_text.lines().count(), stat_text.lines().count(), "--summary-limit 0 must not truncate");
@@ -598,7 +598,7 @@ fn summary_groups_limit_and_help_list_all_kinds() {
         help_text.contains("falls back to normalized p-code"),
         "help must explain the default semantic mode: {help_text}"
     );
-    assert!(help_text.contains("--pcode"), "help must list --pcode: {help_text}");
+    assert!(help_text.contains("--mode"), "help must list --mode: {help_text}");
     assert!(help_text.contains("json-stat"), "help must list json-stat: {help_text}");
 
     // An unknown kind still exits 2 with an error naming the value.
@@ -618,7 +618,7 @@ fn color_flag_controls_ansi_escapes_and_auto_keeps_piped_output_plain() {
     register_movie(&root.join("new.swf"), 2);
 
     // `always` colorizes the section header, the summary line, and the diff lines.
-    let always = diff(root, &["old.swf", "new.swf", "--pcode", "--color", "always"]);
+    let always = diff(root, &["old.swf", "new.swf", "--mode", "pcode", "--color", "always"]);
     assert_eq!(always.status.code(), Some(0), "{always:?}");
     let text = String::from_utf8(always.stdout).unwrap();
     assert!(text.contains("\u{1b}[1m# Summary:"), "{text:?}");
@@ -626,13 +626,13 @@ fn color_flag_controls_ansi_escapes_and_auto_keeps_piped_output_plain() {
     assert!(text.contains("\u{1b}[32m+"), "{text:?}");
 
     // `never` emits none, and neither does `auto` on a pipe or when writing to `--out`.
-    let never = diff(root, &["old.swf", "new.swf", "--pcode", "--color", "never"]);
+    let never = diff(root, &["old.swf", "new.swf", "--mode", "pcode", "--color", "never"]);
     assert_eq!(never.status.code(), Some(0), "{never:?}");
     let never_text = String::from_utf8(never.stdout).unwrap();
     assert!(!never_text.contains('\u{1b}'), "{never_text:?}");
-    let piped = diff(root, &["old.swf", "new.swf", "--pcode"]);
+    let piped = diff(root, &["old.swf", "new.swf", "--mode", "pcode"]);
     assert!(!String::from_utf8(piped.stdout).unwrap().contains('\u{1b}'), "a pipe is not a terminal");
-    let redirected = diff(root, &["old.swf", "new.swf", "--pcode", "--out", "report.txt"]);
+    let redirected = diff(root, &["old.swf", "new.swf", "--mode", "pcode", "--out", "report.txt"]);
     assert_eq!(redirected.status.code(), Some(0), "{redirected:?}");
     let written = std::fs::read_to_string(root.join("report.txt")).unwrap();
     assert!(!written.contains('\u{1b}'), "{written:?}");
@@ -763,12 +763,12 @@ fn compiler_position_metadata_drift_is_non_semantic_not_metadata_only() {
     assert!(text.contains("0 added, 0 removed, 0 modified"), "{text}");
     assert!(text.contains("1 non-semantic suppressed"), "{text}");
 
-    // --pcode: the position metadata is compared verbatim and reported, exit 1.
-    let pcode = diff(root, &["old.swf", "new.swf", "--exit-code", "--pcode"]);
+    // --mode pcode: the position metadata is compared verbatim and reported, exit 1.
+    let pcode = diff(root, &["old.swf", "new.swf", "--exit-code", "--mode", "pcode"]);
     assert_eq!(pcode.status.code(), Some(1), "{pcode:?}");
     let text = String::from_utf8(pcode.stdout).unwrap();
     assert!(text.contains("metadata changed"), "{text}");
-    let pcode_stat = diff(root, &["old.swf", "new.swf", "--pcode", "--format", "stat"]);
+    let pcode_stat = diff(root, &["old.swf", "new.swf", "--mode", "pcode", "--format", "stat"]);
     let text = String::from_utf8(pcode_stat.stdout).unwrap();
     assert!(text.contains("1 modified") && text.contains("0 non-semantic suppressed"), "{text}");
 
@@ -1040,4 +1040,46 @@ fn json_format_is_a_versioned_envelope_and_mirrors() {
     let serialized = lean.to_string();
     assert!(!serialized.contains("\"hunks\""), "{serialized}");
     assert!(!serialized.contains("\"views\""), "{serialized}");
+}
+
+#[test]
+fn mode_tier_selects_the_view_and_the_report_phase() {
+    let root = TempDir::new("cli-diff-mode-tiers");
+    let root = root.path();
+    movie(&root.join("old.swf"), "old");
+    movie(&root.join("new.swf"), "new");
+
+    // auto (default): semantic mode, ActionScript view.
+    let auto = diff(root, &["old.swf", "new.swf", "--format", "json", "--exit-code"]);
+    assert_eq!(auto.status.code(), Some(1), "{auto:?}");
+    let value: serde_json::Value = serde_json::from_slice(&auto.stdout).unwrap();
+    assert_eq!(value["mode"], "semantic", "{value}");
+
+    // as: also semantic, but the flag parses and the verdict flow is the same here.
+    let as_run = diff(root, &["old.swf", "new.swf", "--mode", "as", "--format", "json", "--exit-code"]);
+    assert_eq!(as_run.status.code(), Some(1), "{as_run:?}");
+    let value: serde_json::Value = serde_json::from_slice(&as_run.stdout).unwrap();
+    assert_eq!(value["mode"], "semantic", "{value}");
+    let units = &value["scripts"][0]["change"]["units"];
+    assert!(units.as_array().unwrap().iter().all(|u| u["views"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|v| v["kind"] == "as")), "{value}");
+
+    // pcode: verbatim, the phase flips and the views are raw p-code.
+    let pcode = diff(root, &["old.swf", "new.swf", "--mode", "pcode", "--format", "json", "--exit-code"]);
+    assert_eq!(pcode.status.code(), Some(1), "{pcode:?}");
+    let value: serde_json::Value = serde_json::from_slice(&pcode.stdout).unwrap();
+    assert_eq!(value["mode"], "pcode", "{value}");
+    let units = &value["scripts"][0]["change"]["units"];
+    assert!(units.as_array().unwrap().iter().all(|u| u["views"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|v| v["kind"] == "raw-pcode")), "{value}");
+
+    // An unknown tier is a usage error, not a silent fallback.
+    let bad = diff(root, &["old.swf", "new.swf", "--mode", "nonsense"]);
+    assert_eq!(bad.status.code(), Some(2), "{bad:?}");
 }
