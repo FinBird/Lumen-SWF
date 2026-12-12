@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -13,7 +13,7 @@ use crate::Swf;
 
 use super::ast::{self, AstBody};
 use super::index::scripts::{
-    self as script_index, AlignedAs3, As2Entry, As3PairIndex, MethodEntry, PackEntry, PackKey, UnitKey,
+    self as script_index, AlignedAs3, As2Entry, As3PairIndex, MethodEntry, MethodGraph, PackEntry, PackKey, UnitKey,
 };
 use super::index::{IdMap, Side};
 use super::line_diff::{diff_lines, diff_lines_by_key};
@@ -82,6 +82,8 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
 
     let mut old_requests: BTreeMap<PackKey, BTreeSet<UnitKey>> = BTreeMap::new();
     let mut new_requests: BTreeMap<PackKey, BTreeSet<UnitKey>> = BTreeMap::new();
+    let mut old_graphs: BTreeMap<(PackKey, UnitKey), Arc<MethodGraph>> = BTreeMap::new();
+    let mut new_graphs: BTreeMap<(PackKey, UnitKey), Arc<MethodGraph>> = BTreeMap::new();
     let mut non_semantic_count = 0;
     let mut scratch = BodyBuffers::default();
     let prepare = |buffers: &mut BodyBuffers, pair: &AlignedAs3| {
@@ -107,9 +109,15 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
         for unit in &plan.units {
             if let Some(ak) = a.filter(|key| index.old_packs[*key].units.contains_key(&unit.key)) {
                 old_requests.entry(ak.clone()).or_default().insert(unit.key.clone());
+                if let Some(graphs) = &unit.graphs {
+                    old_graphs.insert((ak.clone(), unit.key.clone()), Arc::clone(&graphs.old));
+                }
             }
             if let Some(bk) = b.filter(|key| index.new_packs[*key].units.contains_key(&unit.key)) {
                 new_requests.entry(bk.clone()).or_default().insert(unit.key.clone());
+                if let Some(graphs) = &unit.graphs {
+                    new_graphs.insert((bk.clone(), unit.key.clone()), Arc::clone(&graphs.new));
+                }
             }
         }
     }
@@ -117,8 +125,8 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
 
     let (mut old_code, mut new_code) = join(
         parallel,
-        || as3_code(&index, &index.old_packs, &old_requests, opts, parallel),
-        || as3_code(&index, &index.new_packs, &new_requests, opts, parallel),
+        || as3_code(&index, &index.old_packs, &old_requests, &old_graphs, opts, parallel),
+        || as3_code(&index, &index.new_packs, &new_requests, &new_graphs, opts, parallel),
     );
     let (mut old_ast, mut new_ast) = join(
         parallel,
@@ -153,7 +161,7 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
         };
         let (old_key, new_key) = pair.keys();
         let mut units = Vec::new();
-        for PlannedUnit { key: uk, body } in plan.units {
+        for PlannedUnit { key: uk, body, graphs: _ } in plan.units {
             let a = a_pack
                 .zip(old_key)
                 .and_then(|(pack, pk)| take_unit(pack, pk, &uk, &mut old_code, &mut old_ast.bodies));
@@ -270,6 +278,16 @@ struct BodyChange {
 struct PlannedUnit {
     key: UnitKey,
     body: BodyChange,
+    /// The method graphs `compare_bodies` already decoded for a paired unit, shared with the
+    /// rendering stage so changed bodies are never decoded twice. `None` keeps changed units
+    /// with no paired body (added/removed ones) on their single `as3_pcode_both` decode, and
+    /// lets suppressed units drop their graphs as soon as the plan moves on.
+    graphs: Option<SideGraphs>,
+}
+
+struct SideGraphs {
+    old: Arc<MethodGraph>,
+    new: Arc<MethodGraph>,
 }
 
 struct UnitPlan {
@@ -288,6 +306,7 @@ fn compare_bodies(index: &As3PairIndex<'_>, old: Option<&PackEntry>, new: Option
         let a = old.and_then(|p| p.units.get(key));
         let b = new.and_then(|p| p.units.get(key));
         let mut body = BodyChange::default();
+        let mut graphs: Option<SideGraphs> = None;
         if let Some((a, b)) = a.zip(b) {
             body.metadata_drift =
                 !pcode && a.metadata != b.metadata && a.drift_key == b.drift_key;
@@ -296,8 +315,8 @@ fn compare_bodies(index: &As3PairIndex<'_>, old: Option<&PackEntry>, new: Option
                 || a.has_body != b.has_body;
             if a.has_body && b.has_body {
                 let ((old_abc, old_pools), (new_abc, new_pools)) = sides.expect("paired packs");
-                let old_graph = script_index::method_graph(old_abc, old_pools, a.index);
-                let new_graph = script_index::method_graph(new_abc, new_pools, b.index);
+                let old_graph = Arc::new(script_index::method_graph(old_abc, old_pools, a.index));
+                let new_graph = Arc::new(script_index::method_graph(new_abc, new_pools, b.index));
                 let mut changed = |strict| {
                     buffers.old.clear();
                     buffers.new.clear();
@@ -309,13 +328,14 @@ fn compare_bodies(index: &As3PairIndex<'_>, old: Option<&PackEntry>, new: Option
                 if body.raw && !pcode && !opts.show_non_semantic {
                     body.normalized = Some(changed(false));
                 }
+                graphs = Some(SideGraphs { old: old_graph, new: new_graph });
             }
             if !declaration_changed && (!body.raw || body.normalized == Some(false)) && !body.metadata_drift {
                 plan.non_semantic += usize::from(body.raw);
                 continue;
             }
         }
-        plan.units.push(PlannedUnit { key: key.clone(), body });
+        plan.units.push(PlannedUnit { key: key.clone(), body, graphs });
     }
     plan
 }
@@ -367,6 +387,7 @@ fn as3_code(
     index: &As3PairIndex<'_>,
     packs: &BTreeMap<PackKey, PackEntry>,
     requests: &BTreeMap<PackKey, BTreeSet<UnitKey>>,
+    graphs: &BTreeMap<(PackKey, UnitKey), Arc<MethodGraph>>,
     opts: &DiffOptions,
     parallel: bool,
 ) -> PackCode {
@@ -382,8 +403,12 @@ fn as3_code(
             .iter()
             .map(|key| {
                 let unit = &pack.units[key];
-                let (raw, normalized) =
-                    script_index::as3_pcode_both(abc, pools, unit.index, need_raw, need_norm);
+                // Changed paired bodies arrive with the graph `compare_bodies` already
+                // decoded; only added/removed units still pay their own decode here.
+                let (raw, normalized) = match graphs.get(&(name.clone(), key.clone())) {
+                    Some(graph) => script_index::render_graph(abc, pools, graph, need_raw, need_norm),
+                    None => script_index::as3_pcode_both(abc, pools, unit.index, need_raw, need_norm),
+                };
                 (key.clone(), Code { raw, normalized })
             })
             .collect();
@@ -818,4 +843,172 @@ fn record(key: String, language: ScriptLanguage, change: ScriptChange, frame_eve
         ScriptChange::Renamed { .. } => report.summary.renamed += 1,
     }
     report.scripts.push(ScriptDiff { key, language, change, frame_event_shifts });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{diff_swfs, CodeViewKind, DiffKind, ScriptMode, Swf};
+    use crate::abc::{ns_kind, pool, Abc, Class, Instance, MethodBody, MethodInfo, Script, Trait, TraitData};
+    use crate::tags::code;
+    use crate::types::Rect;
+    use crate::{Compression, SaveOptions, Tag};
+    use crate::diff::{DiffLine, DiffOptions, ScriptChange, SemanticVerdict};
+
+    fn parsed(tags: Vec<Tag>) -> Swf {
+        let mut tags = tags;
+        tags.extend([Tag::new(code::SHOW_FRAME, vec![]), Tag::new(code::END, vec![])]);
+        let bytes = Swf::new(
+            10,
+            Rect { x_min: 0, x_max: 800, y_min: 0, y_max: 600 },
+            24.0,
+            1,
+            tags,
+        )
+        .save(&SaveOptions { compression: Compression::None, encrypt: false })
+        .unwrap();
+        Swf::parse(&bytes).unwrap()
+    }
+
+    fn method(abc: &mut Abc, bytes: &[u8]) -> usize {
+        let method = abc.methods.len();
+        abc.methods.push(MethodInfo {
+            param_types: vec![],
+            return_type: 0,
+            name: 0,
+            flags: 0,
+            optional: vec![],
+            param_names: vec![],
+        });
+        abc.body_of.push(Some(abc.bodies.len()));
+        abc.bodies.push(MethodBody {
+            method,
+            max_stack: 4,
+            max_regs: 4,
+            init_scope_depth: 0,
+            max_scope_depth: 2,
+            code: bytes.to_vec(),
+            exceptions: vec![],
+            traits: vec![],
+        });
+        method
+    }
+
+    /// One class exposing a single `run` method whose body is `run_code`; the remaining
+    /// initializers are bare `returnvoid`, so the paired diff isolates the `run` body change.
+    fn single_class_swf(run_code: &[u8]) -> Swf {
+        let mut abc = Abc::empty();
+        let package = pool::ns(&mut abc, ns_kind::PACKAGE, "demo");
+        let cls = pool::qname(&mut abc, package, "Example");
+        let run_name = pool::qname(&mut abc, package, "run");
+        let script_init = method(&mut abc, &[0x47]);
+        let cinit = method(&mut abc, &[0x47]);
+        let iinit = method(&mut abc, &[0x47]);
+        let run = method(&mut abc, run_code);
+        abc.instances.push(Instance {
+            name: cls,
+            super_name: 0,
+            flags: 0,
+            protected_ns: 0,
+            interfaces: vec![],
+            iinit,
+            traits: vec![],
+        });
+        abc.classes.push(Class {
+            cinit,
+            traits: vec![Trait {
+                name: run_name,
+                attrs: 0,
+                data: TraitData::Method { disp_id: 0, method: run },
+                metadata: vec![],
+            }],
+        });
+        abc.scripts.push(Script {
+            init: script_init,
+            traits: vec![Trait {
+                name: cls,
+                attrs: 0,
+                data: TraitData::Class { slot_id: 0, class: 0 },
+                metadata: vec![],
+            }],
+        });
+        let mut bytes = vec![0; 5];
+        bytes.extend(abc.to_bytes());
+        parsed(vec![Tag::new(code::DO_ABC2, bytes)])
+    }
+
+    fn script_opts(mode: ScriptMode) -> DiffOptions {
+        DiffOptions {
+            kinds: [DiffKind::Export(crate::export::Kind::Scripts)].into(),
+            script_mode: mode,
+            ..Default::default()
+        }
+    }
+
+    fn body_hunk_lines(report: &crate::diff::DiffReport) -> Vec<(u8, &str)> {
+        report
+            .scripts
+            .iter()
+            .flat_map(|s| match &s.change {
+                ScriptChange::Modified { units, .. } => units.iter().collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .flat_map(|u| u.views.iter())
+            .flat_map(|v| v.hunks.iter())
+            .flat_map(|h| h.lines.iter())
+            .map(|line| match line {
+                DiffLine::Context(t) => (0, t.as_str()),
+                DiffLine::Delete(t) => (1, t.as_str()),
+                DiffLine::Insert(t) => (2, t.as_str()),
+            })
+            .collect()
+    }
+
+    /// The graphs `compare_bodies` decodes must be the ones rendered into the p-code views:
+    /// the changed `run` body shows `pushbyte 7` removed and `pushbyte 8` inserted in raw
+    /// p-code (re-decoded by `as3_code` from the reused graph), and the unchanged
+    /// initializers stay quiet.
+    #[test]
+    fn changed_paired_bodies_render_from_the_graphs_compare_bodies_decoded() {
+        let old = single_class_swf(&[0x24, 7, 0x48]);
+        let new = single_class_swf(&[0x24, 8, 0x48]);
+
+        let report = diff_swfs(&old, &new, &script_opts(ScriptMode::Pcode)).unwrap();
+        assert_eq!(report.summary.modified, 1, "{report:#?}");
+        let lines = body_hunk_lines(&report);
+        assert!(
+            lines.iter().any(|(op, text)| *op == 1 && text.ends_with("pushbyte 7")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|(op, text)| *op == 2 && text.ends_with("pushbyte 8")),
+            "{lines:?}"
+        );
+        // No line from either side's graph leaks into the other unit or side.
+        assert!(
+            lines.iter().all(|(op, text)| *op == 0 || !text.contains("pushbyte 6") && !text.contains("pushbyte 9")),
+            "{lines:?}"
+        );
+
+        // The same reused graphs also feed the normalized rendering in the semantic mode.
+        let auto = diff_swfs(&old, &new, &script_opts(ScriptMode::Auto)).unwrap();
+        assert_eq!(auto.summary.modified, 1, "{auto:#?}");
+        let ScriptChange::Modified { units, .. } = &auto.scripts[0].change else {
+            panic!("{auto:#?}");
+        };
+        let names: Vec<_> = units.iter().map(|u| u.name.clone()).collect();
+        let unit = units.iter().find(|u| u.name == "static run").unwrap_or_else(|| panic!("run unit missing, names: {names:?}"));        assert!(matches!(unit.verdict, SemanticVerdict::Changed { body: true, .. }), "{unit:#?}");
+        let as_view = unit.views.iter().find(|v| v.kind == CodeViewKind::As).expect("as view");
+        let as_lines: Vec<(u8, &str)> = as_view
+            .hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .map(|line| match line {
+                DiffLine::Context(t) => (0, t.as_str()),
+                DiffLine::Delete(t) => (1, t.as_str()),
+                DiffLine::Insert(t) => (2, t.as_str()),
+            })
+            .collect();
+        assert!(as_lines.iter().any(|(op, _)| *op == 1), "{as_lines:?}");
+        assert!(as_lines.iter().any(|(op, _)| *op == 2), "{as_lines:?}");
+    }
 }

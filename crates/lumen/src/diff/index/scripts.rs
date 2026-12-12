@@ -11,12 +11,14 @@ use crate::Swf;
 
 use super::as3_format::*;
 use super::frame_scan::*;
+pub(in crate::diff) use super::as3_format::{
+    activation_traits, as3_pcode_both, encode_graph, method_graph, method_signature, MethodGraph,
+};
 pub(in crate::diff) use super::as2::{as2_index, As2Entry, As2Key};
-pub(in crate::diff) use super::as3_format::{as3_pcode_both, encode_graph, method_graph, method_signature};
 pub(in crate::diff) use super::frame_scan::{FrameClassEvents, FrameEvents, FrameRegistration, Registrations};
 pub(in crate::diff) use super::incomplete::record_incomplete_scripts;
 use crate::diff::align::{self, Pair, ScriptFingerprint};
-use crate::diff::pcode_norm::{as3_body_fingerprint, effective_slots, AbcFastPools, CanonEncoder};
+use crate::diff::pcode_norm::{as3_body_fingerprint, effective_slots, render_body, AbcFastPools, CanonEncoder, MethodIds};
 use crate::diff::util::matches_filter;
 use crate::diff::{DiffOptions, ScriptMode};
 
@@ -451,6 +453,36 @@ impl<'a> As3PairIndex<'a> {
     pub fn pools_of_pack(&self, pack: &PackEntry) -> &AbcFastPools {
         self.unique[pack.unique_idx].as_ref().expect("unique ABC present").pools()
     }
+}
+
+/// Renders both p-code spellings from an already-decoded [`MethodGraph`], sparing the
+/// second `decode_body` pass [`as3_pcode_both`] would spend. The rendering is identical to
+/// [`as3_pcode_both`]; only the decode is skipped.
+pub(in crate::diff) fn render_graph(
+    abc: &Abc,
+    pools: &AbcFastPools,
+    graph: &MethodGraph,
+    need_raw: bool,
+    need_norm: bool,
+) -> (Vec<String>, Vec<String>) {
+    let render = |strict| {
+        let names = if strict { &pools.raw_names } else { &pools.norm_names };
+        let mut ids = MethodIds::from_graph(graph.iter().map(|&(method, _)| method));
+        let mut lines = Vec::new();
+        for (i, (method, decoded)) in graph.iter().enumerate() {
+            if i != 0 {
+                lines.push(format!("referenced method {} {}", i - 1, method_signature(abc, names, *method, strict)));
+            }
+            lines.extend(activation_traits(abc, pools, *method, strict, &mut ids).into_iter().map(|(line, _)| line));
+            if let Some((body, disasm)) = abc.body(*method).zip(decoded.as_ref()) {
+                render_body(&mut lines, abc, pools, body, disasm, strict, &mut ids);
+            } else if abc.methods.get(*method).is_none() {
+                lines.push(format!("missing-method#{method}"));
+            }
+        }
+        lines
+    };
+    (if need_raw { render(true) } else { Vec::new() }, if need_norm { render(false) } else { Vec::new() })
 }
 
 fn stub_fingerprint(stub: &PackStub, unique: &[Option<UniqueAbcState>]) -> ScriptFingerprint {
