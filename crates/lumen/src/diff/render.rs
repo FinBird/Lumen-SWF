@@ -283,7 +283,7 @@ fn write_scripts(report: &DiffReport, out: &mut impl Write, mode: TextMode, opts
     let mut emitted = false;
     let mut per_unit_hint = false;
     for script in &report.scripts {
-        let block = render_script(script, mode)?;
+        let block = render_script(script, mode, opts)?;
         if block.bytes.is_empty() {
             continue;
         }
@@ -310,7 +310,7 @@ struct ScriptBlock {
     per_unit_hint: bool,
 }
 
-fn render_script(script: &ScriptDiff, mode: TextMode) -> io::Result<ScriptBlock> {
+fn render_script(script: &ScriptDiff, mode: TextMode, opts: &RenderOptions) -> io::Result<ScriptBlock> {
     let mut bytes = Vec::new();
     let language = match script.language {
         ScriptLanguage::As2 => "as2",
@@ -372,7 +372,7 @@ fn render_script(script: &ScriptDiff, mode: TextMode) -> io::Result<ScriptBlock>
             }
         }
         writeln!(bytes, ")")?;
-        if write_inspect_hint(script, unit, &mut bytes)? {
+        if write_inspect_hint(script, unit, &mut bytes, opts)? {
             per_unit_hint = true;
         }
         for view in &unit.views {
@@ -404,12 +404,18 @@ fn render_script(script: &ScriptDiff, mode: TextMode) -> io::Result<ScriptBlock>
 /// The per-unit inspect hint. An ordinary semantic unit gets none — the section footer already
 /// names one command — but a unit that actually fell back to p-code keeps its own line here,
 /// because that is the only unit whose change the rendered text cannot show.
-fn write_inspect_hint(script: &ScriptDiff, unit: &UnitDiff, out: &mut dyn Write) -> io::Result<bool> {
+fn write_inspect_hint(
+    script: &ScriptDiff,
+    unit: &UnitDiff,
+    out: &mut dyn Write,
+    opts: &RenderOptions,
+) -> io::Result<bool> {
     if script.language != ScriptLanguage::As3 || !unit.views.iter().any(|view| view.fallback.is_some()) {
         return Ok(false);
     }
     let Some(class) = unit_class(&script.key, &unit.name) else { return Ok(false) };
-    writeln!(out, "    # inspect: {}", inspect_command(DEFAULT_OLD_LABEL, class, &unit.name))?;
+    let old = opts.old_label.as_deref().unwrap_or(DEFAULT_OLD_LABEL);
+    writeln!(out, "    # inspect: {}", inspect_command(old, class, &unit.name))?;
     Ok(true)
 }
 
@@ -436,8 +442,28 @@ fn footer_tip(report: &DiffReport, opts: &RenderOptions) -> Option<String> {
     Some(tip)
 }
 
+/// One copy-pasteable `pcode` command. The class and method are always double-quoted (they can
+/// contain spaces), and a file argument that a shell would split or expand is single-quoted;
+/// a plain file name stays bare so the common case reads as before.
 fn inspect_command(file: &str, class: &str, method: &str) -> String {
-    format!("lumen-swf-cli pcode {} \"{}\" --method \"{}\"", plain(file), plain(class), plain(method))
+    format!(
+        "lumen-swf-cli pcode {} \"{}\" --method \"{}\"",
+        shell_file_arg(&plain(file)),
+        plain(class),
+        plain(method)
+    )
+}
+
+/// The file argument as a POSIX shell literal: bare when it is a plain name, otherwise
+/// single-quoted. A single quote inside cannot appear in a single-quoted string, so each one is
+/// closed, emitted as `\'`, and reopened (`'it'\''s.swf'`). Double quotes are safe inside the
+/// single quotes but are not themselves escaping-safe under every shell.
+fn shell_file_arg(file: &str) -> String {
+    let plain_name = file.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '/'));
+    if plain_name {
+        return file.to_owned();
+    }
+    format!("'{}'", file.replace('\'', "'\\''"))
 }
 
 /// The class that owns an AS3 unit: a trait label carries it in the diff key, while an
@@ -1048,8 +1074,8 @@ mod tests {
 
     use super::{footer_tip, readable_line, short_hash, shorten_blake3, trivial_initializer, StyledWriter};
     use crate::diff::{
-        DiffLine, DiffReport, FieldChange, RenderOptions, ReportMode, ScriptChange, ScriptDiff, ScriptLanguage, SemanticVerdict,
-        TextHunk, UnitDiff,
+        CodeViewDiff, CodeViewKind, DiffLine, DiffReport, FallbackReason, FieldChange, RenderOptions, ReportMode,
+        ScriptChange, ScriptDiff, ScriptLanguage, SemanticVerdict, TextHunk, UnitDiff,
     };
 
     fn script(structure: Vec<FieldChange>, units: Vec<UnitDiff>) -> ScriptDiff {
@@ -1194,6 +1220,73 @@ mod tests {
             ..DiffReport::default()
         };
         assert!(footer_tip(&empty, &RenderOptions::default()).is_none());
+    }
+
+    #[test]
+    fn the_per_unit_hint_uses_the_caller_labels_and_quotes_paths() {
+        // A unit that fell back to p-code is the only one that prints its own hint.
+        let mut unit = modified_unit("static run");
+        unit.views.push(CodeViewDiff {
+            kind: CodeViewKind::NormalizedPcode,
+            fallback: Some(FallbackReason::OldDegraded),
+            pcode_similarity_bps: None,
+            hunks: Vec::new(),
+        });
+        let report = DiffReport {
+            scripts: vec![script(Vec::new(), vec![unit])],
+            ..DiffReport::default()
+        };
+
+        let render = |opts: &RenderOptions| {
+            let mut text = Vec::new();
+            super::format_unified_with_options(&report, &mut text, opts).unwrap();
+            String::from_utf8(text).unwrap()
+        };
+        let plain = render(&RenderOptions::default());
+        assert!(
+            plain.contains("    # inspect: lumen-swf-cli pcode OLD.swf \"demo.Example\" --method \"static run\""),
+            "the placeholder label is the default: {plain}"
+        );
+
+        // A real path label replaces the placeholder, exactly as the footer tip already does.
+        let labeled = render(&RenderOptions {
+            old_label: Some("old.swf".into()),
+            ..Default::default()
+        });
+        assert!(
+            labeled.contains("    # inspect: lumen-swf-cli pcode old.swf \"demo.Example\" --method \"static run\""),
+            "the per-unit hint must read the caller label: {labeled}"
+        );
+        assert!(!labeled.contains("OLD.swf"), "no placeholder may survive a real label: {labeled}");
+        // A unit that printed its own hint suppresses the section footer: one command is enough.
+        assert!(!labeled.contains("# Tip:"), "the per-unit hint replaces the footer: {labeled}");
+    }
+
+    #[test]
+    fn inspect_commands_quote_paths_that_need_shell_quoting() {
+        // A plain label needs no quoting, a path with spaces or a quote character does.
+        assert_eq!(
+            super::inspect_command("old.swf", "demo.Example", "static run"),
+            "lumen-swf-cli pcode old.swf \"demo.Example\" --method \"static run\""
+        );
+        assert_eq!(
+            super::inspect_command("C:\\Program Files\\old.swf", "demo.Example", "static run"),
+            "lumen-swf-cli pcode 'C:\\Program Files\\old.swf' \"demo.Example\" --method \"static run\""
+        );
+        // A path already holding a double quote cannot be double-quoted without rewriting it.
+        assert_eq!(
+            super::inspect_command("weird\"name.swf", "demo.Example", "static run"),
+            "lumen-swf-cli pcode 'weird\"name.swf' \"demo.Example\" --method \"static run\""
+        );
+        assert_eq!(
+            super::inspect_command("dir with/it's.swf", "demo.Example", "static run"),
+            "lumen-swf-cli pcode 'dir with/it'\\''s.swf' \"demo.Example\" --method \"static run\""
+        );
+        // A supplied shell-special character is quoted, never left to be expanded.
+        assert_eq!(
+            super::inspect_command("$HOME/a&b;c.swf", "demo.Example", "static run"),
+            "lumen-swf-cli pcode '$HOME/a&b;c.swf' \"demo.Example\" --method \"static run\""
+        );
     }
 
     #[test]
