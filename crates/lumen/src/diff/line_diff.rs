@@ -23,6 +23,11 @@ const MIN_SHIFT_REGISTERS: usize = 3;
 // Sliding only looks this far for a better boundary. Repetitive code can make a legal range
 // arbitrarily long, and a change belongs near where the alignment put it anyway.
 const MAX_SLIDE: usize = 64;
+// Beyond this many diagonal steps a single `find_middle_snake` call gives up and the caller
+// falls back to a split, so a pathological input can never push the search past quadratic
+// time. The budget grows with the problem size (see `snake_step_budget`), so every input
+// small enough for an exact answer — including every case in this file's tests — stays exact.
+const MIN_SNAKE_STEPS: usize = 1024;
 
 fn intern_lines(old: &[String], new: &[String]) -> (Vec<u32>, Vec<u32>) {
     let old_refs: Vec<&str> = old.iter().map(String::as_str).collect();
@@ -69,10 +74,29 @@ fn myers(old: &[u32], new: &[u32]) -> Vec<Edit> {
     edits
 }
 
+/// How far a fragment's search may shrink after each heuristic split. A shrunken budget keeps
+/// the total wasted work across all recursion levels bounded: level `L` has `2^L` fragments
+/// each burning at most `(budget / S^L)^2` diagonal visits, a geometric series, instead of
+/// every level re-burning the full isqrt-derived budget.
+const BUDGET_SHRINK: usize = 8;
+
+/// Whether `old` and `new` share no common line id. Only called on the slow path, so the
+/// one-off hash set pays for itself the moment it lets a fully-rewritten block skip every
+/// remaining search.
+fn shares_no_line(old: &[u32], new: &[u32]) -> bool {
+    let new_lines: rustc_hash::FxHashSet<u32> = new.iter().copied().collect();
+    old.iter().all(|line| !new_lines.contains(line))
+}
+
+fn divide(old: &[u32], new: &[u32], edits: &mut Vec<Edit>) {
+    let budget = snake_step_budget(old.len() + new.len());
+    divide_with_budget(old, new, edits, budget)
+}
+
 /// The recursion core: trims common edges (the dominant cheap case), then either emits the
 /// trivial script or splits at the middle snake. The split point is the snake's end, so the
 /// halves' common-prefix trim re-discovers the snake itself.
-fn divide(old: &[u32], new: &[u32], edits: &mut Vec<Edit>) {
+fn divide_with_budget(old: &[u32], new: &[u32], edits: &mut Vec<Edit>, budget: usize) {
     let prefix = old
         .iter()
         .zip(new)
@@ -102,17 +126,39 @@ fn divide(old: &[u32], new: &[u32], edits: &mut Vec<Edit>) {
         edits.extend(std::iter::repeat_n(Edit::Equal, suffix));
         return;
     }
-    let (x_mid, y_mid, _snake) = find_middle_snake(old, new);
-    divide(&old[..x_mid], &new[..y_mid], edits);
-    divide(&old[x_mid..], &new[y_mid..], edits);
+    match find_middle_snake(old, new, budget) {
+        Some((x_mid, y_mid, _snake)) => {
+            divide_with_budget(&old[..x_mid], &new[..y_mid], edits, budget);
+            divide_with_budget(&old[x_mid..], &new[y_mid..], edits, budget);
+        }
+        None => {
+            // Budget exhausted: no exact middle snake for this fragment. If the sides share no
+            // line at all, no snake exists anywhere and the whole block is one replacement —
+            // emit it without recursing, which is exactly optimal here. Otherwise split near
+            // the middle and recurse with a shrunken budget: each half is strictly smaller, so
+            // the recursion terminates, and the trimmed edges plus the pure delete/insert arms
+            // still produce a script that reconstructs `new` from `old` exactly. The script
+            // may be longer than minimal, which is the accepted price of a bounded worst case
+            // on pathological inputs.
+            if shares_no_line(old, new) {
+                edits.extend(std::iter::repeat_n(Edit::Delete, old.len()));
+                edits.extend(std::iter::repeat_n(Edit::Insert, new.len()));
+            } else {
+                let (x_mid, y_mid) = (old.len() / 2, new.len() / 2);
+                divide_with_budget(&old[..x_mid], &new[..y_mid], edits, budget / BUDGET_SHRINK);
+                divide_with_budget(&old[x_mid..], &new[y_mid..], edits, budget / BUDGET_SHRINK);
+            }
+        }
+    }
     for _ in 0..suffix {
         edits.push(Edit::Equal);
     }
 }
 
 /// One step of the divide-and-conquer Myers: returns the `(x, y)` end of a middle snake and
-/// the snake length. The forward pass runs from the top-left, the reverse pass from the
-/// bottom-right, both to distance `ceil((N + M) / 2)`; the first diagonal where the two
+/// the snake length, or `None` when the search exceeded its step budget (see
+/// [`snake_step_budget`]). The forward pass runs from the top-left, the reverse pass from the
+/// bottom-right, both towards distance `ceil((N + M) / 2)`; the first diagonal where the two
 /// reaches cross lies on a middle snake of an optimal script (Myers 1986, Lemma 3).
 ///
 /// `forward[k]` is the furthest x reached on diagonal `k = x - y` by a forward D-path;
@@ -124,7 +170,7 @@ fn divide(old: &[u32], new: &[u32], edits: &mut Vec<Edit>) {
 /// Determinism: the forward pass prefers the diagonal move over the horizontal one on equal
 /// reaches, the reverse pass prefers the up move, and `divide` solves the left half first, so
 /// equal inputs always produce the same script.
-fn find_middle_snake(old: &[u32], new: &[u32]) -> (usize, usize, usize) {
+fn find_middle_snake(old: &[u32], new: &[u32], budget: usize) -> Option<(usize, usize, usize)> {
     let n = old.len() as i64;
     let m = new.len() as i64;
     let max_d = ((n + m + 1) / 2) as usize;
@@ -135,7 +181,12 @@ fn find_middle_snake(old: &[u32], new: &[u32]) -> (usize, usize, usize) {
     let width = (n + m + 1) as usize;
     let mut forward = vec![i64::MIN; width];
     let mut reverse = vec![i64::MAX; width];
-    for d in 0..=max_d {
+    for d in 0..=max_d.min(budget) {
+        if d == budget && max_d > budget {
+            // The remaining distance is too expensive to search exactly; let the caller split
+            // heuristically. Inputs whose true distance fits the budget are unaffected.
+            return None;
+        }
         let di = d as i64;
         // ---- forward pass, diagonals of parity d, descending ----
         let lo = (-di).max(-m);
@@ -177,7 +228,7 @@ fn find_middle_snake(old: &[u32], new: &[u32]) -> (usize, usize, usize) {
                 if odd && (delta - (di - 1)) <= k && k <= (delta + (di - 1)) {
                     let rev = reverse[idx(k)];
                     if rev != i64::MAX && x >= rev {
-                        return (x as usize, (x - k) as usize, (x - rev) as usize);
+                        return Some((x as usize, (x - k) as usize, (x - rev) as usize));
                     }
                 }
             }
@@ -245,16 +296,42 @@ fn find_middle_snake(old: &[u32], new: &[u32]) -> (usize, usize, usize) {
                 if !odd && (delta - di) <= k && k <= (delta + di) {
                     let fwd = forward[idx(k)];
                     if fwd != i64::MIN && x <= fwd {
-                        return (end_x as usize, (end_x - k) as usize, (end_x - x) as usize);
+                        return Some((end_x as usize, (end_x - k) as usize, (end_x - x) as usize));
                     }
                 }
             }
             k -= 2;
         }
     }
-    // Unreachable: the edit distance is at most N + M and both passes cover
-    // ceil((N + M) / 2) steps, which per the paper's Lemma is enough for a crossing.
+    // The loop returns either a middle snake or `None` at the budget check; this arm only
+    // fires when `max_d` itself is below the budget, which per the paper's Lemma always
+    // yields a crossing by step ceil((N + M) / 2).
     unreachable!("Myers middle snake not found for {} vs {} lines", n, m);
+}
+
+/// How many diagonal steps one `find_middle_snake` call may spend: `MIN_SNAKE_STEPS`, or
+/// `sqrt((N + M) * MIN_SNAKE_STEPS)` when that is larger. One search costs up to
+/// `budget^2` diagonal visits (step `d` scans `O(d)` diagonals, capped at `N + M`), so a
+/// budget proportional to `sqrt(N + M)` bounds a call at `O((N + M) * MIN_SNAKE_STEPS)` —
+/// linear in the input with a fixed constant — instead of the quadratic
+/// `(N + M) * ceil((N + M) / 2)` of the unbounded search. Recursive heuristic splits shrink
+/// the budget further (see [`BUDGET_SHRINK`]), keeping the total across all levels bounded
+/// too. Any input whose true edit distance fits the budget (all realistic line diffs, and
+/// every exact test here) still gets its minimal script; only pathological near-disjoint
+/// inputs of both high distance and size take the heuristic split.
+fn snake_step_budget(total_len: usize) -> usize {
+    let scaled = total_len
+        .checked_mul(MIN_SNAKE_STEPS)
+        .map_or(usize::MAX, |product| {
+            // Round up to the true integer square root: f64 precision must never shave the
+            // budget below `sqrt(product)`.
+            let mut root = (product as f64).sqrt() as usize;
+            while root.checked_mul(root).is_none_or(|square| square < product) {
+                root += 1;
+            }
+            root
+        });
+    MIN_SNAKE_STEPS.max(scaled)
 }
 
 pub(super) fn diff_lines(old: &[String], new: &[String], context_lines: usize, header_note: Option<String>) -> Vec<TextHunk> {
@@ -764,6 +841,11 @@ mod tests {
 
     /// Applying the key-level edit script consumes both sides exactly and pairs equal keys.
     fn applies(old: &[String], new: &[String], edits: &[Edit]) -> bool {
+        applies_ids(old, new, edits)
+    }
+
+    /// The same check over any interned element type (`myers` takes `&[u32]` directly).
+    fn applies_ids<T: PartialEq>(old: &[T], new: &[T], edits: &[Edit]) -> bool {
         let (mut x, mut y) = (0, 0);
         for edit in edits {
             match edit {
@@ -1207,5 +1289,118 @@ mod tests {
             changed.iter().any(|line| matches!(line, DiffLine::Insert(text) if text == "use(local6);")),
             "{hunks:?}"
         );
+    }
+
+    #[test]
+    fn ten_thousand_all_different_lines_finish_quickly_and_round_trip() {
+        // Two fully disjoint 10k-line sides: the maximal edit distance (20k) pushes the
+        // middle-snake search past its budget, so the heuristic split takes over — the result
+        // must still reconstruct `new` from `old` exactly, and the whole diff must stay fast.
+        let count = 10_000usize;
+        let old: Vec<String> = (0..count).map(|i| format!("old {i}")).collect();
+        let new: Vec<String> = (0..count).map(|i| format!("new {i}")).collect();
+        let start = std::time::Instant::now();
+        let edits: Vec<Edit> = {
+            let (old_ids, new_ids) = intern_lines(&old, &new);
+            myers(&old_ids, &new_ids)
+        };
+        let elapsed = start.elapsed();
+        let equal = edits.iter().filter(|edit| **edit == Edit::Equal).count();
+        let changed = edits.iter().filter(|edit| **edit != Edit::Equal).count();
+        assert!(
+            applies(&old, &new, &edits),
+            "the budgeted script must still reconstruct the new side exactly"
+        );
+        assert_eq!(equal, 0, "disjoint sides share no context");
+        assert_eq!(changed, 2 * count);
+        assert!(
+            elapsed.as_millis() < 1000,
+            "10k disjoint lines must finish in milliseconds, took {elapsed:?}"
+        );
+
+        // Through the public entry point the same input stays one whole replacement: no
+        // pathological per-line interleave, and the rendering round-trips.
+        let start = std::time::Instant::now();
+        let hunks = diff_lines(&old, &new, 0, None);
+        let elapsed = start.elapsed();
+        assert!(elapsed.as_millis() < 1000, "public diff too slow: {elapsed:?}");
+        let mut rendered_old = Vec::new();
+        let mut rendered_new = Vec::new();
+        for line in hunks.iter().flat_map(|hunk| &hunk.lines) {
+            match line {
+                DiffLine::Delete(text) => rendered_old.push(text.clone()),
+                DiffLine::Insert(text) => rendered_new.push(text.clone()),
+                DiffLine::Context(text) => {
+                    rendered_old.push(text.clone());
+                    rendered_new.push(text.clone());
+                }
+            }
+        }
+        assert_eq!(rendered_old, old, "delete/context lines must rebuild the old side");
+        assert_eq!(rendered_new, new, "insert/context lines must rebuild the new side");
+    }
+
+    #[test]
+    fn budget_split_still_yields_minimal_scripts_on_medium_inputs() {
+        // Inputs well below the budget floor (1024 steps): the heuristic split must never
+        // fire, and every script stays exactly minimal against a reference LCS.
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self, limit: usize) -> usize {
+                self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((self.0 >> 33) as usize) % limit.max(1)
+            }
+        }
+        let mut rng = Rng(0xc0ffee);
+        for len in [64usize, 200, 400, 800] {
+            for _ in 0..8 {
+                let alphabet = len / 4 + 2;
+                let old: Vec<u32> = (0..len).map(|_| (rng.next(alphabet) * 2654435761) as u32).collect();
+                let mut new: Vec<u32> = old
+                    .iter()
+                    .filter(|_| rng.next(4) != 0)
+                    .copied()
+                    .collect();
+                for _ in 0..rng.next(len / 8) {
+                    new.insert(rng.next(new.len() + 1), (rng.next(alphabet) * 2654435761) as u32);
+                }
+                // Reference LCS by dynamic programming.
+                let mut lcs = vec![vec![0u32; new.len() + 1]; old.len() + 1];
+                for (i, x) in old.iter().enumerate() {
+                    for (j, y) in new.iter().enumerate() {
+                        lcs[i + 1][j + 1] = if x == y { lcs[i][j] + 1 } else { lcs[i][j + 1].max(lcs[i + 1][j]) };
+                    }
+                }
+                let edits = myers(&old, &new);
+                let equal = edits.iter().filter(|edit| **edit == Edit::Equal).count();
+                assert!(applies_ids(&old, &new, &edits), "old={old:?} new={new:?}");
+                assert_eq!(
+                    equal,
+                    lcs[old.len()][new.len()] as usize,
+                    "script must be minimal: old={old:?} new={new:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shifted_generated_locals_stay_anchored_after_budgeting() {
+        // The register-drift case exercises `align_generated_locals`, whose second Myers run
+        // goes through the same budgeted path: a whole-function renumbering still folds into
+        // context around the one inserted temp.
+        let old: Vec<String> = (0..600)
+            .flat_map(|i| [format!("var local{i}:int = {i};"), format!("use(local{i});")])
+            .collect();
+        let new: Vec<String> = std::iter::once("var local0:int = 99;".to_owned())
+            .chain((0..600).flat_map(|i| {
+                let shifted = i + 1;
+                [format!("var local{shifted}:int = {i};"), format!("use(local{shifted});")]
+            }))
+            .collect();
+        let hunks = diff_lines_by_key(&old, &new, &old, &new, 0, None, true);
+        let shown: Vec<&DiffLine> = hunks.iter().flat_map(|hunk| &hunk.lines).collect();
+        let changed: Vec<&&DiffLine> = shown.iter().filter(|line| !matches!(line, DiffLine::Context(_))).collect();
+        assert_eq!(changed.len(), 1, "the shift must fold, leaving only the temp: {hunks:?}");
+        assert!(matches!(changed[0], DiffLine::Insert(text) if text == "var local0:int = 99;"), "{hunks:?}");
     }
 }
