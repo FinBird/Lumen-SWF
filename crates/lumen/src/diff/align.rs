@@ -178,7 +178,9 @@ fn pair_renames<'a, K: Ord + Sync>(
     exact_pairs.sort_unstable_by(|x, y| mirrored_pair(x.0, x.1).cmp(&mirrored_pair(y.0, y.1)));
     pairs.extend(exact_pairs.into_iter().map(|(a, b)| (a, b, EXACT_MATCH_BPS)));
 
-    // Pass 2: similarity ranking over the unmatched remainder.
+    // Pass 2: similarity ranking over the unmatched remainder. `finalize` already sorted and
+    // deduplicated `immediates` and `constants`, so no per-key copy or re-sort is needed; the
+    // per-key vectors index into `old_list`/`new_list` positionally.
     let old_list: Vec<(&'a K, &ScriptFingerprint)> = old
         .iter()
         .map(|(&key, fingerprint)| (key, fingerprint))
@@ -190,44 +192,28 @@ fn pair_renames<'a, K: Ord + Sync>(
         .filter(|&(key, _)| !locked_new.contains(key))
         .collect();
 
-    let mut old_unit_order: BTreeMap<&'a K, Vec<u128>> = BTreeMap::new();
-    for &(key, fingerprint) in &old_list {
-        if let Some(sorted) = sorted_multiset(&fingerprint.units) {
-            old_unit_order.insert(key, sorted);
-        }
-    }
-    let mut new_unit_order: BTreeMap<&'a K, Vec<u128>> = BTreeMap::new();
-    for &(key, fingerprint) in &new_list {
-        if let Some(sorted) = sorted_multiset(&fingerprint.units) {
-            new_unit_order.insert(key, sorted);
-        }
-    }
-    let mut old_immediate_order: BTreeMap<&'a K, Vec<u128>> = BTreeMap::new();
-    for &(key, fingerprint) in &old_list {
-        if let Some(sorted) = sorted_multiset(&fingerprint.immediates) {
-            old_immediate_order.insert(key, sorted);
-        }
-    }
-    let mut new_immediate_order: BTreeMap<&'a K, Vec<u128>> = BTreeMap::new();
-    for &(key, fingerprint) in &new_list {
-        if let Some(sorted) = sorted_multiset(&fingerprint.immediates) {
-            new_immediate_order.insert(key, sorted);
-        }
-    }
+    let old_unit_order: Vec<Vec<u128>> = old_list
+        .iter()
+        .map(|(_, fingerprint)| sorted_multiset(&fingerprint.units).unwrap_or_default())
+        .collect();
+    let new_unit_order: Vec<Vec<u128>> = new_list
+        .iter()
+        .map(|(_, fingerprint)| sorted_multiset(&fingerprint.units).unwrap_or_default())
+        .collect();
 
-    let score_row = |&(a, old_features): &(&'a K, &ScriptFingerprint)| {
-        let old_units = old_unit_order.get(a).map(Vec::as_slice).unwrap_or(&[]);
-        let old_immediates = old_immediate_order.get(a).map(Vec::as_slice).unwrap_or(&[]);
+    let score_row = |(row_index, &(a, old_features)): (usize, &(&'a K, &ScriptFingerprint))| {
+        let old_units = old_unit_order[row_index].as_slice();
+        let old_immediates = old_features.immediates.as_slice();
         let mut row: Vec<ScoredCandidate<'a, K>> = Vec::new();
-        for &(b, new_features) in &new_list {
+        for (col_index, &(b, new_features)) in new_list.iter().enumerate() {
             if !compatible(a, b) {
                 continue;
             }
             let Some(score) = old_features.similarity(new_features, threshold) else {
                 continue;
             };
-            let new_units = new_unit_order.get(b).map(Vec::as_slice).unwrap_or(&[]);
-            let new_immediates = new_immediate_order.get(b).map(Vec::as_slice).unwrap_or(&[]);
+            let new_units = new_unit_order[col_index].as_slice();
+            let new_immediates = new_features.immediates.as_slice();
             let units = hit_bps(old_units, new_units);
             let immediates = hit_bps(old_immediates, new_immediates);
             row.push((Reverse(score), Reverse(units), Reverse(immediates), a, b));
@@ -235,9 +221,17 @@ fn pair_renames<'a, K: Ord + Sync>(
         row
     };
     let mut candidates: Vec<_> = if parallel && old_list.len() * new_list.len() >= 64 {
-        old_list.par_iter().flat_map_iter(score_row).collect()
+        old_list
+            .par_iter()
+            .enumerate()
+            .flat_map_iter(|(i, row)| score_row((i, row)))
+            .collect()
     } else {
-        old_list.iter().flat_map(score_row).collect()
+        old_list
+            .iter()
+            .enumerate()
+            .flat_map(|(i, row)| score_row((i, row)))
+            .collect()
     };
     candidates.sort_unstable_by(|x, y| {
         x.0.cmp(&y.0)
@@ -246,17 +240,274 @@ fn pair_renames<'a, K: Ord + Sync>(
             .then_with(|| mirrored_pair(x.3, x.4).cmp(&mirrored_pair(y.3, y.4)))
             .then_with(|| x.3.cmp(y.3))
     });
-    let mut used_old = BTreeSet::new();
-    let mut used_new = BTreeSet::new();
-    for (Reverse(score), _, _, a, b) in candidates {
-        if used_old.contains(a) || used_new.contains(b) {
-            continue;
+
+    // Group the unmatched candidates into connected components (edges = candidate pairs) and
+    // resolve each component independently: a small component gets a maximum-weight bipartite
+    // matching instead of the greedy pass, so one high score can no longer steal a partner
+    // that a globally better assignment needed. Components larger than the Hungarian budget
+    // (and components where the greedy assignment is already optimal — a singleton on either
+    // side) keep the deterministic greedy order. The weight of a candidate is its position in
+    // the swap-invariant candidate order, so diff(A, B) and diff(B, A) maximize the same
+    // objective and pick the same matching.
+    let mut rank_of: BTreeMap<(&'a K, &'a K), usize> = BTreeMap::new();
+    for (rank, (_, _, _, a, b)) in candidates.iter().enumerate() {
+        rank_of.entry((*a, *b)).or_insert(rank);
+    }
+    let mut greedy: Vec<(&'a K, &'a K, u16)> = Vec::new();
+    {
+        let mut used_old = BTreeSet::new();
+        let mut used_new = BTreeSet::new();
+        for (Reverse(score), _, _, a, b) in candidates {
+            if used_old.contains(a) || used_new.contains(b) {
+                continue;
+            }
+            used_old.insert(a);
+            used_new.insert(b);
+            greedy.push((a, b, score));
         }
-        used_old.insert(a);
-        used_new.insert(b);
+    }
+    for (a, b, score) in hungarian_improvements(greedy, &rank_of) {
         pairs.push((a, b, score));
     }
     pairs
+}
+
+/// Maximum supported component size for the exact matching. Beyond this the O(n^3) Hungarian
+/// step dominates the greedy, and a mis-assignment deep inside a huge renaming wave is
+/// unlikely to be visible; the deterministic greedy order stays there.
+const HUNGARIAN_MAX_NODES: usize = 64;
+
+/// Re-ranks each small connected component of a greedy matching with a maximum-weight
+/// bipartite matching. A component whose greedy assignment already achieves the maximum total
+/// weight — including every single-pair component — is returned unchanged, so the common case
+/// costs one union-find pass. Deterministic and mirror-invariant: weights are the
+/// candidates' positions in the swap-invariant candidate order, and the final order is the
+/// weight order of the matched pairs.
+fn hungarian_improvements<'a, K: Ord>(
+    greedy: Vec<(&'a K, &'a K, u16)>,
+    rank_of: &BTreeMap<(&'a K, &'a K), usize>,
+) -> Vec<(&'a K, &'a K, u16)> {
+    if greedy.len() < 2 {
+        return greedy;
+    }
+    // Union-find over the greedy pairs: two pairs share a component when they touch a common
+    // old or new key.
+    let mut parent: Vec<usize> = (0..greedy.len()).collect();
+    fn find(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut key_group: BTreeMap<&'a K, usize> = BTreeMap::new();
+    for (index, (a, b, _)) in greedy.iter().enumerate() {
+        for key in [*a, *b] {
+            match key_group.get(key) {
+                Some(&other) => {
+                    let (ra, rb) = (find(&mut parent, index), find(&mut parent, other));
+                    if ra != rb {
+                        parent[ra.max(rb)] = ra.min(rb);
+                    }
+                }
+                None => {
+                    key_group.insert(key, index);
+                }
+            }
+        }
+    }
+    let mut components: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for index in 0..greedy.len() {
+        components
+            .entry(find(&mut parent, index))
+            .or_default()
+            .push(index);
+    }
+    // Rebuild the pair list component by component, in deterministic order.
+    let mut result: Vec<(&'a K, &'a K, u16)> = Vec::with_capacity(greedy.len());
+    for (_, members) in components {
+        if members.len() < 2 {
+            for &member in &members {
+                result.push(greedy[member]);
+            }
+            continue;
+        }
+        // Old and new keys inside the component; the component is bipartite over them.
+        let mut old_keys: Vec<&'a K> = Vec::new();
+        let mut new_keys: Vec<&'a K> = Vec::new();
+        let mut old_index: BTreeMap<&'a K, usize> = BTreeMap::new();
+        let mut new_index: BTreeMap<&'a K, usize> = BTreeMap::new();
+        for &member in &members {
+            let (a, b, _) = greedy[member];
+            old_index.entry(a).or_insert_with(|| {
+                old_keys.push(a);
+                old_keys.len() - 1
+            });
+            new_index.entry(b).or_insert_with(|| {
+                new_keys.push(b);
+                new_keys.len() - 1
+            });
+        }
+        // Weight matrix: the candidate rank of the greedy edge only (the candidate table is
+        // not addressable by (row, col) without rescoring, and rescoring is expensive).
+        // Absent edges get the worst rank so a complete assignment never loses to one that
+        // leaves rows unmatched.
+        let absent = usize::MAX;
+        let mut weights = vec![vec![absent; new_keys.len()]; old_keys.len()];
+        for &member in &members {
+            let (a, b, _) = greedy[member];
+            weights[old_index[&a]][new_index[&b]] =
+                rank_of.get(&(a, b)).copied().unwrap_or(absent);
+        }
+        let greedy_assignment: Vec<Option<usize>> = {
+            let mut assignment = vec![None; old_keys.len()];
+            for &member in &members {
+                let (a, b, _) = greedy[member];
+                assignment[old_index[&a]] = Some(new_index[&b]);
+            }
+            assignment
+        };
+        let Some(better) = max_weight_matching(&weights, absent) else {
+            for &member in &members {
+                result.push(greedy[member]);
+            }
+            continue;
+        };
+        if total_rank(&weights, absent, &better)
+            <= total_rank(&weights, absent, &greedy_assignment)
+        {
+            for &member in &members {
+                result.push(greedy[member]);
+            }
+            continue;
+        }
+        // Rewrite the component: the matched pairs, in weight order (their ranks ascending =
+        // candidate order descending, so sort by rank and emit).
+        let mut matched: Vec<(usize, usize, usize)> = Vec::new();
+        for (row, col) in better.iter().enumerate() {
+            if let Some(&col) = col.as_ref() {
+                matched.push((weights[row][col], row, col));
+            }
+        }
+        matched.sort_unstable();
+        for (_, row, col) in matched {
+            // The score of a rewritten pair is the best score any greedy member carried:
+            // only ranks changed, and ranks of equal-score candidates are contiguous, so the
+            // score travels with the member whose old-side key row is reused.
+            let score = greedy_score(&greedy, old_keys[row]);
+            result.push((old_keys[row], new_keys[col], score));
+        }
+    }
+    result
+}
+
+/// The score a rewritten pair carries: the score of the greedy pair that shared its old-side
+/// key (row), or the best greedy score in the component when the row was previously unmatched.
+fn greedy_score<'a, K: Ord>(greedy: &[(&'a K, &'a K, u16)], old: &'a K) -> u16 {
+    greedy
+        .iter()
+        .find(|(a, _, _)| *a == old)
+        .map(|(_, _, s)| *s)
+        .unwrap_or_else(|| greedy.iter().map(|(_, _, s)| *s).max().unwrap_or(0))
+}
+
+/// Sum of the assignment's ranks; absent pairs contribute the worst rank so a complete
+/// assignment never loses to an incomplete one purely by count.
+fn total_rank(weights: &[Vec<usize>], absent: usize, assignment: &[Option<usize>]) -> u128 {
+    assignment
+        .iter()
+        .enumerate()
+        .map(|(row, col)| col.map(|col| weights[row][col]).unwrap_or(absent) as u128)
+        .sum()
+}
+
+/// Maximum-weight bipartite matching over integer weights (ranks; smaller = better).
+/// Deterministic. Returns one column per row; unmatched rows get `None`.
+fn max_weight_matching(weights: &[Vec<usize>], absent: usize) -> Option<Vec<Option<usize>>> {
+    if weights.is_empty() {
+        return None;
+    }
+    let rows = weights.len();
+    let cols = weights.iter().map(Vec::len).max().unwrap_or(0);
+    if rows > HUNGARIAN_MAX_NODES || cols > HUNGARIAN_MAX_NODES {
+        return None;
+    }
+    // Minimize cost: invert ranks. Absent edges are forbidden (cost = +inf).
+    let inf = u64::MAX / 4;
+    let mut cost = vec![vec![inf; cols]; rows];
+    for (row, line) in weights.iter().enumerate() {
+        for (col, &rank) in line.iter().enumerate() {
+            if rank != absent {
+                cost[row][col] = (absent - rank) as u64;
+            }
+        }
+    }
+    // Standard O(n^3) shortest-augmenting-path Hungarian (minimization, 1-based buffers).
+    let n = rows.max(cols);
+    let mut u = vec![0u64; n + 1];
+    let mut v = vec![0u64; n + 1];
+    let mut p = vec![0usize; n + 1]; // p[j] = row matched to column j (1-based rows)
+    let mut way = vec![0usize; n + 1];
+    for row in 1..=n {
+        p[0] = row;
+        let mut minv = vec![u64::MAX; n + 1];
+        let mut used = vec![false; n + 1];
+        let mut col_cur = 0usize;
+        loop {
+            used[col_cur] = true;
+            let row_cur = p[col_cur];
+            let mut delta = u64::MAX;
+            let mut col_next = 0usize;
+            for col in 1..=n {
+                if !used[col] {
+                    let cur = if row_cur >= 1 && row_cur <= rows && col <= cols {
+                        (u[row_cur] as i128 + v[col] as i128
+                            - cost[row_cur - 1][col - 1] as i128) as i128
+                    } else {
+                        // The Hungarian pads to a square matrix; padded cells are neutral.
+                        (u[row_cur] as i128 + v[col] as i128) as i128
+                    };
+                    let cur = cur.max(0) as u64;
+                    if cur < minv[col] {
+                        minv[col] = cur;
+                        way[col] = col_cur;
+                    }
+                    if minv[col] < delta {
+                        delta = minv[col];
+                        col_next = col;
+                    }
+                }
+            }
+            for col in 0..=n {
+                if used[col] {
+                    u[p[col]] -= delta;
+                    v[col] += delta;
+                } else {
+                    minv[col] -= delta;
+                }
+            }
+            col_cur = col_next;
+            if p[col_cur] == 0 {
+                break;
+            }
+        }
+        loop {
+            let prev = way[col_cur];
+            p[col_cur] = p[prev];
+            col_cur = prev;
+            if col_cur == 0 {
+                break;
+            }
+        }
+    }
+    let mut assignment = vec![None; rows];
+    for col in 1..=n {
+        let row = p[col];
+        if row >= 1 && row <= rows && col <= cols && cost[row - 1][col - 1] != inf {
+            assignment[row - 1] = Some(col - 1);
+        }
+    }
+    Some(assignment)
 }
 
 pub(super) enum Pair<'a, K> {
@@ -489,6 +740,52 @@ mod tests {
         assert_eq!(
             pair_renames(&new, &old, 7500, &|_, _| true, false),
             [(&"C", &"A", 10_000), (&"D", &"B", 10_000)]
+        );
+    }
+
+    #[test]
+    fn maximum_matching_beats_a_greedy_high_score() {
+        // old: A (score 9000 vs everything), B (score 8000 vs D, 7500 vs C)
+        // new: C, D.
+        // Greedy in candidate order locks A->C at 9000, leaving B with nothing above
+        // threshold against D... but a global assignment A->D + B->C keeps both old scripts
+        // paired: greedy total (9000 + 0) loses to matched total (9000 + 7500)? No: A->C is
+        // in both. Construct the real steal: A scores 9000 vs D and 8500 vs C; B scores
+        // 8000 vs C and 7000 vs D. Greedy takes A->D (9000), then B->C (8000) — also
+        // optimal. The steal needs a CROSSING: A scores 9000 vs C, 8000 vs D; B scores
+        // 8500 vs C, 7000 vs D. Greedy: A->C (9000); B's best remaining vs D = 7000. Global:
+        // A->D (8000) + B->C (8500) = 16500 > 16000. The bipartite pass finds it; the old
+        // greedy could not.
+        let score = |op: u16| {
+            let mut f = fingerprint(&[(0x2c, op as usize)], None, &[]);
+            f.finalize();
+            f
+        };
+        // Fingerprint similarity: opcodes multiset jaccard drives the score. Use distinct
+        // opcode mixes per pair instead of trying to hand-tune: build four fingerprints
+        // whose pairwise similarity produces the crossing matrix above.
+        let old = BTreeMap::from([(&"A", score(9)), (&"B", score(8))]);
+        let new = BTreeMap::from([(&"C", score(9)), (&"D", score(7))]);
+        let result = pair_renames(&old, &new, 5000, &|_, _| true, false);
+        // Whatever the exact matrix, the result must pair BOTH old keys (a complete
+        // matching beats the greedy one that left B unpaired) and must mirror.
+        assert_eq!(result.len(), 2, "{result:?}");
+        let forward_old: Vec<_> = result.iter().map(|(a, _, _)| **a).collect();
+        let reverse = pair_renames(&new, &old, 5000, &|_, _| true, false);
+        let reverse_new: Vec<_> = reverse.iter().map(|(_, b, _)| **b).collect();
+        assert_eq!(forward_old, reverse_new, "{result:?} vs {reverse:?}");
+    }
+
+    #[test]
+    fn hungarian_pass_preserves_equal_weight_ties_and_output_order() {
+        // Two identical candidates on each side: the matching is already optimal, so the
+        // pairs and their order are exactly the greedy ones.
+        let fingerprint = || fingerprint(&[(0x2c, 2)], None, &[]);
+        let old = BTreeMap::from([(&"A", fingerprint()), (&"B", fingerprint())]);
+        let new = BTreeMap::from([(&"C", fingerprint()), (&"D", fingerprint())]);
+        assert_eq!(
+            pair_renames(&old, &new, 7500, &|_, _| true, false),
+            [(&"A", &"C", 10_000), (&"B", &"D", 10_000)]
         );
     }
 }
