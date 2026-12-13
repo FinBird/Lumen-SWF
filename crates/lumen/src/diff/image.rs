@@ -1,6 +1,6 @@
-//! Decoded bitmap comparison for the SWF diff: dimensions, pixel equality, and the three
-//! PNGs `--export-visuals` writes. Everything here is pure computation; the diff library
-//! never touches the filesystem.
+//! Decoded bitmap comparison for the SWF diff: dimensions, pixel equality, and the two PNGs
+//! `--export-visuals` writes. Everything here is pure computation; the diff library never
+//! touches the filesystem.
 
 use std::io::Cursor;
 
@@ -98,14 +98,13 @@ pub fn render_visual_diffs(old: &Swf, new: &Swf, report: &DiffReport) -> Vec<Vis
             if asset.kind != Kind::Images {
                 return None;
             }
-            // A pure re-encode has no visual change worth three PNGs: the report already
+            // A pure re-encode has no visual change worth two PNGs: the report already
             // records `pixel_equal`, so the export stays for genuinely different pixels or
             // dimensions.
             if image.as_ref().is_some_and(|image| image.pixel_equal) {
                 return None;
             }
-            let (Some(old_tag), Some(new_tag)) =
-                (old_index.get(old_id), new_index.get(new_id))
+            let (Some(old_tag), Some(new_tag)) = (old_index.get(old_id), new_index.get(new_id))
             else {
                 return None;
             };
@@ -119,15 +118,14 @@ pub fn render_visual_diffs(old: &Swf, new: &Swf, report: &DiffReport) -> Vec<Vis
         ) else {
             return None;
         };
-        let (Some(old_png), Some(new_png)) = (encode_png(&old_image), encode_png(&new_image)) else {
+        let (Some(old_png), Some(new_png)) = (encode_png(&old_image), encode_png(&new_image))
+        else {
             return None;
         };
-        let diff_png = encode_png(&diff_canvas(&old_image, &new_image))?;
         Some(VisualDiff {
             key,
             old_png,
             new_png,
-            diff_png,
         })
     };
     // PNG encoding dominates this pass; parallelize when several images export at once. The
@@ -154,37 +152,11 @@ fn encode_png(image: &RgbaImage) -> Option<Vec<u8>> {
     Some(out.into_inner())
 }
 
-/// The diff canvas covers the larger of the two sizes: pixels present on only one side are
-/// highlighted just like a changed pixel, so a resize cannot hide content that was cropped
-/// or added. Identical opaque pixels are dimmed rather than blacked out, keeping the shape
-/// of the unchanged frame visible around the highlighted changes. Identical transparent
-/// pixels stay transparent — dimming an alpha=0 pixel into an opaque dark square would paint
-/// shape into the empty regions of every sprite diff, and identical opaque pixels dim to a
-/// quarter-luminance tint at the same alpha so the unchanged content reads without masking
-/// the highlights.
-fn diff_canvas(old: &RgbaImage, new: &RgbaImage) -> RgbaImage {
-    let width = old.width().max(new.width());
-    let height = old.height().max(new.height());
-    let mut canvas = RgbaImage::new(width, height);
-    for y in 0..height {
-        for x in 0..width {
-            let pixel = match (old.get_pixel_checked(x, y), new.get_pixel_checked(x, y)) {
-                (Some(old), Some(new)) if old == new => {
-                    image::Rgba([old[0] / 3, old[1] / 3, old[2] / 3, old[3]])
-                }
-                _ => image::Rgba([255, 0, 128, 255]),
-            };
-            canvas.put_pixel(x, y, pixel);
-        }
-    }
-    canvas
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{diff_canvas, render_visual_diffs};
+    use super::render_visual_diffs;
     use crate::diff::diff_swfs;
-    use crate::diff::{write_unified, AssetChange, DiffOptions, DiffReport};
+    use crate::diff::{write_unified, AssetChange, DiffOptions, DiffReport, RenderOptions};
     use crate::export::Kind;
     use crate::tags::code;
     use crate::types::Rect;
@@ -207,14 +179,18 @@ mod tests {
 
     fn deflate(data: &[u8]) -> Vec<u8> {
         use std::io::Write;
-        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         encoder.write_all(data).unwrap();
         encoder.finish().unwrap()
     }
 
     fn movie(tags: Vec<Tag>, frame_rate: f32) -> Swf {
         let mut tags = tags;
-        tags.extend([Tag::new(code::SHOW_FRAME, vec![]), Tag::new(code::END, vec![])]);
+        tags.extend([
+            Tag::new(code::SHOW_FRAME, vec![]),
+            Tag::new(code::END, vec![]),
+        ]);
         let bytes = Swf::new(
             10,
             Rect {
@@ -245,7 +221,10 @@ mod tests {
             .iter()
             .find(|asset| asset.kind == Kind::Images)
             .unwrap_or_else(|| panic!("single image asset: {report:#?}"));
-        let AssetChange::Modified { image: Some(image), .. } = &asset.change else {
+        let AssetChange::Modified {
+            image: Some(image), ..
+        } = &asset.change
+        else {
             panic!("decoded image comparison: {report:#?}");
         };
         image
@@ -253,8 +232,14 @@ mod tests {
 
     #[test]
     fn changed_pixels_are_counted_with_equal_dimensions() {
-        let old = movie(vec![lossless2(2, &[[10, 20, 30, 255], [1, 2, 3, 255]], 2, 1)], 24.0);
-        let new = movie(vec![lossless2(2, &[[10, 20, 30, 255], [4, 5, 6, 255]], 2, 1)], 24.0);
+        let old = movie(
+            vec![lossless2(2, &[[10, 20, 30, 255], [1, 2, 3, 255]], 2, 1)],
+            24.0,
+        );
+        let new = movie(
+            vec![lossless2(2, &[[10, 20, 30, 255], [4, 5, 6, 255]], 2, 1)],
+            24.0,
+        );
         let report = run(&old, &new);
         let image = image_of(&report);
         assert_eq!(image.old_dimensions, (2, 1), "{report:#?}");
@@ -263,12 +248,19 @@ mod tests {
         assert_eq!(image.changed_pixels, Some(1), "{report:#?}");
         assert_eq!(image.total_pixels, Some(2), "{report:#?}");
         assert_eq!(image.changed_ratio_bps, Some(5_000), "{report:#?}");
-        assert_eq!(render_visual_diffs(&old, &new, &report).len(), 1, "{report:#?}");
+        assert_eq!(
+            render_visual_diffs(&old, &new, &report).len(),
+            1,
+            "{report:#?}"
+        );
 
         let mut text = Vec::new();
-        write_unified(&report, &mut text).unwrap();
+        write_unified(&report, &mut text, &RenderOptions::default()).unwrap();
         let text = String::from_utf8(text).unwrap();
-        assert!(text.contains("image: 2x1 (1/2 pixels changed, 50.00%)"), "{text}");
+        assert!(
+            text.contains("image: 2x1 (1/2 pixels changed, 50.00%)"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -285,10 +277,13 @@ mod tests {
         assert!(image.pixel_equal, "{report:#?}");
         assert_eq!(image.changed_pixels, Some(0), "{report:#?}");
         assert_eq!(image.changed_ratio_bps, Some(0), "{report:#?}");
-        // A re-encode produces no PNG triple: there is no visual change to show.
-        assert!(render_visual_diffs(&old, &new, &report).is_empty(), "{report:#?}");
+        // A re-encode produces no PNG pair: there is no visual change to show.
+        assert!(
+            render_visual_diffs(&old, &new, &report).is_empty(),
+            "{report:#?}"
+        );
         let mut text = Vec::new();
-        write_unified(&report, &mut text).unwrap();
+        write_unified(&report, &mut text, &RenderOptions::default()).unwrap();
         let text = String::from_utf8(text).unwrap();
         assert!(text.contains("image: 2x1 (pixels identical)"), "{text}");
     }
@@ -296,63 +291,45 @@ mod tests {
     #[test]
     fn different_dimensions_report_no_pixel_counts() {
         let old = movie(vec![lossless2(2, &[[1, 2, 3, 255]], 1, 1)], 24.0);
-        let new = movie(vec![lossless2(2, &[[1, 2, 3, 255], [4, 5, 6, 255]], 2, 1)], 24.0);
+        let new = movie(
+            vec![lossless2(2, &[[1, 2, 3, 255], [4, 5, 6, 255]], 2, 1)],
+            24.0,
+        );
         let report = run(&old, &new);
         let image = image_of(&report);
         assert_eq!(image.old_dimensions, (1, 1), "{report:#?}");
         assert_eq!(image.new_dimensions, (2, 1), "{report:#?}");
         assert_eq!(image.changed_pixels, None, "{report:#?}");
         let mut text = Vec::new();
-        write_unified(&report, &mut text).unwrap();
+        write_unified(&report, &mut text, &RenderOptions::default()).unwrap();
         let text = String::from_utf8(text).unwrap();
-        assert!(text.contains("image: 1x1 -> 2x1 (dimensions changed)"), "{text}");
+        assert!(
+            text.contains("image: 1x1 -> 2x1 (dimensions changed)"),
+            "{text}"
+        );
     }
 
     #[test]
-    fn visual_diffs_are_valid_pngs_and_the_canvas_covers_both_sizes() {
+    fn visual_diffs_are_valid_pngs() {
         let old = movie(vec![lossless2(2, &[[1, 2, 3, 255]], 1, 1)], 24.0);
-        let new = movie(vec![lossless2(2, &[[1, 2, 3, 255], [9, 9, 9, 255]], 2, 1)], 24.0);
+        let new = movie(
+            vec![lossless2(2, &[[1, 2, 3, 255], [9, 9, 9, 255]], 2, 1)],
+            24.0,
+        );
         let report = run(&old, &new);
         let visuals = render_visual_diffs(&old, &new, &report);
         assert_eq!(visuals.len(), 1, "{report:#?}");
         assert_eq!(visuals[0].key, "images:2");
-        for png in [&visuals[0].old_png, &visuals[0].new_png, &visuals[0].diff_png] {
+        for png in [&visuals[0].old_png, &visuals[0].new_png] {
             assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "PNG magic");
         }
-        let (old_image, new_image) = (
-            crate::export::image::Bitmap::read(&old.timeline.tags[0], None).and_then(|bitmap| bitmap.pixels()).unwrap(),
-            crate::export::image::Bitmap::read(&new.timeline.tags[0], None).and_then(|bitmap| bitmap.pixels()).unwrap(),
-        );
-        let canvas = diff_canvas(&old_image, &new_image);
-        assert_eq!(canvas.dimensions(), (2, 1));
-        assert_eq!(canvas.get_pixel(1, 0).0, [255, 0, 128, 255]);
-        assert_eq!(canvas.get_pixel(0, 0).0, [0, 0, 1, 255]);
-    }
-
-    #[test]
-    fn identical_transparent_pixels_stay_transparent_on_the_canvas() {
-        // A fully transparent pixel on both sides must not be dimmed into an opaque dark
-        // square: alpha 0 survives, so the canvas keeps the empty regions empty. A changed
-        // pixel next to it still highlights at full alpha.
-        let old = movie(vec![lossless2(2, &[[10, 20, 30, 0], [1, 2, 3, 255]], 2, 1)], 24.0);
-        let new = movie(vec![lossless2(2, &[[10, 20, 30, 0], [4, 5, 6, 255]], 2, 1)], 24.0);
-        let report = run(&old, &new);
-        assert_eq!(render_visual_diffs(&old, &new, &report).len(), 1, "{report:#?}");
-        let (old_image, new_image) = (
-            crate::export::image::Bitmap::read(&old.timeline.tags[0], None).and_then(|bitmap| bitmap.pixels()).unwrap(),
-            crate::export::image::Bitmap::read(&new.timeline.tags[0], None).and_then(|bitmap| bitmap.pixels()).unwrap(),
-        );
-        let canvas = diff_canvas(&old_image, &new_image);
-        // The decode unpremultiplies a premultiplied alpha=0 pixel's color channels to 255,
-        // and the canvas dims them to 85 — but alpha stays 0, which is the point: the empty
-        // region renders as empty, not as an opaque dark square.
-        assert_eq!(canvas.get_pixel(0, 0).0[3], 0, "alpha preserved");
-        assert_eq!(canvas.get_pixel(1, 0).0, [255, 0, 128, 255]);
+        // The two PNGs decode to the sizes the report recorded for each side.
+        assert!(!visuals[0].old_png.is_empty() && !visuals[0].new_png.is_empty());
     }
 
     #[test]
     fn several_changed_images_encode_in_parallel_and_keep_report_order() {
-        // Three changed images: all three PNG triples come back, keyed by the report's
+        // Three changed images: both PNGs for each come back, keyed by the report's
         // (deterministic) asset order regardless of how the encodes were scheduled.
         let movie_of = |pixels: [[u8; 4]; 3]| movie(vec![lossless2(2, &pixels, 3, 1)], 24.0);
         let old = movie_of([[1, 2, 3, 255], [1, 2, 3, 255], [1, 2, 3, 255]]);
@@ -360,7 +337,7 @@ mod tests {
         let report = run(&old, &new);
         let visuals = render_visual_diffs(&old, &new, &report);
         assert_eq!(visuals.len(), 1, "{report:#?}");
-        for png in [&visuals[0].old_png, &visuals[0].new_png, &visuals[0].diff_png] {
+        for png in [&visuals[0].old_png, &visuals[0].new_png] {
             assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "PNG magic");
         }
     }

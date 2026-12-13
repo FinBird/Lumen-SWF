@@ -5,7 +5,7 @@
 //! test tree and runs it against the final `index.rs`.
 
 use lumen::diff::{
-    diff_swfs, write_unified, write_unified_with_options, AssetChange, BindingChange, BindingKind, DiffKind, DiffOptions,
+    diff_swfs, write_unified, AssetChange, BindingChange, BindingKind, DiffKind, DiffOptions,
     RenderOptions,
 };
 use lumen::export::Kind;
@@ -799,7 +799,9 @@ fn lossless_bitmap(id: u16) -> Tag {
     body.extend(1u16.to_le_bytes());
     body.extend(1u16.to_le_bytes());
     // zlib compressed 4-byte pixel row [0, 0, 0, 0]
-    body.extend([0x78, 0x9c, 0x63, 0x60, 0x60, 0x60, 0x00, 0x00, 0x00, 0x05, 0x00, 0x01]);
+    body.extend([
+        0x78, 0x9c, 0x63, 0x60, 0x60, 0x60, 0x00, 0x00, 0x00, 0x05, 0x00, 0x01,
+    ]);
     Tag::new(code::DEFINE_BITS_LOSSLESS, body)
 }
 
@@ -816,7 +818,13 @@ fn font2(id: u16, name: &str) -> Tag {
 fn solid_shape(id: u16) -> Tag {
     let mut w = lumen::io::Writer::new();
     w.u16(id);
-    Rect { x_min: 0, x_max: 0, y_min: 0, y_max: 0 }.write(&mut w);
+    Rect {
+        x_min: 0,
+        x_max: 0,
+        y_min: 0,
+        y_max: 0,
+    }
+    .write(&mut w);
     w.u8(1); // FillStyleCount
     w.u8(0x00); // solid fill
     w.u8(0);
@@ -831,7 +839,13 @@ fn solid_shape(id: u16) -> Tag {
 fn bitmap_shape(id: u16, bitmap_id: u16) -> Tag {
     let mut w = lumen::io::Writer::new();
     w.u16(id);
-    Rect { x_min: 0, x_max: 0, y_min: 0, y_max: 0 }.write(&mut w);
+    Rect {
+        x_min: 0,
+        x_max: 0,
+        y_min: 0,
+        y_max: 0,
+    }
+    .write(&mut w);
     w.u8(1); // FillStyleCount
     w.u8(0x40); // repeating bitmap fill
     w.u16(bitmap_id);
@@ -845,7 +859,13 @@ fn bitmap_shape(id: u16, bitmap_id: u16) -> Tag {
 fn define_text(id: u16, font_id: u16) -> Tag {
     let mut w = lumen::io::Writer::new();
     w.u16(id);
-    Rect { x_min: 0, x_max: 0, y_min: 0, y_max: 0 }.write(&mut w);
+    Rect {
+        x_min: 0,
+        x_max: 0,
+        y_min: 0,
+        y_max: 0,
+    }
+    .write(&mut w);
     w.u8(0x00); // identity MATRIX
     w.u8(0); // glyph_bits
     w.u8(0); // advance_bits
@@ -899,28 +919,33 @@ fn swf_meta_reports_file_attributes_script_limits_and_metadata() {
         report
             .swf
             .iter()
-            .any(|f| f.field == "file_attributes.use_network" && f.old == "false" && f.new == "true"),
+            .any(|f| f.field == "file_attributes.use_network"
+                && f.old == "false"
+                && f.new == "true"),
         "{report:#?}"
     );
     assert!(
         report
             .swf
             .iter()
-            .any(|f| f.field == "script_limits.max_recursion_depth" && f.old == "100" && f.new == "200"),
+            .any(|f| f.field == "script_limits.max_recursion_depth"
+                && f.old == "100"
+                && f.new == "200"),
         "{report:#?}"
     );
     assert!(
         report
             .swf
             .iter()
-            .any(|f| f.field == "script_limits.script_timeout_seconds" && f.old == "15" && f.new == "30"),
+            .any(|f| f.field == "script_limits.script_timeout_seconds"
+                && f.old == "15"
+                && f.new == "30"),
         "{report:#?}"
     );
     assert!(
-        report
-            .swf
-            .iter()
-            .any(|f| f.field == "metadata" && f.old == "<rdf>old</rdf>" && f.new == "<rdf>new</rdf>"),
+        report.swf.iter().any(|f| f.field == "metadata"
+            && f.old == "<rdf>old</rdf>"
+            && f.new == "<rdf>new</rdf>"),
         "{report:#?}"
     );
 }
@@ -1086,7 +1111,10 @@ fn free_character_and_sound_stream_head_diff_cleanly() {
 
 fn nested_sprite(id: u16, child: u16) -> Tag {
     // A sprite whose timeline places another sprite (depth 1) and shows one frame.
-    sprite(id, vec![place2(1, child), Tag::new(code::SHOW_FRAME, vec![])])
+    sprite(
+        id,
+        vec![place2(1, child), Tag::new(code::SHOW_FRAME, vec![])],
+    )
 }
 
 #[test]
@@ -1112,7 +1140,11 @@ fn nested_unnamed_sprite_chains_pair_without_false_changes() {
         &old,
         &new,
         &DiffOptions {
-            kinds: [DiffKind::Export(Kind::Frames), DiffKind::Export(Kind::Sprites)].into(),
+            kinds: [
+                DiffKind::Export(Kind::Frames),
+                DiffKind::Export(Kind::Sprites),
+            ]
+            .into(),
             ..Default::default()
         },
     )
@@ -1122,14 +1154,23 @@ fn nested_unnamed_sprite_chains_pair_without_false_changes() {
         "a synchronized renumbering of a nested sprite chain is silent by default: {report:#?}"
     );
     // With show_non_semantic the renumbering surfaces as IdShifted entries only.
-    let opts = assets_only(&[DiffKind::Export(Kind::Frames), DiffKind::Export(Kind::Sprites)]);
+    let opts = assets_only(&[
+        DiffKind::Export(Kind::Frames),
+        DiffKind::Export(Kind::Sprites),
+    ]);
     let report = diff_swfs(&old, &new, &opts).unwrap();
     assert!(
-        report.assets.iter().all(|a| matches!(a.change, AssetChange::IdShifted { .. })),
+        report
+            .assets
+            .iter()
+            .all(|a| matches!(a.change, AssetChange::IdShifted { .. })),
         "only non-semantic shifts, no real changes: {report:#?}"
     );
     assert_eq!(report.assets.len(), 2, "{report:#?}");
-    assert!(!report.assets.iter().any(|a| a.kind == Kind::Frames), "{report:#?}");
+    assert!(
+        !report.assets.iter().any(|a| a.kind == Kind::Frames),
+        "{report:#?}"
+    );
 
     // Editing the leaf payload while keeping its export name stable: the leaf pairs across
     // the id move, exactly one Modified on the leaf, every enclosing sprite timeline clean.
@@ -1219,7 +1260,11 @@ fn same_id_removal_and_addition_changes_every_composite_reference() {
         if replaced {
             bitmap.code = code::DEFINE_BITS_LOSSLESS2;
         }
-        let child = if replaced { bitmap_shape(41, 40) } else { solid_shape(41) };
+        let child = if replaced {
+            bitmap_shape(41, 40)
+        } else {
+            solid_shape(41)
+        };
         let mut tags = vec![
             bitmap,
             child,
@@ -1244,40 +1289,85 @@ fn same_id_removal_and_addition_changes_every_composite_reference() {
     let old = movie(false);
     let new = movie(true);
     let report = diff_swfs(&old, &new, &DiffOptions::default()).unwrap();
-    for key in ["parent.shape", "parent.button", "parent.text", "parent.noise"] {
+    for key in [
+        "parent.shape",
+        "parent.button",
+        "parent.text",
+        "parent.noise",
+    ] {
         let changes: Vec<_> = report.assets.iter().filter(|a| a.key == key).collect();
         assert_eq!(changes.len(), 1, "{key}: {report:#?}");
-        assert!(matches!(changes[0].change, AssetChange::Modified { .. }), "{key}: {report:#?}");
+        assert!(
+            matches!(changes[0].change, AssetChange::Modified { .. }),
+            "{key}: {report:#?}"
+        );
     }
     for kind in ["bitmap", "shape", "font", "sound"] {
-        assert!(matches!(asset(&report, &format!("old.{kind}")).map(|a| &a.change), Some(AssetChange::Removed { .. })), "{report:#?}");
-        assert!(matches!(asset(&report, &format!("new.{kind}")).map(|a| &a.change), Some(AssetChange::Added { .. })), "{report:#?}");
+        assert!(
+            matches!(
+                asset(&report, &format!("old.{kind}")).map(|a| &a.change),
+                Some(AssetChange::Removed { .. })
+            ),
+            "{report:#?}"
+        );
+        assert!(
+            matches!(
+                asset(&report, &format!("new.{kind}")).map(|a| &a.change),
+                Some(AssetChange::Added { .. })
+            ),
+            "{report:#?}"
+        );
     }
 }
 
 #[test]
 fn define_button_sound_follows_renumbered_sound_and_stays_a_non_semantic_shift() {
     let make = |b: u16, s1: u16, s2: u16, sh: u16| {
-        swf(10, vec![
-            solid_shape(sh),
-            one_sample_sound(s1, 100),
-            one_sample_sound(s2, 200),
-            define_button2(b, sh),
-            button_sound(b, [s1, 0, 0, 0]),
-            button_sound(b, [s2, 0, 0, 0]),
-            export_name(b, "noisy"),
-        ])
+        swf(
+            10,
+            vec![
+                solid_shape(sh),
+                one_sample_sound(s1, 100),
+                one_sample_sound(s2, 200),
+                define_button2(b, sh),
+                button_sound(b, [s1, 0, 0, 0]),
+                button_sound(b, [s2, 0, 0, 0]),
+                export_name(b, "noisy"),
+            ],
+        )
     };
     let old = make(5, 6, 7, 8);
     let new = make(15, 17, 16, 18);
-    let opts = assets_only(&[DiffKind::Export(Kind::Buttons), DiffKind::Export(Kind::Sounds)]);
+    let opts = assets_only(&[
+        DiffKind::Export(Kind::Buttons),
+        DiffKind::Export(Kind::Sounds),
+    ]);
     let report = diff_swfs(&old, &new, &opts).unwrap();
     assert!(report.warnings.is_empty(), "{report:#?}");
     let noisy = asset(&report, "noisy").expect("button paired by export name");
-    assert!(matches!(noisy.change, AssetChange::IdShifted { old_id: 5, new_id: 15, .. }), "{report:#?}");
+    assert!(
+        matches!(
+            noisy.change,
+            AssetChange::IdShifted {
+                old_id: 5,
+                new_id: 15,
+                ..
+            }
+        ),
+        "{report:#?}"
+    );
     assert_eq!(report.assets.len(), 3, "{report:#?}");
-    assert!(report.assets.iter().all(|a| matches!(a.change, AssetChange::IdShifted { .. })), "{report:#?}");
-    let plain = DiffOptions { show_non_semantic: false, ..opts };
+    assert!(
+        report
+            .assets
+            .iter()
+            .all(|a| matches!(a.change, AssetChange::IdShifted { .. })),
+        "{report:#?}"
+    );
+    let plain = DiffOptions {
+        show_non_semantic: false,
+        ..opts
+    };
     let report = diff_swfs(&old, &new, &plain).unwrap();
     assert!(report.assets.is_empty(), "{report:#?}");
     assert_eq!(report.summary.non_semantic_suppressed, 3, "{report:#?}");
@@ -1350,7 +1440,10 @@ fn dangling_reference_disambiguation_never_breaks_the_timeline_gate() {
     );
 
     // New side defines the previously dangling id 9: the timeline now differs.
-    let new = swf(10, vec![binary(2, b"live"), binary(9, b"appeared"), dangling(9)]);
+    let new = swf(
+        10,
+        vec![binary(2, b"live"), binary(9, b"appeared"), dangling(9)],
+    );
     let report = diff_swfs(&old, &new, &opts).unwrap();
     let frames: Vec<_> = report
         .assets
@@ -1427,7 +1520,11 @@ fn anonymous_sprite_that_gains_a_symbol_name_is_one_rename() {
     assert_eq!(old_key.as_str(), "sprites:7");
     assert_eq!(new_key.as_str(), "assets.Child");
     assert_eq!((*old_id, *new_id), (Some(7), Some(7)));
-    assert_eq!(hash.len(), 64, "the full blake3 digest is kept on the entry: {hash}");
+    assert_eq!(
+        hash.len(),
+        64,
+        "the full blake3 digest is kept on the entry: {hash}"
+    );
     assert!(hash.chars().all(|c| c.is_ascii_hexdigit()), "{hash}");
     assert!(*bytes > 0);
     assert_eq!(
@@ -1462,7 +1559,11 @@ fn anonymous_sprite_that_gains_a_symbol_name_is_one_rename() {
         ("assets.Child", "sprites:7")
     );
     assert_eq!((*rev_old_id, *rev_new_id), (Some(7), Some(7)));
-    assert_eq!((rev_hash, rev_bytes), (hash, bytes), "the payload is identical both ways");
+    assert_eq!(
+        (rev_hash, rev_bytes),
+        (hash, bytes),
+        "the payload is identical both ways"
+    );
 }
 
 /// A rename that also moved the character id keeps the same shape, and the rendered line spells
@@ -1492,7 +1593,11 @@ fn renamed_sprite_that_also_moved_its_id_stays_one_rename() {
     assert_eq!(new_key.as_str(), "assets.Child");
     assert_eq!((*old_id, *new_id), (Some(7), Some(70)));
     assert_eq!(
-        (report.summary.renamed, report.summary.added, report.summary.removed),
+        (
+            report.summary.renamed,
+            report.summary.added,
+            report.summary.removed
+        ),
         (1, 0, 0),
         "{report:#?}"
     );
@@ -1517,7 +1622,7 @@ fn renamed_sprite_that_also_moved_its_id_stays_one_rename() {
     assert_eq!((*rev_old_id, *rev_new_id), (Some(70), Some(7)));
 
     let mut buf: Vec<u8> = Vec::new();
-    write_unified(&report, &mut buf).unwrap();
+    write_unified(&report, &mut buf, &RenderOptions::default()).unwrap();
     let text = String::from_utf8(buf).unwrap();
     let line = text
         .lines()
@@ -1543,7 +1648,10 @@ fn a_named_bucket_head_does_not_swallow_the_anonymous_rename() {
             export_name(1, "assets.OldName"),
         ],
     );
-    let new = swf(10, vec![binary(5, b"shared"), export_name(5, "assets.NewName")]);
+    let new = swf(
+        10,
+        vec![binary(5, b"shared"), export_name(5, "assets.NewName")],
+    );
     let opts = assets_only(&[DiffKind::Export(Kind::BinaryData)]);
     let report = diff_swfs(&old, &new, &opts).unwrap();
     assert!(report.warnings.is_empty(), "{report:#?}");
@@ -1563,7 +1671,9 @@ fn a_named_bucket_head_does_not_swallow_the_anonymous_rename() {
         .assets
         .iter()
         .find(|asset| matches!(asset.change, AssetChange::Renamed { .. }))
-        .unwrap_or_else(|| panic!("the anonymous asset must rename into the new name: {report:#?}"));
+        .unwrap_or_else(|| {
+            panic!("the anonymous asset must rename into the new name: {report:#?}")
+        });
     let AssetChange::Renamed {
         old_key,
         new_key,
@@ -1579,13 +1689,23 @@ fn a_named_bucket_head_does_not_swallow_the_anonymous_rename() {
     assert_eq!(new_key.as_str(), "assets.NewName");
     assert_eq!((*old_id, *new_id), (Some(2), Some(5)));
     assert_eq!(renamed.key, "assets.NewName");
-    assert_eq!(hash.len(), 64, "the full blake3 digest is kept on the entry: {hash}");
+    assert_eq!(
+        hash.len(),
+        64,
+        "the full blake3 digest is kept on the entry: {hash}"
+    );
 
     // The differently named old asset cannot pair with the new name: it stays removed.
     let removed = asset(&report, "assets.OldName")
         .unwrap_or_else(|| panic!("the differently named asset must stay removed: {report:#?}"));
     assert!(
-        matches!(removed.change, AssetChange::Removed { old_id: Some(1), .. }),
+        matches!(
+            removed.change,
+            AssetChange::Removed {
+                old_id: Some(1),
+                ..
+            }
+        ),
         "{report:#?}"
     );
 
@@ -1607,16 +1727,33 @@ fn a_named_bucket_head_does_not_swallow_the_anonymous_rename() {
         .iter()
         .find(|asset| matches!(asset.change, AssetChange::Renamed { .. }))
         .unwrap_or_else(|| panic!("the rename must mirror: {reverse:#?}"));
-    let AssetChange::Renamed { old_key: rev_old, new_key: rev_new, old_id: rev_old_id, new_id: rev_new_id, .. } =
-        &reverse_renamed.change
+    let AssetChange::Renamed {
+        old_key: rev_old,
+        new_key: rev_new,
+        old_id: rev_old_id,
+        new_id: rev_new_id,
+        ..
+    } = &reverse_renamed.change
     else {
         unreachable!()
     };
-    assert_eq!((rev_old.as_str(), rev_new.as_str()), ("assets.NewName", "binaryData:2"));
+    assert_eq!(
+        (rev_old.as_str(), rev_new.as_str()),
+        ("assets.NewName", "binaryData:2")
+    );
     assert_eq!((*rev_old_id, *rev_new_id), (Some(5), Some(2)));
     let reverse_added = asset(&reverse, "assets.OldName")
         .unwrap_or_else(|| panic!("the differently named asset must stay added: {reverse:#?}"));
-    assert!(matches!(reverse_added.change, AssetChange::Added { new_id: Some(1), .. }), "{reverse:#?}");
+    assert!(
+        matches!(
+            reverse_added.change,
+            AssetChange::Added {
+                new_id: Some(1),
+                ..
+            }
+        ),
+        "{reverse:#?}"
+    );
 }
 
 /// The rename gets its own semantic-summary group (`renamed sprites (1)`) and renders as a
@@ -1645,9 +1782,12 @@ fn renamed_assets_get_their_own_summary_group_and_one_arrow_line() {
     );
 
     let mut buf: Vec<u8> = Vec::new();
-    write_unified(&report, &mut buf).unwrap();
-    let text = String::from_utf8(buf).unwrap();
-    assert!(!text.contains('\u{1b}'), "plain output must stay escape free: {text}");
+    write_unified(&report, &mut buf, &RenderOptions::default()).unwrap();
+    let text = String::from_utf8(buf.clone()).unwrap();
+    assert!(
+        !text.contains('\u{1b}'),
+        "plain output must stay escape free: {text}"
+    );
     assert!(text.contains("\n[assets]\n"), "{text}");
     assert_eq!(
         text.lines().find(|line| line.starts_with("> sprites ")),
@@ -1655,21 +1795,10 @@ fn renamed_assets_get_their_own_summary_group_and_one_arrow_line() {
         "{text}"
     );
 
-    let mut colored_buf: Vec<u8> = Vec::new();
-    write_unified_with_options(
-        &report,
-        &mut colored_buf,
-        &RenderOptions {
-            color: true,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let colored = String::from_utf8(colored_buf).unwrap();
-    assert!(
-        colored.contains(&format!("\u{1b}[1;33m{expected}\u{1b}[0m")),
-        "a rename line is painted like every other `>` line: {colored}"
-    );
+    // The output is plain text on every path: rendering again changes nothing.
+    let mut again: Vec<u8> = Vec::new();
+    write_unified(&report, &mut again, &RenderOptions::default()).unwrap();
+    assert_eq!(again, buf);
 }
 
 // ---------------------------------------------------------------------------
@@ -1705,7 +1834,11 @@ fn deep_sprite_chain_renumbering_stays_silent_and_mirror_symmetric() {
     let old = deep_sprite_chain(depth, 100);
     let new = deep_sprite_chain(depth, 300);
     let opts = DiffOptions {
-        kinds: [DiffKind::Export(Kind::Sprites), DiffKind::Export(Kind::Frames)].into(),
+        kinds: [
+            DiffKind::Export(Kind::Sprites),
+            DiffKind::Export(Kind::Frames),
+        ]
+        .into(),
         ..Default::default()
     };
     let forward = diff_swfs(&old, &new, &opts).unwrap();
@@ -1798,7 +1931,11 @@ fn cyclic_sprite_pair_renumbers_silently_within_the_bounded_budget() {
     let old = cycle(10, 11);
     let new = cycle(20, 21);
     let opts = DiffOptions {
-        kinds: [DiffKind::Export(Kind::Sprites), DiffKind::Export(Kind::Frames)].into(),
+        kinds: [
+            DiffKind::Export(Kind::Sprites),
+            DiffKind::Export(Kind::Frames),
+        ]
+        .into(),
         ..Default::default()
     };
     let forward = diff_swfs(&old, &new, &opts).unwrap();

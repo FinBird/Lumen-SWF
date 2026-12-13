@@ -39,8 +39,14 @@ pub(super) fn diff_abc_meta(
 }
 #[cfg(test)]
 mod tests {
-    use crate::abc::{Abc, Class, Constants, Instance, MethodBody, MethodInfo, Multiname, Namespace, Script, Trait, TraitData};
-    use crate::diff::{diff_swfs, write_unified, AbcMetaChange, BindingChange, BindingKind, DiffKind, DiffOptions};
+    use crate::abc::{
+        Abc, Class, Constants, Instance, MethodBody, MethodInfo, Multiname, Namespace, Script,
+        Trait, TraitData,
+    };
+    use crate::diff::{
+        diff_swfs, write_unified, AbcMetaChange, BindingChange, BindingKind, DiffKind, DiffOptions,
+        RenderOptions,
+    };
     use crate::tags::{code, Tag};
     use crate::types::Rect;
     use crate::{Compression, SaveOptions, Swf};
@@ -117,12 +123,23 @@ mod tests {
                 strings: vec![String::new(), class_name.to_string(), String::new()],
                 namespaces: vec![
                     Namespace { kind: 0, name: 0 },
-                    Namespace { kind: 0x16, name: 2 },
+                    Namespace {
+                        kind: 0x16,
+                        name: 2,
+                    },
                 ],
                 ns_sets: vec![vec![]],
                 multinames: vec![
-                    Multiname::QName { attr: false, ns: 1, name: 1 },
-                    Multiname::QName { attr: false, ns: 1, name: 1 },
+                    Multiname::QName {
+                        attr: false,
+                        ns: 1,
+                        name: 1,
+                    },
+                    Multiname::QName {
+                        attr: false,
+                        ns: 1,
+                        name: 1,
+                    },
                 ],
                 ..Default::default()
             },
@@ -171,7 +188,10 @@ mod tests {
                 traits: vec![Trait {
                     name: 1,
                     attrs: 0,
-                    data: TraitData::Class { slot_id: 1, class: 0 },
+                    data: TraitData::Class {
+                        slot_id: 1,
+                        class: 0,
+                    },
                     metadata: vec![],
                 }],
             }],
@@ -233,15 +253,28 @@ mod tests {
         };
         let report = diff_swfs(&old, &new, &opts).unwrap();
         assert_eq!(report.swf.len(), 3, "{report:#?}");
-        assert!(report.swf.iter().any(|f| f.field == "file_attributes.use_network" && f.old == "false" && f.new == "true"));
-        assert!(report.swf.iter().any(|f| f.field == "script_limits.max_recursion_depth" && f.old == "100" && f.new == "200"));
-        assert!(report.swf.iter().any(|f| f.field == "background_color" && f.old == "#112233" && f.new == "#445566"));
+        assert!(report
+            .swf
+            .iter()
+            .any(|f| f.field == "file_attributes.use_network"
+                && f.old == "false"
+                && f.new == "true"));
+        assert!(report
+            .swf
+            .iter()
+            .any(|f| f.field == "script_limits.max_recursion_depth"
+                && f.old == "100"
+                && f.new == "200"));
+        assert!(report
+            .swf
+            .iter()
+            .any(|f| f.field == "background_color" && f.old == "#112233" && f.new == "#445566"));
         // Normalized CRLF -> LF in Metadata means no metadata diff.
         assert!(!report.swf.iter().any(|f| f.field == "metadata"));
         assert_eq!(report.summary.modified, 3);
 
         let mut text = Vec::new();
-        write_unified(&report, &mut text).unwrap();
+        write_unified(&report, &mut text, &RenderOptions::default()).unwrap();
         let text = String::from_utf8(text).unwrap();
         assert!(text.contains("[swf]"), "{text}");
     }
@@ -264,9 +297,26 @@ mod tests {
         };
         let report = diff_swfs(&old, &new, &opts).unwrap();
         assert_eq!(report.bindings.len(), 2, "{report:#?}");
-        assert!(report.bindings.iter().any(|b| b.kind == BindingKind::DocumentClass && b.name == "OldMain" && matches!(b.change, BindingChange::Removed { .. })));
-        assert!(report.bindings.iter().any(|b| b.kind == BindingKind::DocumentClass && b.name == "NewMain" && matches!(b.change, BindingChange::Added { .. })));
-        assert_eq!((report.summary.added, report.summary.removed, report.summary.modified), (1, 1, 0));
+        assert!(report
+            .bindings
+            .iter()
+            .any(|b| b.kind == BindingKind::DocumentClass
+                && b.name == "OldMain"
+                && matches!(b.change, BindingChange::Removed { .. })));
+        assert!(report
+            .bindings
+            .iter()
+            .any(|b| b.kind == BindingKind::DocumentClass
+                && b.name == "NewMain"
+                && matches!(b.change, BindingChange::Added { .. })));
+        assert_eq!(
+            (
+                report.summary.added,
+                report.summary.removed,
+                report.summary.modified
+            ),
+            (1, 1, 0)
+        );
 
         // With show_non_semantic, the 7 -> 8 shift surfaces on both SymbolClass and ExportAsset.
         let shown = diff_swfs(
@@ -299,8 +349,12 @@ mod tests {
         let AbcMetaChange::Modified { details } = &report.abc[0].change else {
             panic!("{report:#?}");
         };
-        assert!(details.iter().any(|d| d.field == "flags" && d.old == "LazyInitialize" && d.new == "none"));
-        assert!(details.iter().any(|d| d.field == "entry_point" && d.old.contains("MainA") && d.new.contains("MainB")));
+        assert!(details
+            .iter()
+            .any(|d| d.field == "flags" && d.old == "LazyInitialize" && d.new == "none"));
+        assert!(details.iter().any(|d| d.field == "entry_point"
+            && d.old.contains("MainA")
+            && d.new.contains("MainB")));
 
         // Corrupt ABCs with identical container headers produce zero [abc] diffs and no incomplete error.
         let broken1 = make_swf(vec![do_abc2(1, "broken", b"\xde\xad\xbe\xef")]);
@@ -329,7 +383,9 @@ mod tests {
         let AbcMetaChange::Modified { details } = &report.abc[0].change else {
             panic!("{report:#?}");
         };
-        assert!(details.iter().any(|d| d.field == "lossy_strings" && d.old != d.new));
+        assert!(details
+            .iter()
+            .any(|d| d.field == "lossy_strings" && d.old != d.new));
     }
 
     #[test]
@@ -363,10 +419,17 @@ mod tests {
         let new = make_swf(vec![do_abc(&second)]);
         let report = diff_swfs(&old, &new, &opts).unwrap();
         assert_eq!(report.abc.len(), 1, "{report:#?}");
-        assert!(matches!(report.abc[0].change, AbcMetaChange::Removed { .. }), "{report:#?}");
+        assert!(
+            matches!(report.abc[0].change, AbcMetaChange::Removed { .. }),
+            "{report:#?}"
+        );
         assert_eq!(report.abc[0].location, "[0]", "{report:#?}");
         assert_eq!(
-            (report.summary.added, report.summary.removed, report.summary.modified),
+            (
+                report.summary.added,
+                report.summary.removed,
+                report.summary.modified
+            ),
             (0, 1, 0),
             "{report:#?}"
         );
@@ -375,10 +438,17 @@ mod tests {
         // still pairs with itself and the new first is added at its own path.
         let mirrored = diff_swfs(&new, &old, &opts).unwrap();
         assert_eq!(mirrored.abc.len(), 1, "{mirrored:#?}");
-        assert!(matches!(mirrored.abc[0].change, AbcMetaChange::Added { .. }), "{mirrored:#?}");
+        assert!(
+            matches!(mirrored.abc[0].change, AbcMetaChange::Added { .. }),
+            "{mirrored:#?}"
+        );
         assert_eq!(mirrored.abc[0].location, "[0]", "{mirrored:#?}");
         assert_eq!(
-            (mirrored.summary.added, mirrored.summary.removed, mirrored.summary.modified),
+            (
+                mirrored.summary.added,
+                mirrored.summary.removed,
+                mirrored.summary.modified
+            ),
             (1, 0, 0),
             "{mirrored:#?}"
         );
@@ -401,7 +471,10 @@ mod tests {
         let new2 = make_swf(vec![do_abc2(0, "", &second)]);
         let report2 = diff_swfs(&old2, &new2, &opts).unwrap();
         assert_eq!(report2.abc.len(), 1, "{report2:#?}");
-        assert!(matches!(report2.abc[0].change, AbcMetaChange::Removed { .. }), "{report2:#?}");
+        assert!(
+            matches!(report2.abc[0].change, AbcMetaChange::Removed { .. }),
+            "{report2:#?}"
+        );
         assert_eq!(report2.abc[0].location, "[0]", "{report2:#?}");
     }
 

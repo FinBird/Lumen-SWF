@@ -21,10 +21,10 @@ pub(super) fn diff(old: &Swf, new: &Swf, _opts: &DiffOptions, report: &mut DiffR
     let mut changes = diff_field_maps(&old, &new);
     // An RDF metadata tag carries a whole XML document, so the raw field is one enormous string
     // that hides which value actually moved. When both sides hold the same element tree, one
-    // field per changed leaf replaces it; anything else keeps the raw field, so a structural
-    // difference can never disappear.
-    if let Some(leaves) = expand_rdf_metadata(&old, &new) {
-        changes.retain(|change| !is_metadata_field(&change.field));
+    // field per changed leaf replaces that tag's raw field only; every other metadata tag keeps
+    // its raw field, so a structural difference or a second tag's change can never disappear.
+    if let Some((key, leaves)) = expand_rdf_metadata(&old, &new) {
+        changes.retain(|change| change.field != key);
         changes.extend(leaves);
     }
     // One `FieldChange` per changed field; mirror that in the summary.
@@ -37,15 +37,19 @@ fn is_metadata_field(key: &str) -> bool {
     key == "metadata" || key.starts_with("metadata #")
 }
 
-/// One `metadata.<leaf>` field per changed leaf of the two RDF documents, or `None` when they
-/// cannot be compared leaf by leaf.
+/// One `metadata.<leaf>` field per changed leaf of the two RDF documents, plus the field key
+/// those leaves replace, or `None` when the documents cannot be compared leaf by leaf.
 ///
 /// XMP metadata is a whole XML document inside one tag, so a raw comparison is a single
 /// 700-character value that hides which date or generator actually moved. Comparing the same
 /// element tree leaf by leaf keeps the interesting value on its own line. Any structural
 /// difference — a different tree, changed attributes, text mixed into an inner element —
-/// returns `None` and the raw field stays, exactly as before.
-fn expand_rdf_metadata(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -> Option<Vec<FieldChange>> {
+/// returns `None` and the raw field stays, exactly as before. Only the returned key is replaced
+/// by the leaves; any other metadata tag keeps its raw field.
+fn expand_rdf_metadata(
+    old: &BTreeMap<String, String>,
+    new: &BTreeMap<String, String>,
+) -> Option<(String, Vec<FieldChange>)> {
     let (key, old_xml) = old.iter().find(|(key, value)| is_metadata_field(key) && value.contains("<rdf:RDF"))?;
     let new_xml = new.get(key)?;
     if !new_xml.contains("<rdf:RDF") {
@@ -70,7 +74,7 @@ fn expand_rdf_metadata(old: &BTreeMap<String, String>, new: &BTreeMap<String, St
         .collect();
     // An empty expansion would drop a difference the raw text still shows (indentation, say):
     // keep the raw field instead of reporting nothing at all.
-    (!leaves.is_empty()).then_some(leaves)
+    (!leaves.is_empty()).then(|| (key.clone(), leaves))
 }
 
 /// One side's RDF metadata reduced to what a diff can address: the text of every leaf element
@@ -467,6 +471,91 @@ fn parse_scene_and_frame_labels(out: &mut TagFields, r: &mut Reader, tag: &Tag) 
 #[cfg(test)]
 mod tests {
     use super::compile_date;
+    use crate::diff::{diff_swfs, write_json, DiffKind, DiffOptions, RenderOptions};
+    use crate::tags::{code, Tag};
+    use crate::types::Rect;
+    use crate::{Compression, SaveOptions, Swf};
+
+    fn make_swf(tags: Vec<Tag>) -> Swf {
+        let mut all = tags;
+        all.push(Tag::new(code::SHOW_FRAME, vec![]));
+        all.push(Tag::new(code::END, vec![]));
+        let swf = Swf::new(
+            10,
+            Rect {
+                x_min: 0,
+                x_max: 16000,
+                y_min: 0,
+                y_max: 12000,
+            },
+            24.0,
+            1,
+            all,
+        );
+        let bytes = swf
+            .save(&SaveOptions {
+                compression: Compression::None,
+                encrypt: false,
+            })
+            .unwrap();
+        Swf::parse(&bytes).unwrap()
+    }
+
+    fn rdf_metadata(date: &str) -> Vec<u8> {
+        format!("<rdf:RDF><rdf:Description><dc:date>{date}</dc:date></rdf:Description></rdf:RDF>\0")
+            .into_bytes()
+    }
+
+    #[test]
+    fn only_the_expanded_metadata_tag_is_replaced_by_leaf_fields() {
+        let old = make_swf(vec![
+            Tag::new(code::METADATA, rdf_metadata("2024-6-21")),
+            Tag::new(
+                code::METADATA,
+                b"<rdf:RDF><rdf:Description>broken\0".to_vec(),
+            ),
+            Tag::new(code::METADATA, b"plain old\0".to_vec()),
+        ]);
+        let new = make_swf(vec![
+            Tag::new(code::METADATA, rdf_metadata("2026-10-30")),
+            Tag::new(
+                code::METADATA,
+                b"<rdf:RDF><rdf:Description>broken too\0".to_vec(),
+            ),
+            Tag::new(code::METADATA, b"plain new\0".to_vec()),
+        ]);
+        let report = diff_swfs(
+            &old,
+            &new,
+            &DiffOptions {
+                kinds: [DiffKind::Swf].into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let fields: Vec<&str> = report
+            .swf
+            .iter()
+            .map(|field| field.field.as_str())
+            .collect();
+        // Only the tag that actually expanded is replaced by its leaf fields.
+        assert!(fields.contains(&"metadata.dc:date"), "{report:#?}");
+        assert!(
+            !fields.contains(&"metadata"),
+            "the expanded raw field is replaced: {report:#?}"
+        );
+        // A second RDF tag and a non-RDF tag keep their raw fields, so their changes stay visible.
+        assert!(fields.contains(&"metadata #2"), "{report:#?}");
+        assert!(fields.contains(&"metadata #3"), "{report:#?}");
+        assert_eq!(report.summary.modified, fields.len(), "{report:#?}");
+
+        // The JSON envelope flattens the report, so the surviving keys are visible there too.
+        let mut json = Vec::new();
+        write_json(&report, &mut json, &RenderOptions::default()).unwrap();
+        let json = String::from_utf8(json).unwrap();
+        assert!(json.contains("\"metadata #2\""), "{json}");
+        assert!(json.contains("\"metadata #3\""), "{json}");
+    }
 
     #[test]
     fn compile_date_is_rendered_with_an_iso_timestamp() {

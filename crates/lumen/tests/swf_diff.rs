@@ -1,8 +1,12 @@
 use lumen::abc::decomp::BigStackPool;
-use lumen::abc::{ns_kind, pool, Abc, Class, Instance, Exception, MethodBody, MethodInfo, Script, Trait, TraitData};
+use lumen::abc::{
+    ns_kind, pool, Abc, Class, Exception, Instance, MethodBody, MethodInfo, Script, Trait,
+    TraitData,
+};
 use lumen::diff::{
-    diff_swfs, diff_swfs_with_pool, write_stat, write_unified, AssetChange, CodeViewKind, DiffKind, DiffOptions, DiffReport,
-    FallbackReason, ScriptChange, ScriptMode, SemanticVerdict, UnitDiff,
+    diff_swfs, diff_swfs_with_pool, write_stat, write_unified, AssetChange, CodeViewKind, DiffKind,
+    DiffOptions, DiffReport, FallbackReason, RenderOptions, ScriptChange, ScriptMode,
+    SemanticVerdict, UnitDiff,
 };
 use lumen::export::Kind;
 use lumen::tags::code;
@@ -10,7 +14,10 @@ use lumen::types::Rect;
 use lumen::{Compression, SaveOptions, Swf, Tag};
 
 fn swf(rate: f32, mut tags: Vec<Tag>) -> Swf {
-    tags.extend([Tag::new(code::SHOW_FRAME, vec![]), Tag::new(code::END, vec![])]);
+    tags.extend([
+        Tag::new(code::SHOW_FRAME, vec![]),
+        Tag::new(code::END, vec![]),
+    ]);
     let swf = Swf::new(
         10,
         Rect {
@@ -49,11 +56,28 @@ fn export_name(id: u16, name: &str) -> Tag {
 
 #[test]
 fn compares_header_and_aligns_binary_assets_by_name_and_content() {
-    let old = swf(24.0, vec![binary(3, b"same"), binary(7, b"old bytes"), export_name(7, "payload")]);
-    let new = swf(30.0, vec![binary(4, b"same"), binary(8, b"new bytes"), export_name(8, "payload")]);
+    let old = swf(
+        24.0,
+        vec![
+            binary(3, b"same"),
+            binary(7, b"old bytes"),
+            export_name(7, "payload"),
+        ],
+    );
+    let new = swf(
+        30.0,
+        vec![
+            binary(4, b"same"),
+            binary(8, b"new bytes"),
+            export_name(8, "payload"),
+        ],
+    );
     let report = diff_swfs(&old, &new, &DiffOptions::default()).unwrap();
     assert!(
-        report.header.iter().any(|field| field.old == "24" && field.new == "30"),
+        report
+            .header
+            .iter()
+            .any(|field| field.old == "24" && field.new == "30"),
         "{:?}",
         report.header
     );
@@ -75,10 +99,14 @@ fn compares_header_and_aligns_binary_assets_by_name_and_content() {
     };
     let shown = diff_swfs(&old, &new, &opts).unwrap();
     assert!(shown.header.is_empty());
-    assert!(shown
-        .assets
-        .iter()
-        .any(|asset| matches!(asset.change, AssetChange::IdShifted { old_id: 3, new_id: 4, .. })));
+    assert!(shown.assets.iter().any(|asset| matches!(
+        asset.change,
+        AssetChange::IdShifted {
+            old_id: 3,
+            new_id: 4,
+            ..
+        }
+    )));
 }
 
 fn method(abc: &mut Abc, bytes: &[u8]) -> usize {
@@ -129,7 +157,10 @@ fn as3(class: &str, body: &[u8], reorder_methods: bool) -> Swf {
         traits: vec![Trait {
             name: run_name,
             attrs: 0,
-            data: TraitData::Method { disp_id: 0, method: run },
+            data: TraitData::Method {
+                disp_id: 0,
+                method: run,
+            },
             metadata: vec![],
         }],
     });
@@ -138,7 +169,10 @@ fn as3(class: &str, body: &[u8], reorder_methods: bool) -> Swf {
         traits: vec![Trait {
             name,
             attrs: 0,
-            data: TraitData::Class { slot_id: 0, class: 0 },
+            data: TraitData::Class {
+                slot_id: 0,
+                class: 0,
+            },
             metadata: vec![],
         }],
     });
@@ -189,7 +223,10 @@ fn skips_relocated_method_indices_and_normalizes_registers_and_offsets() {
     )
     .unwrap();
     assert_eq!(only_unit(&shown).verdict, SemanticVerdict::NonSemantic);
-    assert!(only_unit(&shown).views.iter().any(|view| !view.hunks.is_empty()));
+    assert!(only_unit(&shown)
+        .views
+        .iter()
+        .any(|view| !view.hunks.is_empty()));
     let strict = diff_swfs(
         &old,
         &new,
@@ -223,16 +260,18 @@ fn auto_emits_actionscript_for_a_healthy_changed_body() {
     assert_eq!(unit.views[0].kind, CodeViewKind::As);
     assert_eq!(unit.views[0].fallback, None);
     let mut text = Vec::new();
-    write_unified(&report, &mut text).unwrap();
+    write_unified(&report, &mut text, &RenderOptions::default()).unwrap();
     let text = String::from_utf8(text).unwrap();
     assert!(
-        text.lines()
-            .any(|line| line.strip_prefix('-').is_some_and(|s| s.trim() == "return 7;")),
+        text.lines().any(|line| line
+            .strip_prefix('-')
+            .is_some_and(|s| s.trim() == "return 7;")),
         "{text}"
     );
     assert!(
-        text.lines()
-            .any(|line| line.strip_prefix('+').is_some_and(|s| s.trim() == "return 8;")),
+        text.lines().any(|line| line
+            .strip_prefix('+')
+            .is_some_and(|s| s.trim() == "return 8;")),
         "{text}"
     );
 }
@@ -252,7 +291,10 @@ fn degraded_body_falls_back_and_parallel_text_is_identical() {
     for pool in [&one, &four, &four] {
         let repeated = diff_swfs_with_pool(pool, &old, &new, &opts).unwrap();
         assert_eq!(report, repeated);
-        for render in [write_unified, write_stat] {
+        for render in [
+            |r: &DiffReport, out: &mut Vec<u8>| write_unified(r, out, &RenderOptions::default()),
+            |r: &DiffReport, out: &mut Vec<u8>| write_stat(r, out, &RenderOptions::default()),
+        ] {
             let (mut a, mut b) = (Vec::new(), Vec::new());
             render(&report, &mut a).unwrap();
             render(&repeated, &mut b).unwrap();
@@ -286,7 +328,14 @@ fn fuzzy_renames_can_be_disabled_and_filters_follow_both_names() {
         },
     )
     .unwrap();
-    assert_eq!((split.summary.removed, split.summary.added, split.summary.renamed), (1, 1, 0));
+    assert_eq!(
+        (
+            split.summary.removed,
+            split.summary.added,
+            split.summary.renamed
+        ),
+        (1, 1, 0)
+    );
 }
 
 #[test]
@@ -319,11 +368,27 @@ fn avm1_compares_all_reachable_pools_at_a_branch_merge() {
     };
     let old = movie("alpha");
     let new = movie("bravo");
-    for opts in [scripts(), DiffOptions { show_non_semantic: true, ..scripts() }, DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() }] {
-        let opts = DiffOptions { script_mode: ScriptMode::Pcode, ..opts };
+    for opts in [
+        scripts(),
+        DiffOptions {
+            show_non_semantic: true,
+            ..scripts()
+        },
+        DiffOptions {
+            script_mode: ScriptMode::Pcode,
+            ..scripts()
+        },
+    ] {
+        let opts = DiffOptions {
+            script_mode: ScriptMode::Pcode,
+            ..opts
+        };
         let report = diff_swfs(&old, &new, &opts).unwrap();
         let unit = only_unit(&report);
-        assert!(matches!(unit.verdict, SemanticVerdict::Changed { body: true, .. }), "{report:#?}");
+        assert!(
+            matches!(unit.verdict, SemanticVerdict::Changed { body: true, .. }),
+            "{report:#?}"
+        );
         let text = unified_text(&report);
         assert!(text.contains("alpha") && text.contains("bravo"), "{text}");
     }
@@ -332,22 +397,37 @@ fn avm1_compares_all_reachable_pools_at_a_branch_merge() {
 #[test]
 fn exact_rename_matching_distinguishes_reversed_operands() {
     let combined = |items: [(&str, u8, u8); 2]| {
-        let tags = items.into_iter().flat_map(|(name, left, right)| {
-            as3(name, &[0x24, left, 0x24, right, 0xa1, 0x48], false)
-                .timeline.tags.into_iter().filter(|tag| tag.code == code::DO_ABC2)
-        }).collect();
+        let tags = items
+            .into_iter()
+            .flat_map(|(name, left, right)| {
+                as3(name, &[0x24, left, 0x24, right, 0xa1, 0x48], false)
+                    .timeline
+                    .tags
+                    .into_iter()
+                    .filter(|tag| tag.code == code::DO_ABC2)
+            })
+            .collect();
         swf(24.0, tags)
     };
     let old = combined([("A", 7, 2), ("B", 2, 7)]);
     let new = combined([("C", 2, 7), ("D", 7, 2)]);
     let report = diff_swfs(&old, &new, &scripts()).unwrap();
-    let mut pairs: Vec<_> = report.scripts.iter().map(|script| match &script.change {
-        ScriptChange::Renamed { old_key, new_key, units, .. } => {
-            assert!(units.is_empty(), "{units:#?}");
-            (old_key.as_str(), new_key.as_str())
-        }
-        other => panic!("{other:#?}"),
-    }).collect();
+    let mut pairs: Vec<_> = report
+        .scripts
+        .iter()
+        .map(|script| match &script.change {
+            ScriptChange::Renamed {
+                old_key,
+                new_key,
+                units,
+                ..
+            } => {
+                assert!(units.is_empty(), "{units:#?}");
+                (old_key.as_str(), new_key.as_str())
+            }
+            other => panic!("{other:#?}"),
+        })
+        .collect();
     pairs.sort_unstable();
     assert_eq!(pairs, [("demo.A", "demo.D"), ("demo.B", "demo.C")]);
 }
@@ -365,7 +445,10 @@ fn clip_action_edits_do_not_also_change_frame_assets() {
     use lumen::action::compile::{compile, Target};
 
     let movie = |text: &str, depth: u16| {
-        let actions = compile(text, 10, Target::Actions, &[], None).unwrap().actions.to_bytes();
+        let actions = compile(text, 10, Target::Actions, &[], None)
+            .unwrap()
+            .actions
+            .to_bytes();
         let load = (1u32 << 24).to_be_bytes();
         let mut place = vec![0x81]; // Move an existing placement with clip actions.
         place.extend(depth.to_le_bytes());
@@ -384,14 +467,20 @@ fn clip_action_edits_do_not_also_change_frame_assets() {
     assert!(report.assets.is_empty(), "{report:#?}");
     let moved = movie("trace(\"a longer replacement\");", 2);
     let report = diff_swfs(&new, &moved, &DiffOptions::default()).unwrap();
-    assert!(report.assets.iter().any(|asset| asset.kind == Kind::Frames), "{report:#?}");
+    assert!(
+        report.assets.iter().any(|asset| asset.kind == Kind::Frames),
+        "{report:#?}"
+    );
 }
 
 #[test]
 fn matches_avm1_frame_scripts_and_renders_the_actionscript_view() {
     use lumen::action::compile::{compile, Target};
     let movie = |text: &str| {
-        let actions = compile(text, 10, Target::Actions, &[], None).unwrap().actions.to_bytes();
+        let actions = compile(text, 10, Target::Actions, &[], None)
+            .unwrap()
+            .actions
+            .to_bytes();
         swf(24.0, vec![Tag::new(code::DO_ACTION, actions)])
     };
     let old = movie("trace(\"before\");");
@@ -439,7 +528,7 @@ fn corpus_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 
 fn unified_text(report: &DiffReport) -> String {
     let mut text = Vec::new();
-    write_unified(report, &mut text).unwrap();
+    write_unified(report, &mut text, &RenderOptions::default()).unwrap();
     String::from_utf8(text).unwrap()
 }
 
@@ -472,7 +561,12 @@ fn real_swf_corpus_diffs_are_deterministic() {
     let opts = DiffOptions::default();
     for (path, swf) in &swfs {
         let report = diff_swfs(swf, swf, &opts).unwrap();
-        assert!(report.is_complete(), "incomplete self-diff for {}: {:?}", path.display(), report.incomplete);
+        assert!(
+            report.is_complete(),
+            "incomplete self-diff for {}: {:?}",
+            path.display(),
+            report.incomplete
+        );
         assert!(
             !report.has_differences(),
             "self-diff of {} has differences: {report:#?}",
@@ -748,7 +842,10 @@ fn avm1_illegal_jumps_stay_visible_and_distinguishable() {
 
     // The SWF pair must not read as identical in either tier. Raw p-code carries the jump
     // lines themselves; the semantic tier reports the change through its ActionScript view.
-    let pcode_opts = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
+    let pcode_opts = DiffOptions {
+        script_mode: ScriptMode::Pcode,
+        ..scripts()
+    };
     let (old, new) = (avm1(legal.clone()), avm1(illegal.clone()));
     let report = diff_swfs(&old, &new, &pcode_opts).unwrap();
     assert!(report.has_differences(), "{report:#?}");
@@ -779,14 +876,31 @@ fn avm1_distinguishes_bad_targets_in_nonzero_action_records() {
         body.push(0);
         swf(24.0, vec![Tag::new(code::DO_INIT_ACTION, body)])
     };
-    for (old, new, expected) in [(256, 512, "invalid-ofs"), (-12, -13, "invalid-neg-"), (1, 2, "invalid-mid")] {
+    for (old, new, expected) in [
+        (256, 512, "invalid-ofs"),
+        (-12, -13, "invalid-neg-"),
+        (1, 2, "invalid-mid"),
+    ] {
         // P-code tier: the jump target renders verbatim, whichever direction it moved.
-        let opts = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
+        let opts = DiffOptions {
+            script_mode: ScriptMode::Pcode,
+            ..scripts()
+        };
         let report = diff_swfs(&movie(old), &movie(new), &opts).unwrap();
         assert!(report.has_differences(), "{old} vs {new}: {report:#?}");
         let output = unified_text(&report);
-        assert!(output.lines().any(|line| line.starts_with('-') && line.contains(expected)), "{output}");
-        assert!(output.lines().any(|line| line.starts_with('+') && line.contains(expected)), "{output}");
+        assert!(
+            output
+                .lines()
+                .any(|line| line.starts_with('-') && line.contains(expected)),
+            "{output}"
+        );
+        assert!(
+            output
+                .lines()
+                .any(|line| line.starts_with('+') && line.contains(expected)),
+            "{output}"
+        );
     }
 }
 
@@ -917,10 +1031,16 @@ fn implicit_arguments_and_rest_slots_are_named_and_distinguished() {
 
     // The raw p-code tier keeps the raw register id on both sides, so the flag change is
     // what the signature hunks carry.
-    let raw_opts = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
+    let raw_opts = DiffOptions {
+        script_mode: ScriptMode::Pcode,
+        ..scripts()
+    };
     let report = diff_swfs(&plain, &args, &raw_opts).unwrap();
     let text = unified_text(&report);
-    assert!(text.contains("getlocal2"), "the raw register stays verbatim: {text}");
+    assert!(
+        text.contains("getlocal2"),
+        "the raw register stays verbatim: {text}"
+    );
     assert_eq!(report.mode, lumen::diff::ReportMode::Pcode, "{report:#?}");
 }
 

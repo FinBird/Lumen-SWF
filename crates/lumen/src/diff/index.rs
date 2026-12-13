@@ -13,31 +13,29 @@
 
 pub(super) mod as2;
 pub(super) mod as3_format;
+pub(super) mod emit;
 pub(super) mod frame_scan;
-pub(super) mod incomplete;
 pub(super) mod hash;
+pub(super) mod incomplete;
 pub(super) mod pair;
 pub(super) mod scripts;
 mod tag_slots;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-
 use crate::export::Kind;
 use crate::names::Names;
-use crate::render::Renderer;
 use crate::tags::{code, Tag, Timeline};
 use crate::Swf;
 
 #[cfg(test)]
 use crate::types::Matrix;
 
+use self::emit::emit_assets;
 use self::hash::*;
-use super::util::{diff_field_maps, finalize_hex, matches_filter, update_framed};
 use self::pair::*;
-use super::{
-    includes, AssetChange, AssetDiff, DiffKind, DiffOptions, DiffReport,
-};
+use super::util::{diff_field_maps, finalize_hex, update_framed};
+use super::{includes, AssetChange, AssetDiff, DiffKind, DiffOptions, DiffReport};
 
 /// Appends header and asset changes, then updates the summary and warnings.
 pub(super) fn diff_assets(
@@ -74,14 +72,7 @@ pub(super) fn diff_assets(
         new.header.version,
         opts,
     );
-    emit_assets(
-        paired,
-        old,
-        new,
-        &id_map,
-        opts,
-        report,
-    );
+    emit_assets(paired, old, new, &id_map, opts, report);
     emit_root_frames(old, new, &id_map, opts, report);
     id_map
 }
@@ -239,7 +230,7 @@ fn diff_header(old: &Swf, new: &Swf, report: &mut DiffReport) {
 // Index
 
 #[derive(Clone)]
-struct AssetEntry<'a> {
+pub(super) struct AssetEntry<'a> {
     kind: Kind,
     /// `None` for streamed sounds, which have no character id.
     id: Option<u16>,
@@ -379,7 +370,7 @@ fn asset_name(names: &Names, id: u16) -> Option<String> {
 /// Durable, decoded metadata for details. Tag offsets, lengths, the character id and the raw
 /// edit-text body are excluded: they either move with unrelated editing or duplicate the text
 /// hunks.
-fn metadata_fields(tag: &Tag, companions: &[&Tag]) -> BTreeMap<String, String> {
+pub(super) fn metadata_fields(tag: &Tag, companions: &[&Tag]) -> BTreeMap<String, String> {
     let mut metadata = BTreeMap::new();
     for field in crate::info::describe(tag) {
         if matches!(
@@ -463,14 +454,6 @@ fn add_font_info_fields(tag: &Tag, metadata: &mut BTreeMap<String, String>) {
         preview
     };
     metadata.insert(format!("{label} Character mapping"), value);
-}
-
-fn text_lines(tag: &Tag, renderer: &Renderer<'_>) -> crate::Result<Vec<String>> {
-    let records = crate::export::text::records(tag, renderer.fonts())?;
-    Ok(records
-        .into_iter()
-        .flat_map(|record| record.lines().map(str::to_owned).collect::<Vec<_>>())
-        .collect())
 }
 
 /// Streamed sounds have no character id. Each stream head plus its same-timeline stream
@@ -883,7 +866,10 @@ mod tests {
             Tag::new(code::DEFINE_BUTTON, w.data)
         };
         let old = parsed(24.0, vec![w_bmp(1), make_shape(2, 1), make_button(3, 2)]);
-        let new = parsed(24.0, vec![w_bmp(11), make_shape(12, 11), make_button(13, 12)]);
+        let new = parsed(
+            24.0,
+            vec![w_bmp(11), make_shape(12, 11), make_button(13, 12)],
+        );
 
         let report = run(&old, &new, &DiffOptions::default());
         assert!(report.assets.is_empty(), "{report:#?}");
@@ -907,8 +893,17 @@ mod tests {
     #[test]
     fn free_character_is_timeline_relevant_and_orphan_companion_warns() {
         let orphan = Tag::new(code::DEFINE_SCALING_GRID, vec![1]);
-        let old = parsed(24.0, vec![orphan, Tag::new(code::FREE_CHARACTER, 1u16.to_le_bytes().to_vec())]);
-        let new = parsed(24.0, vec![Tag::new(code::FREE_CHARACTER, 2u16.to_le_bytes().to_vec())]);
+        let old = parsed(
+            24.0,
+            vec![
+                orphan,
+                Tag::new(code::FREE_CHARACTER, 1u16.to_le_bytes().to_vec()),
+            ],
+        );
+        let new = parsed(
+            24.0,
+            vec![Tag::new(code::FREE_CHARACTER, 2u16.to_le_bytes().to_vec())],
+        );
         let report = run(&old, &new, &DiffOptions::default());
         assert!(report
             .assets

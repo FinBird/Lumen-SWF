@@ -7,8 +7,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::diff::frame_events::{FrameRegistration, Registrations};
 use crate::diff::FrameEventShift;
-use super::*;
 
 /// The stable pairing identity of a registration. Generated `frame<N>` handlers are renamed
 /// whenever their frame moves (`frame30` -> `frame64`), so they pair by body fingerprint;
@@ -21,8 +21,11 @@ pub(super) enum FrameIdentity {
 }
 
 impl FrameIdentity {
-    fn of(registration: &script_index::FrameRegistration) -> Self {
-        match (generated_frame_method(&registration.method), registration.body_hash) {
+    fn of(registration: &FrameRegistration) -> Self {
+        match (
+            generated_frame_method(&registration.method),
+            registration.body_hash,
+        ) {
             (true, Some(hash)) => Self::Body(hash),
             _ => Self::Named(registration.method.clone()),
         }
@@ -42,8 +45,8 @@ pub(super) fn generated_frame_method(name: &str) -> bool {
 /// produce nothing. Pure and symmetric: swapping the sides mirrors every shift. `old_rate`/
 /// `new_rate` are the two sides' root frame rates in 8.8 fixed point.
 pub(super) fn frame_event_shifts(
-    old: Option<&script_index::Registrations>,
-    new: Option<&script_index::Registrations>,
+    old: Option<&Registrations>,
+    new: Option<&Registrations>,
     old_rate: u16,
     new_rate: u16,
 ) -> Vec<FrameEventShift> {
@@ -84,10 +87,15 @@ pub(super) fn frame_event_shifts(
     shifts
 }
 
-pub(super) fn group_by_identity(registrations: &[script_index::FrameRegistration]) -> BTreeMap<FrameIdentity, Vec<&script_index::FrameRegistration>> {
-    let mut groups: BTreeMap<FrameIdentity, Vec<&script_index::FrameRegistration>> = BTreeMap::new();
+pub(super) fn group_by_identity(
+    registrations: &[FrameRegistration],
+) -> BTreeMap<FrameIdentity, Vec<&FrameRegistration>> {
+    let mut groups: BTreeMap<FrameIdentity, Vec<&FrameRegistration>> = BTreeMap::new();
     for registration in registrations {
-        groups.entry(FrameIdentity::of(registration)).or_default().push(registration);
+        groups
+            .entry(FrameIdentity::of(registration))
+            .or_default()
+            .push(registration);
     }
     groups
 }
@@ -95,7 +103,7 @@ pub(super) fn group_by_identity(registrations: &[script_index::FrameRegistration
 /// The name shown for a shift: the shared event label when the two handler bodies name the
 /// same event, the unchanged handler name when it survived the rebuild, or the old -> new
 /// handler names when the rebuild renamed it.
-pub(super) fn display_label(a: &script_index::FrameRegistration, b: &script_index::FrameRegistration) -> String {
+pub(super) fn display_label(a: &FrameRegistration, b: &FrameRegistration) -> String {
     if let (Some(left), Some(right)) = (&a.event_label, &b.event_label) {
         if left == right {
             return left.clone();
@@ -110,17 +118,19 @@ pub(super) fn display_label(a: &script_index::FrameRegistration, b: &script_inde
 #[cfg(test)]
 mod frame_event_tests {
     use super::frame_event_shifts;
+    use crate::diff::frame_events::{FrameClassEvents, FrameRegistration, Registrations};
     use crate::diff::FrameEventShift;
-    use crate::diff::index::scripts::{FrameClassEvents, FrameRegistration, Registrations};
     use std::collections::BTreeMap;
 
     fn regs(pairs: &[(i32, &str)]) -> Registrations {
         let mut map: Registrations = BTreeMap::new();
         for (frame, class) in pairs {
-            let entry = map.entry((*class).to_owned()).or_insert_with(|| FrameClassEvents {
-                name: (*class).to_owned(),
-                registrations: Vec::new(),
-            });
+            let entry = map
+                .entry((*class).to_owned())
+                .or_insert_with(|| FrameClassEvents {
+                    name: (*class).to_owned(),
+                    registrations: Vec::new(),
+                });
             entry.registrations.push(FrameRegistration {
                 frame: *frame,
                 method: "onEnter".into(),
@@ -134,7 +144,12 @@ mod frame_event_tests {
         map
     }
 
-    fn generated(frame: i32, method: &str, hash: [u8; 32], label: Option<&str>) -> FrameRegistration {
+    fn generated(
+        frame: i32,
+        method: &str,
+        hash: [u8; 32],
+        label: Option<&str>,
+    ) -> FrameRegistration {
         FrameRegistration {
             frame,
             method: method.into(),
@@ -145,7 +160,13 @@ mod frame_event_tests {
 
     fn class(name: &str, registrations: Vec<FrameRegistration>) -> Registrations {
         let mut map: Registrations = BTreeMap::new();
-        map.insert(String::new(), FrameClassEvents { name: name.into(), registrations });
+        map.insert(
+            String::new(),
+            FrameClassEvents {
+                name: name.into(),
+                registrations,
+            },
+        );
         map
     }
 
@@ -164,7 +185,13 @@ mod frame_event_tests {
         let new = regs(&[(7, "Hero")]);
         assert_eq!(
             frame_event_shifts(Some(&old), Some(&new), 6144, 6144),
-            vec![FrameEventShift { class: "Hero".into(), method: "onEnter".into(), old_frame: 2, new_frame: 7, root_frame_rate: Some(6144) }]
+            vec![FrameEventShift {
+                class: "Hero".into(),
+                method: "onEnter".into(),
+                old_frame: 2,
+                new_frame: 7,
+                root_frame_rate: Some(6144)
+            }]
         );
     }
 
@@ -178,7 +205,10 @@ mod frame_event_tests {
         assert_eq!(reverse.len(), 2, "{reverse:?}");
         for shift in &forward {
             assert!(
-                reverse.iter().any(|r| r.class == shift.class && r.method == shift.method && r.old_frame == shift.new_frame && r.new_frame == shift.old_frame),
+                reverse.iter().any(|r| r.class == shift.class
+                    && r.method == shift.method
+                    && r.old_frame == shift.new_frame
+                    && r.new_frame == shift.old_frame),
                 "mirror of {shift:?} missing in {reverse:?}"
             );
         }
@@ -190,7 +220,12 @@ mod frame_event_tests {
         // The handler is only on the new side: an added registration, not a shift.
         let new = regs(&[(3, "Hero"), (8, "Extra")]);
         let shifts = frame_event_shifts(Some(&old), Some(&new), 6144, 6144);
-        assert!(shifts.iter().all(|s| s.method == "onEnter" && s.class == "Hero"), "{shifts:?}");
+        assert!(
+            shifts
+                .iter()
+                .all(|s| s.method == "onEnter" && s.class == "Hero"),
+            "{shifts:?}"
+        );
     }
 
     #[test]
@@ -198,7 +233,10 @@ mod frame_event_tests {
         let old = regs(&[(2, "Hero"), (2, "Hero")]);
         let new = regs(&[(4, "Hero"), (4, "Hero")]);
         let shifts = frame_event_shifts(Some(&old), Some(&new), 6144, 6144);
-        assert!(shifts.is_empty(), "a repeated registration is ambiguous: {shifts:?}");
+        assert!(
+            shifts.is_empty(),
+            "a repeated registration is ambiguous: {shifts:?}"
+        );
     }
 
     #[test]
@@ -221,33 +259,78 @@ mod frame_event_tests {
         );
         let shifts = frame_event_shifts(Some(&old), Some(&new), 6144, 6144);
         assert_eq!(shifts.len(), 2, "{shifts:?}");
-        assert_eq!(shifts[0].class, "D_fla.attack_40", "the old side names the class");
-        let hit = shifts.iter().find(|s| s.method == "ATTACK_HIT").expect("ATTACK_HIT shift");
+        assert_eq!(
+            shifts[0].class, "D_fla.attack_40",
+            "the old side names the class"
+        );
+        let hit = shifts
+            .iter()
+            .find(|s| s.method == "ATTACK_HIT")
+            .expect("ATTACK_HIT shift");
         assert_eq!((hit.old_frame, hit.new_frame), (30, 64), "{shifts:?}");
-        let end = shifts.iter().find(|s| s.method == "ATTACK_END").expect("ATTACK_END shift");
+        let end = shifts
+            .iter()
+            .find(|s| s.method == "ATTACK_END")
+            .expect("ATTACK_END shift");
         assert_eq!((end.old_frame, end.new_frame), (59, 134), "{shifts:?}");
         let reverse = frame_event_shifts(Some(&new), Some(&old), 6144, 6144);
         assert_eq!(reverse.len(), 2, "{reverse:?}");
-        assert_eq!(reverse[0].class, "D奥古斯特_fla.元件1副本11_130", "{reverse:?}");
-        let hit = reverse.iter().find(|s| s.method == "ATTACK_HIT").expect("ATTACK_HIT shift");
+        assert_eq!(
+            reverse[0].class, "D奥古斯特_fla.元件1副本11_130",
+            "{reverse:?}"
+        );
+        let hit = reverse
+            .iter()
+            .find(|s| s.method == "ATTACK_HIT")
+            .expect("ATTACK_HIT shift");
         assert_eq!((hit.old_frame, hit.new_frame), (64, 30), "{reverse:?}");
     }
 
     #[test]
     fn generated_handlers_without_a_body_do_not_pair_across_a_rename() {
-        let old = class("D_fla.attack_40", vec![FrameRegistration { frame: 30, method: "frame30".into(), body_hash: None, event_label: None }]);
-        let new = class("D奥古斯特_fla.元件1副本11_130", vec![FrameRegistration { frame: 64, method: "frame64".into(), body_hash: None, event_label: None }]);
+        let old = class(
+            "D_fla.attack_40",
+            vec![FrameRegistration {
+                frame: 30,
+                method: "frame30".into(),
+                body_hash: None,
+                event_label: None,
+            }],
+        );
+        let new = class(
+            "D奥古斯特_fla.元件1副本11_130",
+            vec![FrameRegistration {
+                frame: 64,
+                method: "frame64".into(),
+                body_hash: None,
+                event_label: None,
+            }],
+        );
         let shifts = frame_event_shifts(Some(&old), Some(&new), 6144, 6144);
-        assert!(shifts.is_empty(), "without a body fingerprint a renamed handler asserts nothing: {shifts:?}");
+        assert!(
+            shifts.is_empty(),
+            "without a body fingerprint a renamed handler asserts nothing: {shifts:?}"
+        );
     }
 
     #[test]
     fn unequal_or_zero_rates_store_no_rate() {
         let old = regs(&[(2, "Hero")]);
         let new = regs(&[(7, "Hero")]);
-        assert_eq!(frame_event_shifts(Some(&old), Some(&new), 6144, 8192)[0].root_frame_rate, None, "different rates carry no seconds figure");
-        assert_eq!(frame_event_shifts(Some(&old), Some(&new), 0, 0)[0].root_frame_rate, None, "a zero rate cannot divide");
-        assert_eq!(frame_event_shifts(Some(&old), Some(&new), 6144, 6144)[0].root_frame_rate, Some(6144));
+        assert_eq!(
+            frame_event_shifts(Some(&old), Some(&new), 6144, 8192)[0].root_frame_rate,
+            None,
+            "different rates carry no seconds figure"
+        );
+        assert_eq!(
+            frame_event_shifts(Some(&old), Some(&new), 0, 0)[0].root_frame_rate,
+            None,
+            "a zero rate cannot divide"
+        );
+        assert_eq!(
+            frame_event_shifts(Some(&old), Some(&new), 6144, 6144)[0].root_frame_rate,
+            Some(6144)
+        );
     }
 
     #[test]

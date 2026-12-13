@@ -9,19 +9,21 @@ use crate::abc::{self, ns_kind, Abc, Trait, TraitData};
 use crate::export::inspection::{InputId, InputView, PackId};
 use crate::Swf;
 
-use super::as3_format::*;
-use super::frame_scan::*;
-pub(in crate::diff) use super::as3_format::{
-    activation_traits, as3_pcode_both, encode_graph, method_graph, method_signature, MethodGraph,
-};
 pub(in crate::diff) use super::as2::{as2_index, As2Entry, As2Key};
-pub(in crate::diff) use super::frame_scan::{FrameClassEvents, FrameEvents, FrameRegistration, Registrations};
+use super::as3_format::*;
+pub(in crate::diff) use super::as3_format::{
+    activation_traits, as3_pcode_both, encode_graph, method_graph, MethodGraph,
+};
+use super::frame_scan::*;
 pub(in crate::diff) use super::incomplete::record_incomplete_scripts;
 use crate::diff::align::{self, Pair, ScriptFingerprint};
-use crate::diff::pcode_norm::{as3_body_fingerprint, effective_slots, render_body, AbcFastPools, CanonEncoder, MethodIds};
+use crate::diff::frame_events::{FrameClassEvents, FrameEvents};
+use crate::diff::pcode_norm::{
+    as3_body_fingerprint, effective_slots, method_signature, name, render_body, AbcFastPools,
+    CanonEncoder, MethodIds,
+};
 use crate::diff::util::matches_filter;
 use crate::diff::{DiffOptions, ScriptMode};
-
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(in crate::diff) struct PackKey {
@@ -252,7 +254,12 @@ impl<'a> As3PairIndex<'a> {
                 let (package, name, kind) = primary.map_or_else(
                     || (String::new(), "<script initializer>".into(), None),
                     |t| {
-                        let pkg = pack_package_name(abc, u_state, t.name, opts.script_mode == ScriptMode::Pcode);
+                        let pkg = pack_package_name(
+                            abc,
+                            u_state,
+                            t.name,
+                            opts.script_mode == ScriptMode::Pcode,
+                        );
                         (pkg, trait_name(abc, t), Some(t.kind()))
                     },
                 );
@@ -273,8 +280,10 @@ impl<'a> As3PairIndex<'a> {
             raw
         };
 
-        let raw_old = collect_raw_stubs(&old_inventory, &dedup.old_unique_of_ordinal, &old_abc_names);
-        let raw_new = collect_raw_stubs(&new_inventory, &dedup.new_unique_of_ordinal, &new_abc_names);
+        let raw_old =
+            collect_raw_stubs(&old_inventory, &dedup.old_unique_of_ordinal, &old_abc_names);
+        let raw_new =
+            collect_raw_stubs(&new_inventory, &dedup.new_unique_of_ordinal, &new_abc_names);
 
         let mut old_base_counts: HashMap<(String, String, Option<u8>), usize> = HashMap::new();
         let mut new_base_counts: HashMap<(String, String, Option<u8>), usize> = HashMap::new();
@@ -350,7 +359,10 @@ impl<'a> As3PairIndex<'a> {
                     }
                     let a = &old_stubs[key];
                     let b = &new_stubs[key];
-                    if a.unique_idx == b.unique_idx && a.script == b.script && a.pack_idx == b.pack_idx {
+                    if a.unique_idx == b.unique_idx
+                        && a.script == b.script
+                        && a.pack_idx == b.pack_idx
+                    {
                         // Lever L1 fast-identical hit: same unique parsed ABC + same pack coordinates.
                         continue;
                     }
@@ -359,7 +371,9 @@ impl<'a> As3PairIndex<'a> {
                     active_pairs.push(AlignedAs3::SamePair(key.clone()));
                 }
                 Pair::Renamed(a_key, b_key, score) => {
-                    if !matches_filter(opts, &a_key.display()) && !matches_filter(opts, &b_key.display()) {
+                    if !matches_filter(opts, &a_key.display())
+                        && !matches_filter(opts, &b_key.display())
+                    {
                         continue;
                     }
                     old_need_build.insert(a_key.clone());
@@ -384,26 +398,27 @@ impl<'a> As3PairIndex<'a> {
         }
 
         // Precompute claimed script traits per unique ABC that has a trailing non-simple pack to build.
-        let ensure_claimed = |inv: &InputView<'_>, need: &BTreeSet<PackKey>, stubs: &BTreeMap<PackKey, PackStub>| {
-            let mut need_uids = BTreeSet::new();
-            for key in need {
-                let s = &stubs[key];
-                if !s.is_simple && s.traits.is_empty() {
-                    need_uids.insert((s.abc_ordinal, s.unique_idx));
+        let ensure_claimed =
+            |inv: &InputView<'_>, need: &BTreeSet<PackKey>, stubs: &BTreeMap<PackKey, PackStub>| {
+                let mut need_uids = BTreeSet::new();
+                for key in need {
+                    let s = &stubs[key];
+                    if !s.is_simple && s.traits.is_empty() {
+                        need_uids.insert((s.abc_ordinal, s.unique_idx));
+                    }
                 }
-            }
-            for (ord, uid) in need_uids {
-                if let Some(u) = unique[uid].as_ref() {
-                    let packs_for_abc: Vec<_> = inv
-                        .packs()
-                        .filter(|p| p.abc_id().ordinal == ord)
-                        .map(|p| p.pack().clone())
-                        .collect();
-                    let refs: Vec<&_> = packs_for_abc.iter().collect();
-                    let _ = u.claimed(&refs);
+                for (ord, uid) in need_uids {
+                    if let Some(u) = unique[uid].as_ref() {
+                        let packs_for_abc: Vec<_> = inv
+                            .packs()
+                            .filter(|p| p.abc_id().ordinal == ord)
+                            .map(|p| p.pack().clone())
+                            .collect();
+                        let refs: Vec<&_> = packs_for_abc.iter().collect();
+                        let _ = u.claimed(&refs);
+                    }
                 }
-            }
-        };
+            };
         ensure_claimed(&old_inventory, &old_need_build, &old_stubs);
         ensure_claimed(&new_inventory, &new_need_build, &new_stubs);
 
@@ -413,8 +428,15 @@ impl<'a> As3PairIndex<'a> {
             let keys: Vec<PackKey> = need.into_iter().collect();
             let build_one = |key: PackKey| -> (PackKey, PackEntry) {
                 let stub = &stubs[&key];
-                let u_state = unique[stub.unique_idx].as_ref().expect("unique ABC present");
-                let entry = build_pack(&u_state.abc, u_state, stub, opts.script_mode == ScriptMode::Pcode);
+                let u_state = unique[stub.unique_idx]
+                    .as_ref()
+                    .expect("unique ABC present");
+                let entry = build_pack(
+                    &u_state.abc,
+                    u_state,
+                    stub,
+                    opts.script_mode == ScriptMode::Pcode,
+                );
                 (key, entry)
             };
             if parallel && keys.len() > 1 {
@@ -447,11 +469,17 @@ impl<'a> As3PairIndex<'a> {
     }
 
     pub fn abc_of_pack(&self, pack: &PackEntry) -> &Abc {
-        &self.unique[pack.unique_idx].as_ref().expect("unique ABC present").abc
+        &self.unique[pack.unique_idx]
+            .as_ref()
+            .expect("unique ABC present")
+            .abc
     }
 
     pub fn pools_of_pack(&self, pack: &PackEntry) -> &AbcFastPools {
-        self.unique[pack.unique_idx].as_ref().expect("unique ABC present").pools()
+        self.unique[pack.unique_idx]
+            .as_ref()
+            .expect("unique ABC present")
+            .pools()
     }
 }
 
@@ -466,14 +494,26 @@ pub(in crate::diff) fn render_graph(
     need_norm: bool,
 ) -> (Vec<String>, Vec<String>) {
     let render = |strict| {
-        let names = if strict { &pools.raw_names } else { &pools.norm_names };
+        let names = if strict {
+            &pools.raw_names
+        } else {
+            &pools.norm_names
+        };
         let mut ids = MethodIds::from_graph(graph.iter().map(|&(method, _)| method));
         let mut lines = Vec::new();
         for (i, (method, decoded)) in graph.iter().enumerate() {
             if i != 0 {
-                lines.push(format!("referenced method {} {}", i - 1, method_signature(abc, names, *method, strict)));
+                lines.push(format!(
+                    "referenced method {} {}",
+                    i - 1,
+                    method_signature(abc, names, *method, strict)
+                ));
             }
-            lines.extend(activation_traits(abc, pools, *method, strict, &mut ids).into_iter().map(|(line, _)| line));
+            lines.extend(
+                activation_traits(abc, pools, *method, strict, &mut ids)
+                    .into_iter()
+                    .map(|(line, _)| line),
+            );
             if let Some((body, disasm)) = abc.body(*method).zip(decoded.as_ref()) {
                 render_body(&mut lines, abc, pools, body, disasm, strict, &mut ids);
             } else if abc.methods.get(*method).is_none() {
@@ -482,7 +522,10 @@ pub(in crate::diff) fn render_graph(
         }
         lines
     };
-    (if need_raw { render(true) } else { Vec::new() }, if need_norm { render(false) } else { Vec::new() })
+    (
+        if need_raw { render(true) } else { Vec::new() },
+        if need_norm { render(false) } else { Vec::new() },
+    )
 }
 
 fn stub_fingerprint(stub: &PackStub, unique: &[Option<UniqueAbcState>]) -> ScriptFingerprint {
@@ -496,13 +539,20 @@ fn stub_fingerprint(stub: &PackStub, unique: &[Option<UniqueAbcState>]) -> Scrip
     let mut bytes = Vec::new();
     CanonEncoder::new(&mut bytes, 3).u64(pack.units.len() as u64);
     let mut unit = Vec::new();
-    let has_methods = pack.units.iter().any(|(key, unit)| matches!(key, UnitKey::Trait { .. }) && unit.has_body);
+    let has_methods = pack
+        .units
+        .iter()
+        .any(|(key, unit)| matches!(key, UnitKey::Trait { .. }) && unit.has_body);
     for (key, entry) in &pack.units {
         let mut out = CanonEncoder::new(&mut bytes, 4);
         encode_unit_key(&mut out, key);
         out.text(&entry.signature);
         encode_method_declaration(&mut out, abc, &pools.norm_names, entry.index, false);
-        encode_metadata(&mut out, abc, owner_trait(abc, &entry.owner).map_or(&[], |t| t.metadata.as_slice()));
+        encode_metadata(
+            &mut out,
+            abc,
+            owner_trait(abc, &entry.owner).map_or(&[], |t| t.metadata.as_slice()),
+        );
         out.byte(u8::from(entry.has_body));
         if entry.has_body {
             unit.clear();
@@ -510,7 +560,14 @@ fn stub_fingerprint(stub: &PackStub, unique: &[Option<UniqueAbcState>]) -> Scrip
             if !has_methods || matches!(key, UnitKey::Trait { .. }) {
                 for (_, decoded) in &graph {
                     if let Some(decoded) = decoded {
-                        as3_body_fingerprint(abc, pools, decoded, &mut fp.opcodes, &mut fp.constants, &mut fp.immediates);
+                        as3_body_fingerprint(
+                            abc,
+                            pools,
+                            decoded,
+                            &mut fp.opcodes,
+                            &mut fp.constants,
+                            &mut fp.immediates,
+                        );
                     }
                 }
             }
@@ -528,9 +585,21 @@ fn stub_fingerprint(stub: &PackStub, unique: &[Option<UniqueAbcState>]) -> Scrip
 fn encode_unit_key(out: &mut CanonEncoder<'_>, key: &UnitKey) {
     match key {
         UnitKey::ScriptInit => out.byte(0),
-        UnitKey::ClassInit(class) => { out.byte(1); out.text(class); }
-        UnitKey::InstanceInit(class) => { out.byte(2); out.text(class); }
-        UnitKey::Trait { class, is_static, kind, name, duplicate } => {
+        UnitKey::ClassInit(class) => {
+            out.byte(1);
+            out.text(class);
+        }
+        UnitKey::InstanceInit(class) => {
+            out.byte(2);
+            out.text(class);
+        }
+        UnitKey::Trait {
+            class,
+            is_static,
+            kind,
+            name,
+            duplicate,
+        } => {
             out.byte(3);
             out.text(class);
             out.byte(u8::from(*is_static));
@@ -605,7 +674,11 @@ struct PackBuilder<'a> {
 
 fn build_pack(abc: &Abc, u_state: &UniqueAbcState, stub: &PackStub, strict: bool) -> PackEntry {
     let pools = u_state.pools();
-    let names = if strict { &pools.raw_names } else { &pools.norm_names };
+    let names = if strict {
+        &pools.raw_names
+    } else {
+        &pools.norm_names
+    };
     let resolver = &pools.norm_resolver;
     let script = &abc.scripts[stub.script];
     let slots = effective_slots(&script.traits);
@@ -631,14 +704,23 @@ fn build_pack(abc: &Abc, u_state: &UniqueAbcState, stub: &PackStub, strict: bool
         b.method(
             UnitKey::ScriptInit,
             "script initializer".into(),
-            Owner::Script { script: stub.script },
+            Owner::Script {
+                script: stub.script,
+            },
             script.init,
             String::new(),
-            RenderedMetadata { raw: String::new(), drift_key: String::new() },
+            RenderedMetadata {
+                raw: String::new(),
+                drift_key: String::new(),
+            },
         );
     }
     if !stub.is_simple && stub.traits.is_empty() {
-        if let Some(claimed) = u_state.claimed_traits.get().and_then(|v| v.get(stub.script)) {
+        if let Some(claimed) = u_state
+            .claimed_traits
+            .get()
+            .and_then(|v| v.get(stub.script))
+        {
             for (ordinal, t) in script.traits.iter().enumerate() {
                 if !claimed.get(ordinal).copied().unwrap_or(false) {
                     b.trait_entry(t, None, false, ordinal, slots.as_deref());
@@ -697,7 +779,14 @@ impl<'a> PackBuilder<'a> {
         );
     }
 
-    fn trait_entry(&mut self, t: &'a Trait, class: Option<(usize, &str)>, is_static: bool, ordinal: usize, slots: Option<&[Option<usize>]>) {
+    fn trait_entry(
+        &mut self,
+        t: &'a Trait,
+        class: Option<(usize, &str)>,
+        is_static: bool,
+        ordinal: usize,
+        slots: Option<&[Option<usize>]>,
+    ) {
         let prefix = class.map_or("", |(_, prefix)| prefix);
         let scope = if is_static { "static " } else { "" };
         let local = trait_name(self.abc, t);
@@ -708,7 +797,14 @@ impl<'a> PackBuilder<'a> {
         };
         let ns_qual = ns_qualifier(self.abc, self.names, t.name);
         let class_owner = class.map(|(ci, _)| (ci, is_static));
-        let mut signature = trait_signature(self.abc, self.names, self.resolver, t, class_owner, self.strict);
+        let mut signature = trait_signature(
+            self.abc,
+            self.names,
+            self.resolver,
+            t,
+            class_owner,
+            self.strict,
+        );
         append_slot_layout(&mut signature, t, ordinal, slots, self.strict);
         if let Some(method_idx) = t.method() {
             self.pending_methods.push(PendingMethod {
@@ -739,15 +835,23 @@ impl<'a> PackBuilder<'a> {
             duplicate += 1;
             field = format!("trait {display} ({}) #{duplicate}", t.kind_name());
         }
-        if class.is_some() && !is_static && matches!(t.data, TraitData::Slot { .. } | TraitData::Const { .. }) {
+        if class.is_some()
+            && !is_static
+            && matches!(t.data, TraitData::Slot { .. } | TraitData::Const { .. })
+        {
             self.entry.instance_slot_keys.insert(field.clone());
         }
         self.entry.structure.insert(
             field.clone(),
-            format!("{} {signature}", self.names.multiname(self.abc, t.name, !self.strict)),
+            format!(
+                "{} {signature}",
+                self.names.multiname(self.abc, t.name, !self.strict)
+            ),
         );
         if !meta.raw.is_empty() {
-            self.entry.structure.insert(format!("{field} metadata"), meta.raw);
+            self.entry
+                .structure
+                .insert(format!("{field} metadata"), meta.raw);
             self.entry
                 .structure_drift_key
                 .insert(format!("{field} metadata"), meta.drift_key);
@@ -813,7 +917,12 @@ impl<'a> PackBuilder<'a> {
     }
 
     fn class(&mut self, index: usize, prefix: &str, trait_name_idx: usize) {
-        let Some((i, c)) = self.abc.instances.get(index).zip(self.abc.classes.get(index)) else {
+        let Some((i, c)) = self
+            .abc
+            .instances
+            .get(index)
+            .zip(self.abc.classes.get(index))
+        else {
             return;
         };
         let flags = i.flags;
@@ -824,10 +933,16 @@ impl<'a> PackBuilder<'a> {
             .collect();
         implements.sort();
         self.entry.structure.extend([
-            (format!("{prefix}extends"), name(self.abc, self.names, i.super_name, self.strict)),
+            (
+                format!("{prefix}extends"),
+                name(self.abc, self.names, i.super_name, self.strict),
+            ),
             (format!("{prefix}implements"), implements.join(", ")),
             (format!("{prefix}class flags"), format!("0x{flags:02x}")),
-            (format!("{prefix}protected namespace"), self.names.ns(i.protected_ns).to_owned()),
+            (
+                format!("{prefix}protected namespace"),
+                self.names.ns(i.protected_ns).to_owned(),
+            ),
         ]);
         let inst_name = self.names.multiname(self.abc, i.name, !self.strict);
         let tr_name = self.names.multiname(self.abc, trait_name_idx, !self.strict);
@@ -845,7 +960,10 @@ impl<'a> PackBuilder<'a> {
             },
             c.cinit,
             String::new(),
-            RenderedMetadata { raw: String::new(), drift_key: String::new() },
+            RenderedMetadata {
+                raw: String::new(),
+                drift_key: String::new(),
+            },
         );
         // Gap 1.17: always inspect interface `iinit` signature/flags even when bodyless.
         self.method(
@@ -857,12 +975,21 @@ impl<'a> PackBuilder<'a> {
             },
             i.iinit,
             String::new(),
-            RenderedMetadata { raw: String::new(), drift_key: String::new() },
+            RenderedMetadata {
+                raw: String::new(),
+                drift_key: String::new(),
+            },
         );
         for (is_static, traits) in [(true, &c.traits), (false, &i.traits)] {
             let slots = effective_slots(traits);
             for (ordinal, t) in traits.iter().enumerate() {
-                self.trait_entry(t, Some((index, prefix)), is_static, ordinal, slots.as_deref());
+                self.trait_entry(
+                    t,
+                    Some((index, prefix)),
+                    is_static,
+                    ordinal,
+                    slots.as_deref(),
+                );
             }
         }
         // Frame-event registration scan. Any unreadable registration degrades the whole
@@ -875,16 +1002,31 @@ impl<'a> PackBuilder<'a> {
                 Some(registrations) => {
                     let local = trait_name(
                         self.abc,
-                        &Trait { name: i.name, attrs: 0, data: TraitData::Class { slot_id: 0, class: index }, metadata: vec![] },
+                        &Trait {
+                            name: i.name,
+                            attrs: 0,
+                            data: TraitData::Class {
+                                slot_id: 0,
+                                class: index,
+                            },
+                            metadata: vec![],
+                        },
                     );
                     let package = ns_qualifier(self.abc, self.names, i.name);
-                    let name = if package.is_empty() { local } else { format!("{package}.{local}") };
+                    let name = if package.is_empty() {
+                        local
+                    } else {
+                        format!("{package}.{local}")
+                    };
                     let FrameEvents::Registered(map) = &mut self.entry.frame_events else {
                         unreachable!("checked above");
                     };
                     let entry = map
                         .entry(prefix.to_owned())
-                        .or_insert_with(|| FrameClassEvents { name, registrations: Vec::new() });
+                        .or_insert_with(|| FrameClassEvents {
+                            name,
+                            registrations: Vec::new(),
+                        });
                     entry.registrations.extend(registrations);
                     entry.registrations.sort();
                     entry.registrations.dedup();

@@ -1,19 +1,21 @@
 //! Diff rendering: the public entry points live here; the formatters themselves are in
-//! [`readable`], and the styling and formatting helpers in [`style`].
+//! [`readable`], and the formatting helpers in [`style`].
 
 mod readable;
 mod style;
 
-pub(super) use readable::{format_json, format_stat, format_unified, format_unified_with_options};
+pub(super) use readable::{format_json, format_stat, format_unified};
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
-
-    use super::readable::{footer_tip, format_unified_with_options, inspect_command, readable_line, short_hash, shorten_blake3, trivial_initializer, StyledWriter};
+    use super::readable::{
+        footer_tip, format_unified, inspect_command, readable_line, short_hash, shorten_blake3,
+        trivial_initializer,
+    };
     use crate::diff::{
-        CodeViewDiff, CodeViewKind, DiffLine, DiffReport, FallbackReason, FieldChange, RenderOptions, ReportMode,
-        ScriptChange, ScriptDiff, ScriptLanguage, SemanticVerdict, TextHunk, UnitDiff,
+        CodeViewDiff, CodeViewKind, DiffLine, DiffReport, FallbackReason, FieldChange,
+        RenderOptions, ReportMode, ScriptChange, ScriptDiff, ScriptLanguage, SemanticVerdict,
+        TextHunk, UnitDiff,
     };
 
     fn script(structure: Vec<FieldChange>, units: Vec<UnitDiff>) -> ScriptDiff {
@@ -28,19 +30,38 @@ mod tests {
     fn modified_unit(name: &str) -> UnitDiff {
         UnitDiff {
             name: name.into(),
-            verdict: SemanticVerdict::Changed { signature: false, metadata: false, body: true },
+            verdict: SemanticVerdict::Changed {
+                signature: false,
+                metadata: false,
+                body: true,
+            },
             views: Vec::new(),
         }
     }
 
     #[test]
     fn qnames_collapse_to_the_name_action_script_writes() {
-        assert_eq!(readable_line("QName(PackageNamespace(\"\"),\"Foo\")"), "Foo");
-        assert_eq!(readable_line("QName(PackageNamespace(\"a.b\"),\"Foo\")"), "a.b.Foo");
-        assert_eq!(readable_line("QName(PrivateNamespace(null,\"4\"),\"_x\")"), "private _x");
-        assert_eq!(readable_line("QName(ProtectedNamespace(\"pkg:Cls\"),\"x\")"), "protected x");
+        assert_eq!(
+            readable_line("QName(PackageNamespace(\"\"),\"Foo\")"),
+            "Foo"
+        );
+        assert_eq!(
+            readable_line("QName(PackageNamespace(\"a.b\"),\"Foo\")"),
+            "a.b.Foo"
+        );
+        assert_eq!(
+            readable_line("QName(PrivateNamespace(null,\"4\"),\"_x\")"),
+            "private _x"
+        );
+        assert_eq!(
+            readable_line("QName(ProtectedNamespace(\"pkg:Cls\"),\"x\")"),
+            "protected x"
+        );
         // A namespace shape the renderer cannot turn into an identifier keeps the descriptor.
-        assert_eq!(readable_line("QName(ExplicitNamespace(\"x\"),\"y\")"), "QName(ExplicitNamespace(\"x\"),\"y\")");
+        assert_eq!(
+            readable_line("QName(ExplicitNamespace(\"x\"),\"y\")"),
+            "QName(ExplicitNamespace(\"x\"),\"y\")"
+        );
         assert_eq!(readable_line("ProtectedNamespace(\"pkg:Cls\")"), "pkg:Cls");
     }
 
@@ -69,7 +90,9 @@ mod tests {
         );
         // A descriptor naming some other trait is a real value, not a repetition.
         assert_eq!(
-            readable_line("trait run (method): QName(PackageNamespace(\"demo\"),\"other\") [flags 00]"),
+            readable_line(
+                "trait run (method): QName(PackageNamespace(\"demo\"),\"other\") [flags 00]"
+            ),
             "trait run (method): demo.other"
         );
     }
@@ -81,23 +104,47 @@ mod tests {
     }
 
     #[test]
-    fn color_wraps_whole_lines_and_touches_nothing_when_off() {
-        let mut plain = Vec::new();
-        let mut writer = StyledWriter::new(&mut plain, false);
-        writeln!(writer, "[scripts]").unwrap();
-        writeln!(writer, "+ added").unwrap();
-        writer.flush().unwrap();
-        assert_eq!(String::from_utf8(plain).unwrap(), "[scripts]\n+ added\n");
-
-        let mut colored = Vec::new();
-        let mut writer = StyledWriter::new(&mut colored, true);
-        writeln!(writer, "[scripts]").unwrap();
-        writeln!(writer, "+ added").unwrap();
-        writeln!(writer, "  context").unwrap();
-        writer.flush().unwrap();
-        assert_eq!(
-            String::from_utf8(colored).unwrap(),
-            "\u{1b}[1;36m[scripts]\u{1b}[0m\n\u{1b}[32m+ added\u{1b}[0m\n  context\n"
+    fn as2_source_keeps_descriptor_like_literals_in_semantic_mode() {
+        let literal =
+            "trace('x [flags 00] [attributes 0] QName(PackageNamespace(\"demo\"),\"run\")');";
+        let report = DiffReport {
+            mode: ReportMode::Semantic,
+            scripts: vec![
+                ScriptDiff {
+                    key: "frame_1".into(),
+                    language: ScriptLanguage::As2,
+                    change: ScriptChange::Added {
+                        hunks: vec![TextHunk {
+                            old_start: 0,
+                            old_lines: 0,
+                            new_start: 1,
+                            new_lines: 1,
+                            header_note: None,
+                            lines: vec![DiffLine::Insert(literal.into())],
+                        }],
+                    },
+                    frame_event_shifts: Vec::new(),
+                },
+                script(
+                    vec![FieldChange {
+                        field: "trait run (method)".into(),
+                        old: "QName(PackageNamespace(\"demo\"),\"run\") method [attributes 0] () -> QName(PackageNamespace(\"\"),\"void\") [flags 00]".into(),
+                        new: "QName(PackageNamespace(\"demo\"),\"run\") method [attributes 0] () -> QName(PackageNamespace(\"\"),\"int\") [flags 00]".into(),
+                    }],
+                    Vec::new(),
+                ),
+            ],
+            ..DiffReport::default()
+        };
+        let mut text = Vec::new();
+        format_unified(&report, &mut text, &RenderOptions::default()).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        // AS2 is verbatim source: the literal survives byte for byte in semantic mode.
+        assert!(text.contains(&format!("+{literal}")), "{text}");
+        // AS3 still goes through the descriptor cleanup.
+        assert!(
+            text.contains("+ trait run (method): method () -> int"),
+            "{text}"
         );
     }
 
@@ -111,9 +158,18 @@ mod tests {
             header_note: Some(note.to_owned()),
             lines: vec![DiffLine::Insert(line.to_owned())],
         };
-        assert!(trivial_initializer(&hunk("class initializer [as]", "signature () -> * [flags 00]")));
-        assert!(!trivial_initializer(&hunk("class initializer [as]", "signature () -> void [flags 00]")));
-        assert!(!trivial_initializer(&hunk("structure", "signature () -> * [flags 00]")));
+        assert!(trivial_initializer(&hunk(
+            "class initializer [as]",
+            "signature () -> * [flags 00]"
+        )));
+        assert!(!trivial_initializer(&hunk(
+            "class initializer [as]",
+            "signature () -> void [flags 00]"
+        )));
+        assert!(!trivial_initializer(&hunk(
+            "structure",
+            "signature () -> * [flags 00]"
+        )));
     }
 
     #[test]
@@ -133,7 +189,7 @@ mod tests {
             scripts: vec![script(Vec::new(), vec![modified_unit("static run")])],
             ..DiffReport::default()
         };
-        // The plain entry points print placeholder inputs and no new-side command.
+        // The default options print placeholder inputs and no new-side command.
         let plain = footer_tip(&report, &RenderOptions::default()).unwrap();
         assert_eq!(
             plain,
@@ -177,7 +233,7 @@ mod tests {
 
         let render = |opts: &RenderOptions| {
             let mut text = Vec::new();
-            format_unified_with_options(&report, &mut text, opts).unwrap();
+            format_unified(&report, &mut text, opts).unwrap();
             String::from_utf8(text).unwrap()
         };
         let plain = render(&RenderOptions::default());
@@ -195,9 +251,15 @@ mod tests {
             labeled.contains("    # inspect: lumen-swf-cli pcode old.swf \"demo.Example\" --method \"static run\""),
             "the per-unit hint must read the caller label: {labeled}"
         );
-        assert!(!labeled.contains("OLD.swf"), "no placeholder may survive a real label: {labeled}");
+        assert!(
+            !labeled.contains("OLD.swf"),
+            "no placeholder may survive a real label: {labeled}"
+        );
         // A unit that printed its own hint suppresses the section footer: one command is enough.
-        assert!(!labeled.contains("# Tip:"), "the per-unit hint replaces the footer: {labeled}");
+        assert!(
+            !labeled.contains("# Tip:"),
+            "the per-unit hint replaces the footer: {labeled}"
+        );
     }
 
     #[test]
@@ -241,13 +303,33 @@ mod tests {
                 ..DiffReport::default()
             };
             let mut text = Vec::new();
-            format_unified_with_options(&report, &mut text, &RenderOptions::default()).unwrap();
+            format_unified(&report, &mut text, &RenderOptions::default()).unwrap();
             String::from_utf8(text).unwrap()
         };
         let semantic = render(ReportMode::Semantic);
-        assert!(semantic.contains("+ trait run (method): method () -> int"), "{semantic}");
+        assert!(
+            semantic.contains("+ trait run (method): method () -> int"),
+            "{semantic}"
+        );
         let pcode = render(ReportMode::Pcode);
-        assert!(pcode.contains("QName(PackageNamespace(\"demo\"),\"run\")"), "{pcode}");
+        assert!(
+            pcode.contains("QName(PackageNamespace(\"demo\"),\"run\")"),
+            "{pcode}"
+        );
         assert!(!pcode.contains("trait run (method): method"), "{pcode}");
+    }
+
+    #[test]
+    fn output_is_always_plain_text() {
+        // The renderer never emits ANSI escapes: a pipe, a file, or a diff tool reading the
+        // output always gets the exact bytes.
+        let report = DiffReport {
+            scripts: vec![script(Vec::new(), vec![modified_unit("static run")])],
+            ..DiffReport::default()
+        };
+        let mut text = Vec::new();
+        format_unified(&report, &mut text, &RenderOptions::default()).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(!text.contains('\u{1b}'), "{text:?}");
     }
 }

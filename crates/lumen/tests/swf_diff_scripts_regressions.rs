@@ -1,7 +1,10 @@
-use lumen::abc::{ns_kind, pool, Abc, Class, Exception, Instance, MethodBody, MethodInfo, Script, Trait, TraitData, ValueKind};
+use lumen::abc::{
+    ns_kind, pool, Abc, Class, Exception, Instance, MethodBody, MethodInfo, Script, Trait,
+    TraitData, ValueKind,
+};
 use lumen::diff::{
-    diff_swfs, write_stat, write_unified, AbcMetaChange, CodeViewKind, DiffKind, DiffLine, DiffOptions,
-    DiffReport, ScriptChange, ScriptMode, SemanticVerdict,
+    diff_swfs, write_stat, write_unified, AbcMetaChange, CodeViewKind, DiffKind, DiffLine,
+    DiffOptions, DiffReport, RenderOptions, ScriptChange, ScriptMode, SemanticVerdict,
 };
 use lumen::export::Kind;
 use lumen::tags::code;
@@ -10,7 +13,10 @@ use lumen::{Compression, SaveOptions, Swf, Tag};
 
 fn swf(tags: Vec<Tag>) -> Swf {
     let mut tags = tags;
-    tags.extend([Tag::new(code::SHOW_FRAME, vec![]), Tag::new(code::END, vec![])]);
+    tags.extend([
+        Tag::new(code::SHOW_FRAME, vec![]),
+        Tag::new(code::END, vec![]),
+    ]);
     let bytes = Swf::new(
         10,
         Rect {
@@ -82,7 +88,13 @@ fn multi_class_abc(init_body: &[u8], between: i32, tail: i32, first_method_early
     multi_class_abc_slots(init_body, between, tail, first_method_early, 0)
 }
 
-fn multi_class_abc_slots(init_body: &[u8], between: i32, tail: i32, first_method_early: bool, between_slot: usize) -> Swf {
+fn multi_class_abc_slots(
+    init_body: &[u8],
+    between: i32,
+    tail: i32,
+    first_method_early: bool,
+    between_slot: usize,
+) -> Swf {
     let mut abc = Abc::empty();
     let script_init = method(&mut abc, init_body);
     let cinit = method(&mut abc, &[0x47]);
@@ -176,12 +188,18 @@ fn top_level_consts_between_public_classes_are_seen_once() {
         .scripts
         .iter()
         .flat_map(|s| match &s.change {
-            ScriptChange::Modified { structure, .. } => structure.iter().filter(|f| f.field.contains("Between")).collect::<Vec<_>>(),
+            ScriptChange::Modified { structure, .. } => structure
+                .iter()
+                .filter(|f| f.field.contains("Between"))
+                .collect::<Vec<_>>(),
             _ => Vec::new(),
         })
         .collect();
     assert_eq!(between.len(), 1, "{report:#?}");
-    assert!(between[0].old.contains("Integer(1)") && between[0].new.contains("Integer(3)"), "{between:?}");
+    assert!(
+        between[0].old.contains("Integer(1)") && between[0].new.contains("Integer(3)"),
+        "{between:?}"
+    );
     assert_eq!(report.summary.modified, 1, "{report:#?}");
 }
 
@@ -195,12 +213,18 @@ fn shared_script_initializer_changes_are_attributed_once() {
         .scripts
         .iter()
         .flat_map(|s| match &s.change {
-            ScriptChange::Modified { units, .. } => units.iter().filter(|u| u.name == "script initializer").collect::<Vec<_>>(),
+            ScriptChange::Modified { units, .. } => units
+                .iter()
+                .filter(|u| u.name == "script initializer")
+                .collect::<Vec<_>>(),
             _ => Vec::new(),
         })
         .collect();
     assert_eq!(init_units.len(), 1, "{report:#?}");
-    assert!(init_units[0].views.iter().any(|v| !v.hunks.is_empty()), "{init_units:#?}");
+    assert!(
+        init_units[0].views.iter().any(|v| !v.hunks.is_empty()),
+        "{init_units:#?}"
+    );
 }
 
 #[test]
@@ -221,14 +245,25 @@ fn method_pool_and_const_ordering_changes_are_not_differences() {
         .scripts
         .iter()
         .flat_map(|s| match &s.change {
-            ScriptChange::Modified { structure, .. } => structure.iter().map(|f| format!("{}: {} -> {}", f.field, f.old, f.new)).collect(),
+            ScriptChange::Modified { structure, .. } => structure
+                .iter()
+                .map(|f| format!("{}: {} -> {}", f.field, f.old, f.new))
+                .collect(),
             _ => Vec::new(),
         })
         .collect();
     assert_eq!(fields.len(), 2, "{report:#?}");
     let (between, tail) = (&fields[0], &fields[1]);
-    assert!(between.contains("Between") && between.contains("= Integer(1)") && between.contains("= Integer(2)"), "{fields:?}");
-    assert!(tail.contains("Tail") && tail.contains("= Integer(2)") && tail.contains("= Integer(1)"), "{fields:?}");
+    assert!(
+        between.contains("Between")
+            && between.contains("= Integer(1)")
+            && between.contains("= Integer(2)"),
+        "{fields:?}"
+    );
+    assert!(
+        tail.contains("Tail") && tail.contains("= Integer(2)") && tail.contains("= Integer(1)"),
+        "{fields:?}"
+    );
 }
 
 #[test]
@@ -242,7 +277,11 @@ fn top_level_slot_changes_are_mirror_symmetric() {
     assert_eq!(forward.summary.modified, 1, "{forward:#?}");
     assert_eq!(reverse.summary.modified, 1, "{reverse:#?}");
     for report in [&forward, &reverse] {
-        assert_eq!((report.summary.added, report.summary.removed), (0, 0), "{report:#?}");
+        assert_eq!(
+            (report.summary.added, report.summary.removed),
+            (0, 0),
+            "{report:#?}"
+        );
     }
 
     let between_fields = |report: &DiffReport| -> Vec<(String, String, String)> {
@@ -261,21 +300,37 @@ fn top_level_slot_changes_are_mirror_symmetric() {
     };
     let forward_fields = between_fields(&forward);
     assert_eq!(forward_fields.len(), 1, "{forward:#?}");
-    assert!(forward_fields[0].1.contains("Integer(1)") && forward_fields[0].2.contains("Integer(3)"), "{forward_fields:?}");
+    assert!(
+        forward_fields[0].1.contains("Integer(1)") && forward_fields[0].2.contains("Integer(3)"),
+        "{forward_fields:?}"
+    );
     let reverse_fields = between_fields(&reverse);
     assert_eq!(reverse_fields.len(), 1, "{reverse:#?}");
-    assert_eq!(reverse_fields[0].1, forward_fields[0].2, "reverse old must be forward new");
-    assert_eq!(reverse_fields[0].2, forward_fields[0].1, "reverse new must be forward old");
+    assert_eq!(
+        reverse_fields[0].1, forward_fields[0].2,
+        "reverse old must be forward new"
+    );
+    assert_eq!(
+        reverse_fields[0].2, forward_fields[0].1,
+        "reverse new must be forward old"
+    );
 
     // The slot id itself (verbatim under raw p-code) mirrors the same way.
-    let strict = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
+    let strict = DiffOptions {
+        script_mode: ScriptMode::Pcode,
+        ..scripts()
+    };
     let old = multi_class_abc_slots(&[0x47], 1, 2, false, 0);
     let new = multi_class_abc_slots(&[0x47], 1, 2, false, 1);
     let forward = diff_swfs(&old, &new, &strict).unwrap();
     let reverse = diff_swfs(&new, &old, &strict).unwrap();
     for report in [&forward, &reverse] {
         assert_eq!(
-            (report.summary.added, report.summary.removed, report.summary.modified),
+            (
+                report.summary.added,
+                report.summary.removed,
+                report.summary.modified
+            ),
             (0, 0, 1),
             "{report:#?}"
         );
@@ -288,8 +343,14 @@ fn top_level_slot_changes_are_mirror_symmetric() {
     );
     let reverse_fields = between_fields(&reverse);
     assert_eq!(reverse_fields.len(), 1, "{reverse:#?}");
-    assert_eq!(reverse_fields[0].1, forward_fields[0].2, "reverse old must be forward new");
-    assert_eq!(reverse_fields[0].2, forward_fields[0].1, "reverse new must be forward old");
+    assert_eq!(
+        reverse_fields[0].1, forward_fields[0].2,
+        "reverse old must be forward new"
+    );
+    assert_eq!(
+        reverse_fields[0].2, forward_fields[0].1,
+        "reverse new must be forward old"
+    );
 }
 
 // -- PR2: explicit incompleteness and raw-ABC fallback --------------------------------------
@@ -306,25 +367,42 @@ fn unparsable_abcs_report_incomplete_and_compare_raw_bytes() {
     let old = swf(vec![broken_abc(b"\xde\xad\xbe\xef")]);
     let new = swf(vec![broken_abc(b"\x00\x01\x02\x03\x04")]);
     let report = diff_swfs(&old, &new, &scripts()).unwrap();
-    assert_eq!(report.scripts.len(), 0, "nothing indexed from an unparsable ABC: {report:#?}");
+    assert_eq!(
+        report.scripts.len(),
+        0,
+        "nothing indexed from an unparsable ABC: {report:#?}"
+    );
     assert_eq!(report.incomplete.len(), 1, "{report:#?}");
     let entry = &report.incomplete[0];
     assert_eq!(entry.side, "both", "{entry:?}");
     assert_eq!(entry.location, "[0]", "{entry:?}");
     assert!(entry.reason.contains("failed to parse"), "{entry:?}");
-    assert_eq!(entry.raw_bytes_differ, Some(true), "different payloads must count as a difference: {entry:?}");
+    assert_eq!(
+        entry.raw_bytes_differ,
+        Some(true),
+        "different payloads must count as a difference: {entry:?}"
+    );
     assert!(report.has_differences(), "{report:#?}");
     // The warnings carry the inventory's parse diagnostics ("unexpected end of data" at the
     // Abc location).
-    assert!(report.warnings.iter().any(|w| w.contains("unexpected end of data")), "{report:#?}");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("unexpected end of data")),
+        "{report:#?}"
+    );
 
     // The unified render names the section and the stat line counts the entry.
     let mut text = Vec::new();
-    write_unified(&report, &mut text).unwrap();
+    write_unified(&report, &mut text, &RenderOptions::default()).unwrap();
     let text = String::from_utf8(text).unwrap();
-    assert!(text.contains("[incomplete]") && text.contains("raw ABC bytes differ"), "{text}");
+    assert!(
+        text.contains("[incomplete]") && text.contains("raw ABC bytes differ"),
+        "{text}"
+    );
     let mut stat = Vec::new();
-    write_stat(&report, &mut stat).unwrap();
+    write_stat(&report, &mut stat, &RenderOptions::default()).unwrap();
     assert!(String::from_utf8(stat).unwrap().contains("# Incomplete: 1"));
 }
 
@@ -333,8 +411,15 @@ fn identical_unparsable_abcs_remain_incomplete_without_byte_changes() {
     let old = swf(vec![broken_abc(b"\xde\xad\xbe\xef")]);
     let report = diff_swfs(&old, &old, &scripts()).unwrap();
     assert_eq!(report.incomplete.len(), 1, "{report:#?}");
-    assert_eq!(report.incomplete[0].raw_bytes_differ, Some(false), "{report:#?}");
-    assert!(!report.has_differences(), "identical bytes are not a difference: {report:#?}");
+    assert_eq!(
+        report.incomplete[0].raw_bytes_differ,
+        Some(false),
+        "{report:#?}"
+    );
+    assert!(
+        !report.has_differences(),
+        "identical bytes are not a difference: {report:#?}"
+    );
 }
 
 #[test]
@@ -344,14 +429,35 @@ fn one_sided_parse_failure_reports_the_failing_side() {
     let report = diff_swfs(&old, &new, &scripts()).unwrap();
     assert_eq!(report.incomplete.len(), 1, "{report:#?}");
     assert_eq!(report.incomplete[0].side, "new", "{report:#?}");
-    assert_eq!(report.incomplete[0].raw_bytes_differ, None, "only one side carries bytes: {report:#?}");
+    assert_eq!(
+        report.incomplete[0].raw_bytes_differ, None,
+        "only one side carries bytes: {report:#?}"
+    );
     assert!(report.has_differences(), "{report:#?}");
     // The two classes, the shared initializer, and the three top-level consts (one pack
     // entry each) are removed: nothing is silently dropped when the new side fails to parse.
     assert_eq!(report.summary.removed, 3, "{report:#?}");
-    assert!(report.scripts.iter().any(|script| script.key == "demo.First"), "{report:#?}");
-    assert!(report.scripts.iter().any(|script| script.key == "demo.Second"), "{report:#?}");
-    assert!(report.scripts.iter().any(|script| script.key.contains("script initializer")), "{report:#?}");
+    assert!(
+        report
+            .scripts
+            .iter()
+            .any(|script| script.key == "demo.First"),
+        "{report:#?}"
+    );
+    assert!(
+        report
+            .scripts
+            .iter()
+            .any(|script| script.key == "demo.Second"),
+        "{report:#?}"
+    );
+    assert!(
+        report
+            .scripts
+            .iter()
+            .any(|script| script.key.contains("script initializer")),
+        "{report:#?}"
+    );
 }
 
 #[test]
@@ -366,19 +472,49 @@ fn one_sided_parse_failure_is_mirror_symmetric() {
     assert_eq!(reverse.incomplete.len(), 1, "{reverse:#?}");
     assert_eq!(forward.incomplete[0].side, "new", "{forward:#?}");
     assert_eq!(reverse.incomplete[0].side, "old", "{reverse:#?}");
-    assert_eq!(forward.incomplete[0].location, reverse.incomplete[0].location);
-    assert!(forward.incomplete[0].reason.contains("failed to parse"), "{forward:#?}");
-    assert!(reverse.incomplete[0].reason.contains("failed to parse"), "{reverse:#?}");
-    assert_eq!(forward.incomplete[0].raw_bytes_differ, None, "one side carries no bytes");
-    assert_eq!(reverse.incomplete[0].raw_bytes_differ, None, "one side carries no bytes");
+    assert_eq!(
+        forward.incomplete[0].location,
+        reverse.incomplete[0].location
+    );
+    assert!(
+        forward.incomplete[0].reason.contains("failed to parse"),
+        "{forward:#?}"
+    );
+    assert!(
+        reverse.incomplete[0].reason.contains("failed to parse"),
+        "{reverse:#?}"
+    );
+    assert_eq!(
+        forward.incomplete[0].raw_bytes_differ, None,
+        "one side carries no bytes"
+    );
+    assert_eq!(
+        reverse.incomplete[0].raw_bytes_differ, None,
+        "one side carries no bytes"
+    );
     assert!(!forward.is_complete() && !reverse.is_complete());
 
     // Everything indexed from the valid side is Removed forward and Added in reverse.
-    assert!(forward.scripts.iter().all(|s| matches!(s.change, ScriptChange::Removed { .. })), "{forward:#?}");
-    assert!(reverse.scripts.iter().all(|s| matches!(s.change, ScriptChange::Added { .. })), "{reverse:#?}");
+    assert!(
+        forward
+            .scripts
+            .iter()
+            .all(|s| matches!(s.change, ScriptChange::Removed { .. })),
+        "{forward:#?}"
+    );
+    assert!(
+        reverse
+            .scripts
+            .iter()
+            .all(|s| matches!(s.change, ScriptChange::Added { .. })),
+        "{reverse:#?}"
+    );
     let removed: Vec<&str> = forward.scripts.iter().map(|s| s.key.as_str()).collect();
     let added: Vec<&str> = reverse.scripts.iter().map(|s| s.key.as_str()).collect();
-    assert_eq!(removed, added, "the mirrored direction must cover the same keys");
+    assert_eq!(
+        removed, added,
+        "the mirrored direction must cover the same keys"
+    );
     assert_eq!(removed.len(), 3, "{forward:#?}");
     assert_eq!(forward.summary.removed, reverse.summary.added);
     assert_eq!(forward.summary.removed, 3);
@@ -464,7 +600,10 @@ fn single_class_abc(
         traits: vec![Trait {
             name: run_qname,
             attrs: 0,
-            data: TraitData::Method { disp_id: 0, method: 3 },
+            data: TraitData::Method {
+                disp_id: 0,
+                method: 3,
+            },
             metadata: vec![],
         }],
     });
@@ -473,7 +612,10 @@ fn single_class_abc(
         traits: vec![Trait {
             name: cls_qname,
             attrs: 0,
-            data: TraitData::Class { slot_id: 0, class: 0 },
+            data: TraitData::Class {
+                slot_id: 0,
+                class: 0,
+            },
             metadata: vec![],
         }],
     });
@@ -491,22 +633,44 @@ fn abc_swf(flags: u32, name: &str, abc: &Abc) -> Swf {
 
 #[test]
 fn pcode_mode_catches_bytecode_differences_suppressed_by_ast_first() {
-    let strict_opts = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
+    let strict_opts = DiffOptions {
+        script_mode: ScriptMode::Pcode,
+        ..scripts()
+    };
 
     // 1) add (0xa0) vs add_i (0xc5)
     let old_add = abc_swf(
         0,
         "main",
-        &single_class_abc("Example", 2, &[0xd1, 0xd2, 0xa0, 0x48], 0, 2, vec![], |_| {}),
+        &single_class_abc(
+            "Example",
+            2,
+            &[0xd1, 0xd2, 0xa0, 0x48],
+            0,
+            2,
+            vec![],
+            |_| {},
+        ),
     );
     let new_add_i = abc_swf(
         0,
         "main",
-        &single_class_abc("Example", 2, &[0xd1, 0xd2, 0xc5, 0x48], 0, 2, vec![], |_| {}),
+        &single_class_abc(
+            "Example",
+            2,
+            &[0xd1, 0xd2, 0xc5, 0x48],
+            0,
+            2,
+            vec![],
+            |_| {},
+        ),
     );
     let default_report = diff_swfs(&old_add, &new_add_i, &scripts()).unwrap();
     assert!(!default_report.has_differences(), "{default_report:#?}");
-    assert_eq!(default_report.summary.non_semantic_suppressed, 1, "{default_report:#?}");
+    assert_eq!(
+        default_report.summary.non_semantic_suppressed, 1,
+        "{default_report:#?}"
+    );
     let strict_report = diff_swfs(&old_add, &new_add_i, &strict_opts).unwrap();
     assert_eq!(strict_report.summary.modified, 1, "{strict_report:#?}");
     let ScriptChange::Modified { units, .. } = &strict_report.scripts[0].change else {
@@ -545,7 +709,15 @@ fn pcode_mode_catches_bytecode_differences_suppressed_by_ast_first() {
     let new_coerce = abc_swf(
         0,
         "main",
-        &single_class_abc("Example", 0, &[0x24, 0x07, 0x82, 0x48], 0, 2, vec![], |_| {}),
+        &single_class_abc(
+            "Example",
+            0,
+            &[0x24, 0x07, 0x82, 0x48],
+            0,
+            2,
+            vec![],
+            |_| {},
+        ),
     );
     let default_coerce = diff_swfs(&old_no_coerce, &new_coerce, &scripts()).unwrap();
     assert!(!default_coerce.has_differences(), "{default_coerce:#?}");
@@ -589,7 +761,10 @@ fn orphaned_top_level_function_and_helper_class_traits_are_reported() {
                 traits: vec![Trait {
                     name: run_name,
                     attrs: 0,
-                    data: TraitData::Method { disp_id: 0, method: m },
+                    data: TraitData::Method {
+                        disp_id: 0,
+                        method: m,
+                    },
                     metadata: vec![],
                 }],
             });
@@ -600,25 +775,37 @@ fn orphaned_top_level_function_and_helper_class_traits_are_reported() {
                 Trait {
                     name: c1,
                     attrs: 0,
-                    data: TraitData::Class { slot_id: 0, class: 0 },
+                    data: TraitData::Class {
+                        slot_id: 0,
+                        class: 0,
+                    },
                     metadata: vec![],
                 },
                 Trait {
                     name: helper_fn_name,
                     attrs: 0,
-                    data: TraitData::Function { slot_id: 0, method: helper_fn },
+                    data: TraitData::Function {
+                        slot_id: 0,
+                        method: helper_fn,
+                    },
                     metadata: vec![],
                 },
                 Trait {
                     name: helper_cls_name,
                     attrs: 0,
-                    data: TraitData::Class { slot_id: 0, class: 2 },
+                    data: TraitData::Class {
+                        slot_id: 0,
+                        class: 2,
+                    },
                     metadata: vec![],
                 },
                 Trait {
                     name: c2,
                     attrs: 0,
-                    data: TraitData::Class { slot_id: 0, class: 1 },
+                    data: TraitData::Class {
+                        slot_id: 0,
+                        class: 1,
+                    },
                     metadata: vec![],
                 },
             ],
@@ -653,7 +840,10 @@ fn scope_depth_changes_are_reported_in_default_mode() {
         "main",
         &single_class_abc("Example", 0, &[0x24, 0x07, 0x48], 0, 4, vec![], |_| {}),
     );
-    for (label, rhs) in [("init_scope_depth", &new_init), ("max_scope_depth", &new_max)] {
+    for (label, rhs) in [
+        ("init_scope_depth", &new_init),
+        ("max_scope_depth", &new_max),
+    ] {
         let report = diff_swfs(&old, rhs, &scripts()).unwrap();
         assert_eq!(report.summary.modified, 1, "{label}: {report:#?}");
         assert_eq!(report.scripts.len(), 1, "{label}: {report:#?}");
@@ -676,9 +866,12 @@ fn pushstring_zero_null_and_empty_string_are_distinct() {
     let report = diff_swfs(&old, &new, &scripts()).unwrap();
     assert_eq!(report.summary.modified, 1, "{report:#?}");
     let mut text = Vec::new();
-    write_unified(&report, &mut text).unwrap();
+    write_unified(&report, &mut text, &RenderOptions::default()).unwrap();
     let text = String::from_utf8(text).unwrap();
-    assert!(text.contains("-return null;") && text.contains("+return \"\";"), "{text}");
+    assert!(
+        text.contains("-return null;") && text.contains("+return \"\";"),
+        "{text}"
+    );
 
     // P-code mode also distinguishes pushstring null from pushstring "".
     let pcode_opts = DiffOptions {
@@ -688,9 +881,12 @@ fn pushstring_zero_null_and_empty_string_are_distinct() {
     let report = diff_swfs(&old, &new, &pcode_opts).unwrap();
     assert_eq!(report.summary.modified, 1, "{report:#?}");
     let mut pcode_text = Vec::new();
-    write_unified(&report, &mut pcode_text).unwrap();
+    write_unified(&report, &mut pcode_text, &RenderOptions::default()).unwrap();
     let pcode_text = String::from_utf8(pcode_text).unwrap();
-    assert!(pcode_text.contains("pushstring null") && pcode_text.contains("pushstring \"\""), "{pcode_text}");
+    assert!(
+        pcode_text.contains("pushstring null") && pcode_text.contains("pushstring \"\""),
+        "{pcode_text}"
+    );
 }
 
 #[test]
@@ -773,13 +969,19 @@ fn callstatic_helper_edit_does_not_dirty_caller() {
                 Trait {
                     name: caller_name,
                     attrs: 0,
-                    data: TraitData::Method { disp_id: 0, method: caller },
+                    data: TraitData::Method {
+                        disp_id: 0,
+                        method: caller,
+                    },
                     metadata: vec![],
                 },
                 Trait {
                     name: helper_name,
                     attrs: 0,
-                    data: TraitData::Method { disp_id: 0, method: helper },
+                    data: TraitData::Method {
+                        disp_id: 0,
+                        method: helper,
+                    },
                     metadata: vec![],
                 },
             ],
@@ -789,7 +991,10 @@ fn callstatic_helper_edit_does_not_dirty_caller() {
             traits: vec![Trait {
                 name: cls,
                 attrs: 0,
-                data: TraitData::Class { slot_id: 0, class: 0 },
+                data: TraitData::Class {
+                    slot_id: 0,
+                    class: 0,
+                },
                 metadata: vec![],
             }],
         });
@@ -802,7 +1007,11 @@ fn callstatic_helper_edit_does_not_dirty_caller() {
     let ScriptChange::Modified { units, .. } = &report.scripts[0].change else {
         panic!("{report:#?}");
     };
-    assert_eq!(units.len(), 1, "only helper should be dirty, not caller: {units:#?}");
+    assert_eq!(
+        units.len(),
+        1,
+        "only helper should be dirty, not caller: {units:#?}"
+    );
     assert!(units[0].name.contains("helper"), "{units:#?}");
 
     // Shifting method index without changing helper body keeps both clean.
@@ -843,9 +1052,9 @@ fn abc_meta_reports_lazy_initialize_version_and_entry_point() {
         "{details:?}"
     );
     assert!(
-        details
-            .iter()
-            .any(|d| d.field == "entry_point" && d.old.contains("MainA") && d.new.contains("MainB")),
+        details.iter().any(|d| d.field == "entry_point"
+            && d.old.contains("MainA")
+            && d.new.contains("MainB")),
         "{details:?}"
     );
 }
@@ -944,51 +1153,101 @@ fn position_metadata_drift_folds_into_non_semantic() {
     assert_eq!(default.summary.modified, 0, "{default:#?}");
     assert_eq!(default.summary.non_semantic_suppressed, 1, "{default:#?}");
     assert!(default.scripts.is_empty(), "{default:#?}");
-    assert!(!default.has_differences(), "default mode must stay silent: {default:#?}");
+    assert!(
+        !default.has_differences(),
+        "default mode must stay silent: {default:#?}"
+    );
     let mut stat = Vec::new();
-    write_stat(&default, &mut stat).unwrap();
+    write_stat(&default, &mut stat, &RenderOptions::default()).unwrap();
     let stat = String::from_utf8(stat).unwrap();
     assert!(stat.contains("1 non-semantic suppressed"), "{stat}");
-    assert!(!stat.contains("metadata only"), "folded drift must not read as metadata only: {stat}");
+    assert!(
+        !stat.contains("metadata only"),
+        "folded drift must not read as metadata only: {stat}"
+    );
 
-    let show = DiffOptions { show_non_semantic: true, ..scripts() };
+    let show = DiffOptions {
+        show_non_semantic: true,
+        ..scripts()
+    };
     let forward = diff_swfs(&old, &new, &show).unwrap();
     assert!(forward.has_differences(), "{forward:#?}");
     let ScriptChange::Modified { units, .. } = &forward.scripts[0].change else {
         panic!("{forward:#?}");
     };
     assert_eq!(units.len(), 1, "{forward:#?}");
-    assert_eq!(units[0].verdict, lumen::diff::SemanticVerdict::NonSemantic, "{forward:#?}");
+    assert_eq!(
+        units[0].verdict,
+        lumen::diff::SemanticVerdict::NonSemantic,
+        "{forward:#?}"
+    );
     // The metadata line itself carries the drift in the rendered view.
     let text = hunk_text(&forward);
-    assert!(text.contains("__go_to_definition_help") && text.contains("12:5") && text.contains("13:9"), "{text}");
+    assert!(
+        text.contains("__go_to_definition_help") && text.contains("12:5") && text.contains("13:9"),
+        "{text}"
+    );
 
     let reverse = diff_swfs(&new, &old, &show).unwrap();
-    assert_eq!(reverse.summary.modified, 1, "a non-semantic unit still counts as one modified script: {reverse:#?}");
+    assert_eq!(
+        reverse.summary.modified, 1,
+        "a non-semantic unit still counts as one modified script: {reverse:#?}"
+    );
     assert_eq!(reverse.summary.non_semantic_suppressed, 0, "{reverse:#?}");
     let ScriptChange::Modified { units, .. } = &reverse.scripts[0].change else {
         panic!("{reverse:#?}");
     };
-    assert_eq!(units[0].verdict, lumen::diff::SemanticVerdict::NonSemantic, "{reverse:#?}");
+    assert_eq!(
+        units[0].verdict,
+        lumen::diff::SemanticVerdict::NonSemantic,
+        "{reverse:#?}"
+    );
     let reverse_text = hunk_text(&reverse);
-    assert!(reverse_text.contains("13:9") && reverse_text.contains("12:5"), "{reverse_text}");
+    assert!(
+        reverse_text.contains("13:9") && reverse_text.contains("12:5"),
+        "{reverse_text}"
+    );
 
-    let strict_report = diff_swfs(&old, &new, &DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() }).unwrap();
+    let strict_report = diff_swfs(
+        &old,
+        &new,
+        &DiffOptions {
+            script_mode: ScriptMode::Pcode,
+            ..scripts()
+        },
+    )
+    .unwrap();
     assert_eq!(strict_report.summary.modified, 1, "{strict_report:#?}");
     let ScriptChange::Modified { units, .. } = &strict_report.scripts[0].change else {
         panic!("{strict_report:#?}");
     };
-    assert!(matches!(units[0].verdict, lumen::diff::SemanticVerdict::Changed { metadata: true, body: false, signature: false }), "{strict_report:#?}");
+    assert!(
+        matches!(
+            units[0].verdict,
+            lumen::diff::SemanticVerdict::Changed {
+                metadata: true,
+                body: false,
+                signature: false
+            }
+        ),
+        "{strict_report:#?}"
+    );
 
     // The default semantic mode keeps the fold: the program text is still equivalent.
     let default_fold = diff_swfs(&old, &new, &scripts()).unwrap();
     assert!(!default_fold.has_differences(), "{default_fold:#?}");
-    assert_eq!(default_fold.summary.non_semantic_suppressed, 1, "{default_fold:#?}");
+    assert_eq!(
+        default_fold.summary.non_semantic_suppressed, 1,
+        "{default_fold:#?}"
+    );
 
     // Mirror of the default verdict in both directions.
     let reverse_default = diff_swfs(&new, &old, &scripts()).unwrap();
     assert_eq!(reverse_default.summary.modified, 0, "{reverse_default:#?}");
-    assert_eq!(reverse_default.summary.non_semantic_suppressed, 1, "{reverse_default:#?}");
+    assert_eq!(
+        reverse_default.summary.non_semantic_suppressed, 1,
+        "{reverse_default:#?}"
+    );
     assert!(!reverse_default.has_differences(), "{reverse_default:#?}");
 }
 
@@ -1005,23 +1264,53 @@ fn non_position_metadata_differences_stay_semantic() {
             let name_idx = pool::str_id(abc, "Other");
             let key_idx = pool::str_id(abc, "pos");
             let value_idx = pool::str_id(abc, "12:5");
-            abc.metadata.push(lumen::abc::Metadata { name: name_idx, keys: vec![key_idx], values: vec![value_idx] });
+            abc.metadata.push(lumen::abc::Metadata {
+                name: name_idx,
+                keys: vec![key_idx],
+                values: vec![value_idx],
+            });
             let trait_ = &mut abc.classes[0].traits[0];
             trait_.attrs |= trait_attr::METADATA;
             trait_.metadata.push(0);
         });
         abc_swf(0, "main", &abc)
     };
-    for opts in [scripts(), DiffOptions { show_non_semantic: true, ..scripts() }, DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() }] {
+    for opts in [
+        scripts(),
+        DiffOptions {
+            show_non_semantic: true,
+            ..scripts()
+        },
+        DiffOptions {
+            script_mode: ScriptMode::Pcode,
+            ..scripts()
+        },
+    ] {
         let report = diff_swfs(&old, &other_name, &opts).unwrap();
-        assert_eq!(report.summary.modified, 1, "name change must stay semantic: {report:#?}");
+        assert_eq!(
+            report.summary.modified, 1,
+            "name change must stay semantic: {report:#?}"
+        );
     }
 
     // An extra non-pos key on the same name.
     let extra_key = position_movie("12:5", Some(("file", "Example.as")));
-    for opts in [scripts(), DiffOptions { show_non_semantic: true, ..scripts() }, DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() }] {
+    for opts in [
+        scripts(),
+        DiffOptions {
+            show_non_semantic: true,
+            ..scripts()
+        },
+        DiffOptions {
+            script_mode: ScriptMode::Pcode,
+            ..scripts()
+        },
+    ] {
         let report = diff_swfs(&old, &extra_key, &opts).unwrap();
-        assert_eq!(report.summary.modified, 1, "non-pos key must stay semantic: {report:#?}");
+        assert_eq!(
+            report.summary.modified, 1,
+            "non-pos key must stay semantic: {report:#?}"
+        );
     }
 
     // Metadata appears on one side only (entry added).
@@ -1029,9 +1318,18 @@ fn non_position_metadata_differences_stay_semantic() {
         let abc = single_class_abc("Example", 0, &[0x24, 0x07, 0x48], 0, 2, vec![], |_| {});
         abc_swf(0, "main", &abc)
     };
-    for opts in [scripts(), DiffOptions { show_non_semantic: true, ..scripts() }] {
+    for opts in [
+        scripts(),
+        DiffOptions {
+            show_non_semantic: true,
+            ..scripts()
+        },
+    ] {
         let report = diff_swfs(&old, &no_metadata, &opts).unwrap();
-        assert_eq!(report.summary.modified, 1, "entry add must stay semantic: {report:#?}");
+        assert_eq!(
+            report.summary.modified, 1,
+            "entry add must stay semantic: {report:#?}"
+        );
     }
 }
 
@@ -1049,7 +1347,11 @@ fn structure_position_metadata_drift_folds_into_non_semantic() {
             let name_idx = pool::str_id(&mut abc, "__go_to_definition_help");
             let key_idx = pool::str_id(&mut abc, "pos");
             let value_idx = pool::str_id(&mut abc, position);
-            abc.metadata.push(lumen::abc::Metadata { name: name_idx, keys: vec![key_idx], values: vec![value_idx] });
+            abc.metadata.push(lumen::abc::Metadata {
+                name: name_idx,
+                keys: vec![key_idx],
+                values: vec![value_idx],
+            });
             t.attrs |= lumen::abc::trait_attr::METADATA;
             t.metadata.push(0);
             t
@@ -1060,7 +1362,10 @@ fn structure_position_metadata_drift_folds_into_non_semantic() {
                 Trait {
                     name: cls_qname,
                     attrs: 0,
-                    data: TraitData::Class { slot_id: 0, class: 0 },
+                    data: TraitData::Class {
+                        slot_id: 0,
+                        class: 0,
+                    },
                     metadata: vec![],
                 },
                 const_,
@@ -1079,7 +1384,10 @@ fn structure_position_metadata_drift_folds_into_non_semantic() {
             iinit,
             traits: vec![],
         });
-        abc.classes.push(Class { cinit, traits: vec![] });
+        abc.classes.push(Class {
+            cinit,
+            traits: vec![],
+        });
         abc_swf(0, "main", &abc)
     };
     let old = make("7:1");
@@ -1088,36 +1396,78 @@ fn structure_position_metadata_drift_folds_into_non_semantic() {
     let default = diff_swfs(&old, &new, &scripts()).unwrap();
     assert_eq!(default.summary.modified, 0, "{default:#?}");
     assert_eq!(default.summary.non_semantic_suppressed, 1, "{default:#?}");
-    assert!(default.scripts.is_empty(), "a purely non-semantic script must not appear: {default:#?}");
+    assert!(
+        default.scripts.is_empty(),
+        "a purely non-semantic script must not appear: {default:#?}"
+    );
     assert!(!default.has_differences(), "{default:#?}");
 
-    let show = DiffOptions { show_non_semantic: true, ..scripts() };
+    let show = DiffOptions {
+        show_non_semantic: true,
+        ..scripts()
+    };
     let forward = diff_swfs(&old, &new, &show).unwrap();
     assert!(forward.has_differences(), "{forward:#?}");
     let ScriptChange::Modified { structure, units } = &forward.scripts[0].change else {
         panic!("{forward:#?}");
     };
     assert!(units.is_empty(), "{forward:#?}");
-    let metadata_field = structure.iter().find(|f| f.field.contains("metadata")).expect("metadata field");
-    assert!(metadata_field.field.contains("(non-semantic)"), "{structure:?}");
-    assert!(metadata_field.old.contains("7:1") && metadata_field.new.contains("9:4"), "{metadata_field:?}");
+    let metadata_field = structure
+        .iter()
+        .find(|f| f.field.contains("metadata"))
+        .expect("metadata field");
+    assert!(
+        metadata_field.field.contains("(non-semantic)"),
+        "{structure:?}"
+    );
+    assert!(
+        metadata_field.old.contains("7:1") && metadata_field.new.contains("9:4"),
+        "{metadata_field:?}"
+    );
 
     let reverse = diff_swfs(&new, &old, &show).unwrap();
     let ScriptChange::Modified { structure, .. } = &reverse.scripts[0].change else {
         panic!("{reverse:#?}");
     };
-    let metadata_field = structure.iter().find(|f| f.field.contains("metadata")).expect("metadata field");
-    assert_eq!(metadata_field.old, forward_structure_new(&forward), "reverse old must be forward new");
-    assert!(metadata_field.new.contains("7:1"), "reverse new must be forward old: {metadata_field:?}");
+    let metadata_field = structure
+        .iter()
+        .find(|f| f.field.contains("metadata"))
+        .expect("metadata field");
+    assert_eq!(
+        metadata_field.old,
+        forward_structure_new(&forward),
+        "reverse old must be forward new"
+    );
+    assert!(
+        metadata_field.new.contains("7:1"),
+        "reverse new must be forward old: {metadata_field:?}"
+    );
 
-    let strict_report = diff_swfs(&old, &new, &DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() }).unwrap();
+    let strict_report = diff_swfs(
+        &old,
+        &new,
+        &DiffOptions {
+            script_mode: ScriptMode::Pcode,
+            ..scripts()
+        },
+    )
+    .unwrap();
     assert_eq!(strict_report.summary.modified, 1, "{strict_report:#?}");
     let ScriptChange::Modified { structure, .. } = &strict_report.scripts[0].change else {
         panic!("{strict_report:#?}");
     };
-    let metadata_field = structure.iter().find(|f| f.field.contains("metadata")).expect("metadata field");
-    assert!(!metadata_field.field.contains("(non-semantic)"), "{structure:?}");
-    assert!(metadata_field.old.contains("7:1") && metadata_field.new.contains("9:4"), "{metadata_field:?}");
+    let metadata_field = structure
+        .iter()
+        .find(|f| f.field.contains("metadata"))
+        .expect("metadata field");
+    assert!(
+        !metadata_field.field.contains("(non-semantic)"),
+        "{structure:?}"
+    );
+    assert!(
+        metadata_field.old.contains("7:1") && metadata_field.new.contains("9:4"),
+        "{metadata_field:?}"
+    );
 }
 
 fn forward_structure_new(report: &DiffReport) -> String {
@@ -1148,12 +1498,25 @@ fn position_drift_alongside_a_body_change_stays_a_changed_method() {
     let ScriptChange::Modified { units, .. } = &report.scripts[0].change else {
         panic!("{report:#?}");
     };
-    assert!(matches!(units[0].verdict, lumen::diff::SemanticVerdict::Changed { body: true, signature: false, metadata: false }), "{units:#?}");
-    assert!(units[0].views.iter().any(|v| !v.hunks.is_empty()), "{units:#?}");
+    assert!(
+        matches!(
+            units[0].verdict,
+            lumen::diff::SemanticVerdict::Changed {
+                body: true,
+                signature: false,
+                metadata: false
+            }
+        ),
+        "{units:#?}"
+    );
+    assert!(
+        units[0].views.iter().any(|v| !v.hunks.is_empty()),
+        "{units:#?}"
+    );
 
     // Semantic summary: the drift-with-body case reads as a changed method, not metadata only.
     let mut stat = Vec::new();
-    write_stat(&report, &mut stat).unwrap();
+    write_stat(&report, &mut stat, &RenderOptions::default()).unwrap();
     let stat = String::from_utf8(stat).unwrap();
     assert!(stat.contains("changed methods (1)"), "{stat}");
     assert!(!stat.contains("metadata only"), "{stat}");
@@ -1230,7 +1593,11 @@ fn activation_auto_slot_renumber_is_a_layout_difference() {
     assert!(auto.is_complete(), "{auto:#?}");
     assert!(auto.has_differences(), "{auto:#?}");
 
-    let pcode = DiffOptions { script_mode: ScriptMode::Pcode, context_lines: 12, ..scripts() };
+    let pcode = DiffOptions {
+        script_mode: ScriptMode::Pcode,
+        context_lines: 12,
+        ..scripts()
+    };
     let report = diff_swfs(&old, &new, &pcode).unwrap();
     assert!(report.is_complete(), "{report:#?}");
     assert_eq!(report.summary.modified, 1, "{report:#?}");
@@ -1239,13 +1606,19 @@ fn activation_auto_slot_renumber_is_a_layout_difference() {
     // Raw p-code reports the layout verbatim: the activation declarations reorder and the
     // `getslot` operand moves with them (1 -> 2); no name resolution is applied.
     assert!(
-        text.lines().any(|l| l.starts_with("- ") && l.contains("\"Alpha\"") && l.contains("declaration 0"))
-            && text.lines().any(|l| l.starts_with("+ ") && l.contains("\"Beta\"") && l.contains("declaration 0")),
+        text.lines()
+            .any(|l| l.starts_with("- ") && l.contains("\"Alpha\"") && l.contains("declaration 0"))
+            && text.lines().any(|l| l.starts_with("+ ")
+                && l.contains("\"Beta\"")
+                && l.contains("declaration 0")),
         "the activation declarations reorder: {text}"
     );
     assert!(
-        text.lines().any(|l| l.starts_with("- ") && l.contains("getslot slot1"))
-            && text.lines().any(|l| l.starts_with("+ ") && l.contains("getslot slot2")),
+        text.lines()
+            .any(|l| l.starts_with("- ") && l.contains("getslot slot1"))
+            && text
+                .lines()
+                .any(|l| l.starts_with("+ ") && l.contains("getslot slot2")),
         "the operand moves with the declaration order: {text}"
     );
 
@@ -1255,14 +1628,20 @@ fn activation_auto_slot_renumber_is_a_layout_difference() {
     assert_no_empty_hunks(&semantic_report);
 
     // The `As` tier renders ActionScript only: no p-code view may appear in the report.
-    let as_opts = DiffOptions { script_mode: ScriptMode::As, ..scripts() };
+    let as_opts = DiffOptions {
+        script_mode: ScriptMode::As,
+        ..scripts()
+    };
     let as_report = diff_swfs(&old, &new, &as_opts).unwrap();
     assert_eq!(as_report.summary.modified, 1, "{as_report:#?}");
     let ScriptChange::Modified { units, .. } = &as_report.scripts[0].change else {
         panic!("{as_report:#?}");
     };
     assert!(
-        units[0].views.iter().all(|view| view.kind == CodeViewKind::As),
+        units[0]
+            .views
+            .iter()
+            .all(|view| view.kind == CodeViewKind::As),
         "the As tier must not fall back to p-code: {units:#?}"
     );
     let strict_report = diff_swfs(&old, &new, &scripts()).unwrap();
@@ -1283,7 +1662,11 @@ fn activation_fixed_slot_operand_after_reorder_names_a_different_member() {
     };
     let old = abc_swf(0, "main", &make("Alpha", "Beta"));
     let new = abc_swf(0, "main", &make("Beta", "Alpha"));
-    let opts = DiffOptions { script_mode: ScriptMode::Pcode, context_lines: 12, ..scripts() };
+    let opts = DiffOptions {
+        script_mode: ScriptMode::Pcode,
+        context_lines: 12,
+        ..scripts()
+    };
     let report = diff_swfs(&old, &new, &opts).unwrap();
     assert_eq!(report.summary.modified, 1, "{report:#?}");
     assert_no_empty_hunks(&report);
@@ -1295,8 +1678,11 @@ fn activation_fixed_slot_operand_after_reorder_names_a_different_member() {
         "the fixed operand id is verbatim: {text}"
     );
     assert!(
-        text.lines().any(|l| l.starts_with("- ") && l.contains("\"Beta\"") && l.contains("declaration 1"))
-            && text.lines().any(|l| l.starts_with("+ ") && l.contains("\"Alpha\"") && l.contains("declaration 1")),
+        text.lines()
+            .any(|l| l.starts_with("- ") && l.contains("\"Beta\"") && l.contains("declaration 1"))
+            && text.lines().any(|l| l.starts_with("+ ")
+                && l.contains("\"Alpha\"")
+                && l.contains("declaration 1")),
         "the member at the addressed slot moved: {text}"
     );
 }
@@ -1305,7 +1691,9 @@ fn activation_fixed_slot_operand_after_reorder_names_a_different_member() {
 /// layout moved but whose body text is identical on both sides.
 fn structure_field(report: &DiffReport, needle: &str) -> Option<(String, String)> {
     for script in &report.scripts {
-        if let ScriptChange::Modified { structure, .. } | ScriptChange::Renamed { structure, .. } = &script.change {
+        if let ScriptChange::Modified { structure, .. } | ScriptChange::Renamed { structure, .. } =
+            &script.change
+        {
             for field in structure {
                 if field.field.contains(needle) {
                     return Some((field.old.clone(), field.new.clone()));
@@ -1324,7 +1712,11 @@ fn explicit_activation_slot_is_reserved_before_automatic_ones() {
         single_class_abc("Example", 0, &[], 0, 2, vec![], |abc| {
             let pinned = slot_trait(abc, "Pinned", 5);
             let auto = slot_trait(abc, "Auto", 0);
-            abc.bodies[3].traits = if pinned_first { vec![pinned, auto] } else { vec![auto, pinned] };
+            abc.bodies[3].traits = if pinned_first {
+                vec![pinned, auto]
+            } else {
+                vec![auto, pinned]
+            };
             abc.bodies[3].code = vec![0x57, 0x30, 0x65, 0x00, 0x6c, 0x01, 0x48];
         })
     };
@@ -1357,7 +1749,8 @@ fn class_static_auto_slot_renumber_is_a_layout_difference() {
         let report = diff_swfs(&old, &new, &opts).unwrap();
         assert!(report.has_differences(), "{report:#?}");
         // The class-static trait declarations carry their moved automatic ids.
-        let (old_decl, new_decl) = structure_field(&report, "Alpha").expect("Alpha declaration layout");
+        let (old_decl, new_decl) =
+            structure_field(&report, "Alpha").expect("Alpha declaration layout");
         assert!(
             old_decl.contains("declaration 0") || old_decl.contains("[slot 1]"),
             "old declaration: {old_decl}"
@@ -1392,21 +1785,34 @@ fn script_auto_slots_resolve_through_the_global_scope_chain() {
     for opts in [scripts(), scripts()] {
         let report = diff_swfs(&old, &new, &opts).unwrap();
         assert!(report.has_differences(), "{report:#?}");
-        let (old_decl, new_decl) = structure_field(&report, "Alpha").expect("Alpha declaration layout");
-        assert!(old_decl.contains("[slot 2]") || old_decl.contains("declaration 2"), "{old_decl}");
-        assert!(new_decl.contains("[slot 3]") || new_decl.contains("declaration 3"), "{new_decl}");
+        let (old_decl, new_decl) =
+            structure_field(&report, "Alpha").expect("Alpha declaration layout");
+        assert!(
+            old_decl.contains("[slot 2]") || old_decl.contains("declaration 2"),
+            "{old_decl}"
+        );
+        assert!(
+            new_decl.contains("[slot 3]") || new_decl.contains("declaration 3"),
+            "{new_decl}"
+        );
         assert_no_empty_hunks(&report);
     }
 
     // Raw p-code reports the moved operand verbatim: the id shifted 2 -> 3 with the
     // declaration order, which is the layout fact this test pins.
-    let pcode = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
+    let pcode = DiffOptions {
+        script_mode: ScriptMode::Pcode,
+        ..scripts()
+    };
     let report = diff_swfs(&old, &new, &pcode).unwrap();
     let text = hunk_text(&report);
     if !text.is_empty() {
         assert!(
-            text.lines().any(|l| l.starts_with("- ") && l.contains("getslot slot2"))
-                && text.lines().any(|l| l.starts_with("+ ") && l.contains("getslot slot3")),
+            text.lines()
+                .any(|l| l.starts_with("- ") && l.contains("getslot slot2"))
+                && text
+                    .lines()
+                    .any(|l| l.starts_with("+ ") && l.contains("getslot slot3")),
             "the raw operand move must be visible: {text}"
         );
     }
@@ -1424,13 +1830,23 @@ fn activation_function_binding_swap_is_reported() {
             let right = named_method(abc, "right", &[0x24, 0x02, 0x48]);
             // Fixed graph order: newfunction left; pop; newfunction right; pop; returnvoid.
             abc.bodies[3].code = vec![0x40, left as u8, 0x29, 0x40, right as u8, 0x29, 0x47];
-            let (ping, pong) = if left_first { (left, right) } else { (right, left) };
-            abc.bodies[3].traits = vec![function_trait(abc, "ping", ping, 7), function_trait(abc, "pong", pong, 8)];
+            let (ping, pong) = if left_first {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            abc.bodies[3].traits = vec![
+                function_trait(abc, "ping", ping, 7),
+                function_trait(abc, "pong", pong, 8),
+            ];
         })
     };
     let old = abc_swf(0, "main", &make(true));
     let new = abc_swf(0, "main", &make(false));
-    let opts = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
+    let opts = DiffOptions {
+        script_mode: ScriptMode::Pcode,
+        ..scripts()
+    };
     let report = diff_swfs(&old, &new, &opts).unwrap();
     assert_eq!(report.summary.modified, 1, "{report:#?}");
     assert_no_empty_hunks(&report);
@@ -1439,19 +1855,23 @@ fn activation_function_binding_swap_is_reported() {
     // (`left` is method#0, `right` is method#1), so the swap reads directly as ping/pong
     // exchanging targets.
     assert!(
-        text.lines().any(|l| l.starts_with("- ") && l.contains("\"ping\"") && l.contains("[target m4]")),
+        text.lines()
+            .any(|l| l.starts_with("- ") && l.contains("\"ping\"") && l.contains("[target m4]")),
         "old ping must bind left (method#0): {text}"
     );
     assert!(
-        text.lines().any(|l| l.starts_with("+ ") && l.contains("\"ping\"") && l.contains("[target m5]")),
+        text.lines()
+            .any(|l| l.starts_with("+ ") && l.contains("\"ping\"") && l.contains("[target m5]")),
         "new ping must bind right (method#1): {text}"
     );
     assert!(
-        text.lines().any(|l| l.starts_with("- ") && l.contains("\"pong\"") && l.contains("[target m5]")),
+        text.lines()
+            .any(|l| l.starts_with("- ") && l.contains("\"pong\"") && l.contains("[target m5]")),
         "old pong must bind right (method#1): {text}"
     );
     assert!(
-        text.lines().any(|l| l.starts_with("+ ") && l.contains("\"pong\"") && l.contains("[target m4]")),
+        text.lines()
+            .any(|l| l.starts_with("+ ") && l.contains("\"pong\"") && l.contains("[target m4]")),
         "new pong must bind left (method#0): {text}"
     );
 }
@@ -1491,19 +1911,28 @@ fn same_signature_callstatic_switch_is_reported() {
                 Trait {
                     name: caller_name,
                     attrs: 0,
-                    data: TraitData::Method { disp_id: 0, method: caller },
+                    data: TraitData::Method {
+                        disp_id: 0,
+                        method: caller,
+                    },
                     metadata: vec![],
                 },
                 Trait {
                     name: left_name,
                     attrs: 0,
-                    data: TraitData::Method { disp_id: 0, method: left },
+                    data: TraitData::Method {
+                        disp_id: 0,
+                        method: left,
+                    },
                     metadata: vec![],
                 },
                 Trait {
                     name: right_name,
                     attrs: 0,
-                    data: TraitData::Method { disp_id: 0, method: right },
+                    data: TraitData::Method {
+                        disp_id: 0,
+                        method: right,
+                    },
                     metadata: vec![],
                 },
             ],
@@ -1513,7 +1942,10 @@ fn same_signature_callstatic_switch_is_reported() {
             traits: vec![Trait {
                 name: cls,
                 attrs: 0,
-                data: TraitData::Class { slot_id: 0, class: 0 },
+                data: TraitData::Class {
+                    slot_id: 0,
+                    class: 0,
+                },
                 metadata: vec![],
             }],
         });
@@ -1522,7 +1954,10 @@ fn same_signature_callstatic_switch_is_reported() {
     let old = make(true);
     let new = make(false);
     for opts in [
-        DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() },
+        DiffOptions {
+            script_mode: ScriptMode::Pcode,
+            ..scripts()
+        },
         scripts(),
     ] {
         let report = diff_swfs(&old, &new, &opts).unwrap();
@@ -1531,11 +1966,14 @@ fn same_signature_callstatic_switch_is_reported() {
         let text = hunk_text(&report);
         // The owner QNames are what tell the two same-signature callees apart.
         assert!(
-            text.lines().any(|l| l.starts_with("- ") && l.contains("callstatic") && l.contains("\"left\"")),
+            text.lines()
+                .any(|l| l.starts_with("- ") && l.contains("callstatic") && l.contains("\"left\"")),
             "old callee must name its owning trait: {text}"
         );
         assert!(
-            text.lines().any(|l| l.starts_with("+ ") && l.contains("callstatic") && l.contains("\"right\"")),
+            text.lines().any(|l| l.starts_with("+ ")
+                && l.contains("callstatic")
+                && l.contains("\"right\"")),
             "new callee must name its owning trait: {text}"
         );
     }
@@ -1559,8 +1997,14 @@ fn constant_pool_reordering_is_clean_and_changed_views_never_emit_empty_hunks() 
     for opts in [
         scripts(),
         scripts(),
-        DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() },
-        DiffOptions { show_non_semantic: true, ..scripts() },
+        DiffOptions {
+            script_mode: ScriptMode::Pcode,
+            ..scripts()
+        },
+        DiffOptions {
+            show_non_semantic: true,
+            ..scripts()
+        },
     ] {
         let report = diff_swfs(&old, &reordered, &opts).unwrap();
         assert!(report.is_complete(), "{report:#?}");
@@ -1573,7 +2017,10 @@ fn constant_pool_reordering_is_clean_and_changed_views_never_emit_empty_hunks() 
     for opts in [
         scripts(),
         scripts(),
-        DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() },
+        DiffOptions {
+            script_mode: ScriptMode::Pcode,
+            ..scripts()
+        },
     ] {
         let report = diff_swfs(&old, &changed, &opts).unwrap();
         assert!(report.has_differences(), "{report:#?}");
@@ -1602,11 +2049,14 @@ fn jump_into_instruction_middle_keeps_the_method_graph_visible() {
     assert!(same.is_complete(), "{same:#?}");
     assert!(!same.has_differences(), "{same:#?}");
 
-    let opts = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
+    let opts = DiffOptions {
+        script_mode: ScriptMode::Pcode,
+        ..scripts()
+    };
     let report = diff_swfs(&boundary, &mid, &opts).unwrap();
     assert_eq!(report.summary.modified, 1, "{report:#?}");
     let mut text = Vec::new();
-    write_unified(&report, &mut text).unwrap();
+    write_unified(&report, &mut text, &RenderOptions::default()).unwrap();
     let text = String::from_utf8(text).unwrap();
     assert!(
         text.contains("invalid-ofs0005") || text.contains("undecoded bytecode"),
@@ -1645,9 +2095,15 @@ fn out_of_bounds_string_operands_compare_by_index_and_value() {
         }
         pool::str_id(&mut abc, "present")
     };
-    assert!(registered > 0 && registered < 40, "fixture pool index {registered}");
+    assert!(
+        registered > 0 && registered < 40,
+        "fixture pool index {registered}"
+    );
 
-    let opts = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
+    let opts = DiffOptions {
+        script_mode: ScriptMode::Pcode,
+        ..scripts()
+    };
     let report = diff_swfs(&valid, &oob_40, &opts).unwrap();
     assert_eq!(report.summary.modified, 1, "{report:#?}");
     assert_no_empty_hunks(&report);
@@ -1664,7 +2120,10 @@ fn out_of_bounds_string_operands_compare_by_index_and_value() {
     assert_eq!(moved.summary.modified, 1, "{moved:#?}");
     assert_no_empty_hunks(&moved);
     let moved_text = hunk_text(&moved);
-    assert!(moved_text.contains("UnknownString(40)") && moved_text.contains("UnknownString(41)"), "{moved_text}");
+    assert!(
+        moved_text.contains("UnknownString(40)") && moved_text.contains("UnknownString(41)"),
+        "{moved_text}"
+    );
 }
 
 #[test]
@@ -1694,13 +2153,19 @@ fn activation_state_is_scoped_to_its_own_abc_tag() {
     };
     let old = make(true);
     let new = make(false);
-    let opts = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
+    let opts = DiffOptions {
+        script_mode: ScriptMode::Pcode,
+        ..scripts()
+    };
     let report = diff_swfs(&old, &new, &opts).unwrap();
     assert!(report.is_complete(), "{report:#?}");
     assert_eq!(report.summary.modified, 1, "{report:#?}");
     let keys: Vec<&str> = report.scripts.iter().map(|s| s.key.as_str()).collect();
     assert!(keys.iter().any(|k| k.contains("ExampleA")), "{keys:?}");
-    assert!(!keys.iter().any(|k| k.contains("ExampleB")), "sibling tag must stay clean: {keys:?}");
+    assert!(
+        !keys.iter().any(|k| k.contains("ExampleB")),
+        "sibling tag must stay clean: {keys:?}"
+    );
     assert_no_empty_hunks(&report);
 
     // The pairwise diff is symmetric and still sees exactly one changed tag.
@@ -1768,24 +2233,37 @@ fn receiver_abc(implicit: bool) -> Swf {
             Trait {
                 name: field_name,
                 attrs: 0,
-                data: TraitData::Slot { slot_id: 0, type_name: 0, value: None },
+                data: TraitData::Slot {
+                    slot_id: 0,
+                    type_name: 0,
+                    value: None,
+                },
                 metadata: vec![],
             },
             Trait {
                 name: read_name,
                 attrs: 0,
-                data: TraitData::Method { disp_id: 0, method: read },
+                data: TraitData::Method {
+                    disp_id: 0,
+                    method: read,
+                },
                 metadata: vec![],
             },
         ],
     });
-    abc.classes.push(Class { cinit, traits: vec![] });
+    abc.classes.push(Class {
+        cinit,
+        traits: vec![],
+    });
     abc.scripts.push(Script {
         init: script_init,
         traits: vec![Trait {
             name: cls_qname,
             attrs: 0,
-            data: TraitData::Class { slot_id: 0, class: 0 },
+            data: TraitData::Class {
+                slot_id: 0,
+                class: 0,
+            },
             metadata: vec![],
         }],
     });
@@ -1794,9 +2272,9 @@ fn receiver_abc(implicit: bool) -> Swf {
 
 fn changed_body(report: &DiffReport) -> bool {
     report.scripts.iter().any(|script| match &script.change {
-        ScriptChange::Modified { units, .. } | ScriptChange::Renamed { units, .. } => units.iter().any(
-            |unit| matches!(unit.verdict, SemanticVerdict::Changed { body: true, .. }),
-        ),
+        ScriptChange::Modified { units, .. } | ScriptChange::Renamed { units, .. } => units
+            .iter()
+            .any(|unit| matches!(unit.verdict, SemanticVerdict::Changed { body: true, .. })),
         _ => false,
     })
 }
@@ -1815,16 +2293,29 @@ fn implicit_receiver_is_non_semantic_and_symmetric() {
     assert!(reverse.summary.non_semantic_suppressed >= 1, "{reverse:#?}");
 
     // `show_non_semantic` keeps the unit, annotated.
-    let shown = diff_swfs(&implicit, &explicit, &DiffOptions { show_non_semantic: true, ..scripts() }).unwrap();
+    let shown = diff_swfs(
+        &implicit,
+        &explicit,
+        &DiffOptions {
+            show_non_semantic: true,
+            ..scripts()
+        },
+    )
+    .unwrap();
     assert!(shown.has_differences(), "{shown:#?}");
     let casual = shown.scripts.iter().any(|script| match &script.change {
-        ScriptChange::Modified { units, .. } => units.iter().any(|unit| unit.verdict == SemanticVerdict::NonSemantic),
+        ScriptChange::Modified { units, .. } => units
+            .iter()
+            .any(|unit| unit.verdict == SemanticVerdict::NonSemantic),
         _ => false,
     });
     assert!(casual, "{shown:#?}");
 
     // Raw p-code keeps the body difference verbatim.
-    let opts = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
+    let opts = DiffOptions {
+        script_mode: ScriptMode::Pcode,
+        ..scripts()
+    };
     {
         let reported = diff_swfs(&implicit, &explicit, &opts).unwrap();
         assert!(reported.has_differences(), "{reported:#?}");
@@ -1859,7 +2350,15 @@ fn instance_auto_slot_renumber_is_folded_layout_noise() {
     }
 
     // `show_non_semantic` keeps both fields, labelled.
-    let shown = diff_swfs(&old, &new, &DiffOptions { show_non_semantic: true, ..scripts() }).unwrap();
+    let shown = diff_swfs(
+        &old,
+        &new,
+        &DiffOptions {
+            show_non_semantic: true,
+            ..scripts()
+        },
+    )
+    .unwrap();
     assert!(shown.has_differences(), "{shown:#?}");
     let labelled: Vec<_> = shown
         .scripts
@@ -1874,21 +2373,41 @@ fn instance_auto_slot_renumber_is_folded_layout_noise() {
         })
         .collect();
     assert_eq!(labelled.len(), 2, "{shown:#?}");
-    assert!(labelled.iter().any(|field| field.contains("Alpha")), "{labelled:?}");
+    assert!(
+        labelled.iter().any(|field| field.contains("Alpha")),
+        "{labelled:?}"
+    );
 
     // Raw p-code reports the ids verbatim and never adds the non-semantic suffix.
-    let strict = diff_swfs(&old, &new, &DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() }).unwrap();
+    let strict = diff_swfs(
+        &old,
+        &new,
+        &DiffOptions {
+            script_mode: ScriptMode::Pcode,
+            ..scripts()
+        },
+    )
+    .unwrap();
     assert!(strict.has_differences(), "{strict:#?}");
     let fields: Vec<_> = strict
         .scripts
         .iter()
         .flat_map(|script| match &script.change {
-            ScriptChange::Modified { structure, .. } => structure.iter().map(|field| field.field.clone()).collect::<Vec<_>>(),
+            ScriptChange::Modified { structure, .. } => structure
+                .iter()
+                .map(|field| field.field.clone())
+                .collect::<Vec<_>>(),
             _ => Vec::new(),
         })
         .collect();
-    assert!(fields.iter().any(|field| field == "trait Alpha (slot)"), "{fields:?}");
-    assert!(fields.iter().all(|field| !field.contains("(non-semantic)")), "{fields:?}");
+    assert!(
+        fields.iter().any(|field| field == "trait Alpha (slot)"),
+        "{fields:?}"
+    );
+    assert!(
+        fields.iter().all(|field| !field.contains("(non-semantic)")),
+        "{fields:?}"
+    );
 }
 
 /// A class with an instance `effectnm` field and one `tick` method that decrements it. The
@@ -1904,10 +2423,28 @@ fn counter_abc(use_this: bool) -> Swf {
     let field_name = pool::qname(&mut abc, package, "effectnm");
     let body = if use_this {
         // getlocal0; getlocal0; getproperty effectnm; decrement; initproperty effectnm
-        vec![0xd0, 0xd0, 0x66, field_name as u8, 0x93, 0x68, field_name as u8, 0x47]
+        vec![
+            0xd0,
+            0xd0,
+            0x66,
+            field_name as u8,
+            0x93,
+            0x68,
+            field_name as u8,
+            0x47,
+        ]
     } else {
         // findproperty effectnm; getlex effectnm; decrement; initproperty effectnm
-        vec![0x5e, field_name as u8, 0x60, field_name as u8, 0x93, 0x68, field_name as u8, 0x47]
+        vec![
+            0x5e,
+            field_name as u8,
+            0x60,
+            field_name as u8,
+            0x93,
+            0x68,
+            field_name as u8,
+            0x47,
+        ]
     };
     let tick = method(&mut abc, &body);
     let tick_name = pool::qname(&mut abc, package, "tick");
@@ -1922,24 +2459,37 @@ fn counter_abc(use_this: bool) -> Swf {
             Trait {
                 name: field_name,
                 attrs: 0,
-                data: TraitData::Slot { slot_id: 0, type_name: 0, value: None },
+                data: TraitData::Slot {
+                    slot_id: 0,
+                    type_name: 0,
+                    value: None,
+                },
                 metadata: vec![],
             },
             Trait {
                 name: tick_name,
                 attrs: 0,
-                data: TraitData::Method { disp_id: 0, method: tick },
+                data: TraitData::Method {
+                    disp_id: 0,
+                    method: tick,
+                },
                 metadata: vec![],
             },
         ],
     });
-    abc.classes.push(Class { cinit, traits: vec![] });
+    abc.classes.push(Class {
+        cinit,
+        traits: vec![],
+    });
     abc.scripts.push(Script {
         init: script_init,
         traits: vec![Trait {
             name: cls_qname,
             attrs: 0,
-            data: TraitData::Class { slot_id: 0, class: 0 },
+            data: TraitData::Class {
+                slot_id: 0,
+                class: 0,
+            },
             metadata: vec![],
         }],
     });
@@ -1967,16 +2517,28 @@ fn numeric_default_abc(as_double: bool) -> Swf {
     let ball_id = Trait {
         name: field_name,
         attrs: 0,
-        data: TraitData::Slot { slot_id: 0, type_name: 0, value: Some(ValueKind { kind, index }) },
+        data: TraitData::Slot {
+            slot_id: 0,
+            type_name: 0,
+            value: Some(ValueKind { kind, index }),
+        },
         metadata: vec![],
     };
     let filler = Trait {
         name: filler_name,
         attrs: 0,
-        data: TraitData::Slot { slot_id: 0, type_name: 0, value: None },
+        data: TraitData::Slot {
+            slot_id: 0,
+            type_name: 0,
+            value: None,
+        },
         metadata: vec![],
     };
-    let traits = if as_double { vec![filler, ball_id] } else { vec![ball_id, filler] };
+    let traits = if as_double {
+        vec![filler, ball_id]
+    } else {
+        vec![ball_id, filler]
+    };
     abc.instances.push(Instance {
         name: cls_qname,
         super_name: 0,
@@ -1986,13 +2548,19 @@ fn numeric_default_abc(as_double: bool) -> Swf {
         iinit,
         traits,
     });
-    abc.classes.push(Class { cinit, traits: vec![] });
+    abc.classes.push(Class {
+        cinit,
+        traits: vec![],
+    });
     abc.scripts.push(Script {
         init: script_init,
         traits: vec![Trait {
             name: cls_qname,
             attrs: 0,
-            data: TraitData::Class { slot_id: 0, class: 0 },
+            data: TraitData::Class {
+                slot_id: 0,
+                class: 0,
+            },
             metadata: vec![],
         }],
     });
@@ -2005,7 +2573,10 @@ fn structure_field_names(report: &DiffReport) -> Vec<String> {
         .iter()
         .flat_map(|script| match &script.change {
             ScriptChange::Modified { structure, .. } | ScriptChange::Renamed { structure, .. } => {
-                structure.iter().map(|field| field.field.clone()).collect::<Vec<_>>()
+                structure
+                    .iter()
+                    .map(|field| field.field.clone())
+                    .collect::<Vec<_>>()
             }
             _ => Vec::new(),
         })
@@ -2024,16 +2595,29 @@ fn standalone_update_statement_is_folded_as_non_semantic() {
     assert!(reverse.summary.non_semantic_suppressed >= 1, "{reverse:#?}");
 
     // `show_non_semantic` keeps the unit, annotated.
-    let shown = diff_swfs(&old, &new, &DiffOptions { show_non_semantic: true, ..scripts() }).unwrap();
+    let shown = diff_swfs(
+        &old,
+        &new,
+        &DiffOptions {
+            show_non_semantic: true,
+            ..scripts()
+        },
+    )
+    .unwrap();
     assert!(shown.has_differences(), "{shown:#?}");
     let non_semantic = shown.scripts.iter().any(|script| match &script.change {
-        ScriptChange::Modified { units, .. } => units.iter().any(|unit| unit.verdict == SemanticVerdict::NonSemantic),
+        ScriptChange::Modified { units, .. } => units
+            .iter()
+            .any(|unit| unit.verdict == SemanticVerdict::NonSemantic),
         _ => false,
     });
     assert!(non_semantic, "{shown:#?}");
 
     // The verbatim mode keeps the spelling difference.
-    let opts = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
+    let opts = DiffOptions {
+        script_mode: ScriptMode::Pcode,
+        ..scripts()
+    };
     {
         let reported = diff_swfs(&old, &new, &opts).unwrap();
         assert!(reported.has_differences(), "{reported:#?}");
@@ -2052,43 +2636,104 @@ fn exact_numeric_default_is_folded_as_non_semantic() {
     assert!(!reverse.has_differences(), "{reverse:#?}");
     assert!(reverse.summary.non_semantic_suppressed >= 1, "{reverse:#?}");
 
-    let shown = diff_swfs(&as_double, &as_int, &DiffOptions { show_non_semantic: true, ..scripts() }).unwrap();
+    let shown = diff_swfs(
+        &as_double,
+        &as_int,
+        &DiffOptions {
+            show_non_semantic: true,
+            ..scripts()
+        },
+    )
+    .unwrap();
     assert!(shown.has_differences(), "{shown:#?}");
     assert!(
-        structure_field_names(&shown).iter().any(|field| field.contains("ballId") && field.contains("(non-semantic)")),
+        structure_field_names(&shown)
+            .iter()
+            .any(|field| field.contains("ballId") && field.contains("(non-semantic)")),
         "{shown:#?}"
     );
 
-    let strict = diff_swfs(&as_double, &as_int, &DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() }).unwrap();
+    let strict = diff_swfs(
+        &as_double,
+        &as_int,
+        &DiffOptions {
+            script_mode: ScriptMode::Pcode,
+            ..scripts()
+        },
+    )
+    .unwrap();
     assert!(strict.has_differences(), "{strict:#?}");
     let fields = structure_field_names(&strict);
-    assert!(fields.iter().any(|field| field.contains("ballId")), "{fields:?}");
-    assert!(fields.iter().all(|field| !field.contains("(non-semantic)")), "{fields:?}");
+    assert!(
+        fields.iter().any(|field| field.contains("ballId")),
+        "{fields:?}"
+    );
+    assert!(
+        fields.iter().all(|field| !field.contains("(non-semantic)")),
+        "{fields:?}"
+    );
 }
 
 #[test]
 fn verdict_only_reports_keep_counts_and_drop_hunks() {
-    let old = abc_swf(0, "main", &single_class_abc("Example", 2, &[0xd1, 0xd2, 0xa0, 0x48], 0, 2, vec![], |_| {}));
-    let new = abc_swf(0, "main", &single_class_abc("Example", 2, &[0xd1, 0xd2, 0xc5, 0x48], 0, 2, vec![], |_| {}));
+    let old = abc_swf(
+        0,
+        "main",
+        &single_class_abc(
+            "Example",
+            2,
+            &[0xd1, 0xd2, 0xa0, 0x48],
+            0,
+            2,
+            vec![],
+            |_| {},
+        ),
+    );
+    let new = abc_swf(
+        0,
+        "main",
+        &single_class_abc(
+            "Example",
+            2,
+            &[0xd1, 0xd2, 0xc5, 0x48],
+            0,
+            2,
+            vec![],
+            |_| {},
+        ),
+    );
 
     // add vs add_i folds in the semantic modes, so the body difference is exercised in
     // p-code mode, where it is a real change with rendered hunks.
-    let with_hunks = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
+    let with_hunks = DiffOptions {
+        script_mode: ScriptMode::Pcode,
+        ..scripts()
+    };
     let full = diff_swfs(&old, &new, &with_hunks).unwrap();
     assert!(full.has_differences(), "{full:#?}");
     assert!(full.include_hunks);
     let ScriptChange::Modified { units, .. } = &full.scripts[0].change else {
         panic!("{full:#?}");
     };
-    assert!(!units[0].views.is_empty() && !units[0].views[0].hunks.is_empty(), "{units:#?}");
+    assert!(
+        !units[0].views.is_empty() && !units[0].views[0].hunks.is_empty(),
+        "{units:#?}"
+    );
 
     // Hunks off: the same verdict, counts, and summary with no rendered text at all.
-    let verdict_only = DiffOptions { include_hunks: false, ..with_hunks.clone() };
+    let verdict_only = DiffOptions {
+        include_hunks: false,
+        ..with_hunks.clone()
+    };
     let lean = diff_swfs(&old, &new, &verdict_only).unwrap();
     assert!(!lean.include_hunks);
     assert!(lean.has_differences(), "{lean:#?}");
     assert_eq!(lean.summary.modified, full.summary.modified, "{lean:#?}");
-    assert_eq!(lean.semantic_summary(0), full.semantic_summary(0), "the summary must not depend on hunks");
+    assert_eq!(
+        lean.semantic_summary(0),
+        full.semantic_summary(0),
+        "the summary must not depend on hunks"
+    );
     let ScriptChange::Modified { units, .. } = &lean.scripts[0].change else {
         panic!("{lean:#?}");
     };
@@ -2109,7 +2754,14 @@ fn generated_registers_abc(shift: bool, read: u8) -> Swf {
     const LOCALS: u8 = 24;
     let mut abc = Abc::parse(&Abc::empty().to_bytes()).unwrap();
     for n in 0..3 {
-        abc.methods.push(MethodInfo { param_types: vec![], return_type: 0, name: 0, flags: 0, optional: vec![], param_names: vec![] });
+        abc.methods.push(MethodInfo {
+            param_types: vec![],
+            return_type: 0,
+            name: 0,
+            flags: 0,
+            optional: vec![],
+            param_names: vec![],
+        });
         abc.body_of.push(Some(abc.bodies.len()));
         abc.bodies.push(MethodBody {
             method: n,
@@ -2139,7 +2791,10 @@ fn generated_registers_abc(shift: bool, read: u8) -> Swf {
         traits: vec![Trait {
             name: run_qname,
             attrs: 0,
-            data: TraitData::Method { disp_id: 0, method: 0 },
+            data: TraitData::Method {
+                disp_id: 0,
+                method: 0,
+            },
             metadata: vec![],
         }],
     });
@@ -2148,7 +2803,10 @@ fn generated_registers_abc(shift: bool, read: u8) -> Swf {
         traits: vec![Trait {
             name: cls_qname,
             attrs: 0,
-            data: TraitData::Class { slot_id: 0, class: 0 },
+            data: TraitData::Class {
+                slot_id: 0,
+                class: 0,
+            },
             metadata: vec![],
         }],
     });
@@ -2198,11 +2856,17 @@ fn inserted_temp_renumbering_does_not_split_the_whole_body() {
     let old = generated_registers_abc(false, 1);
     let new = generated_registers_abc(true, 2);
     // Wide context so the assertions can see the untouched tail of the body.
-    let opts = DiffOptions { context_lines: 32, ..scripts() };
+    let opts = DiffOptions {
+        context_lines: 32,
+        ..scripts()
+    };
     let report = diff_swfs(&old, &new, &opts).unwrap();
     assert_eq!(report.summary.modified, 1, "{report:#?}");
     let shown = script_hunk_lines(&report);
-    let changed: Vec<&String> = shown.iter().filter(|line| !line.starts_with("  ")).collect();
+    let changed: Vec<&String> = shown
+        .iter()
+        .filter(|line| !line.starts_with("  "))
+        .collect();
     assert!(
         changed.len() <= 3,
         "a whole-function renumbering must not become per-line edits: {shown:#?}"
@@ -2213,7 +2877,9 @@ fn inserted_temp_renumbering_does_not_split_the_whole_body() {
         "the new temp must be visible: {shown:#?}"
     );
     assert!(
-        shown.iter().any(|line| line.starts_with("+ ") && line.contains("var local1:int = 0;")),
+        shown
+            .iter()
+            .any(|line| line.starts_with("+ ") && line.contains("var local1:int = 0;")),
         "the first renumbered binding must be visible: {shown:#?}"
     );
     // The unchanged skeleton is context, rendered from the new side.
@@ -2232,7 +2898,10 @@ fn inserted_temp_renumbering_does_not_split_the_whole_body() {
     for unit in units {
         for view in &unit.views {
             for hunk in &view.hunks {
-                assert!(hunk.header_note.is_none(), "no distance-limit note expected: {hunk:?}");
+                assert!(
+                    hunk.header_note.is_none(),
+                    "no distance-limit note expected: {hunk:?}"
+                );
             }
         }
     }
@@ -2247,8 +2916,14 @@ fn single_register_reassignment_is_never_folded_into_context() {
     let report = diff_swfs(&old, &new, &scripts()).unwrap();
     assert_eq!(report.summary.modified, 1, "{report:#?}");
     let shown = script_hunk_lines(&report);
-    assert!(shown.iter().any(|line| line == "- return local0;"), "{shown:#?}");
-    assert!(shown.iter().any(|line| line == "+ return local1;"), "{shown:#?}");
+    assert!(
+        shown.iter().any(|line| line == "- return local0;"),
+        "{shown:#?}"
+    );
+    assert!(
+        shown.iter().any(|line| line == "+ return local1;"),
+        "{shown:#?}"
+    );
     assert_eq!(
         shown.iter().filter(|line| !line.starts_with("  ")).count(),
         2,
@@ -2266,7 +2941,11 @@ fn mid_instruction_jump_abc(target: i32) -> Swf {
     code.extend([((target >> 8) & 0xff) as u8, ((target >> 16) & 0xff) as u8]);
     // 4: pushbyte 1 (two bytes); 6: returnvoid. Target 5 is inside the pushbyte.
     code.extend([0x24, 0x01, 0x47]);
-    abc_swf(0, "main", &single_class_abc("Example", 0, &code, 0, 2, vec![], |_| {}))
+    abc_swf(
+        0,
+        "main",
+        &single_class_abc("Example", 0, &code, 0, 2, vec![], |_| {}),
+    )
 }
 
 #[test]
@@ -2285,10 +2964,10 @@ fn degraded_body_falls_back_in_auto_and_stays_as_only_in_as_tier() {
     let auto = diff_swfs(&old, &new, &scripts()).unwrap();
     let units = changed_unit(&auto);
     assert!(
-        units[0]
-            .views
-            .iter()
-            .any(|view| matches!(view.kind, CodeViewKind::NormalizedPcode | CodeViewKind::RawPcode)),
+        units[0].views.iter().any(|view| matches!(
+            view.kind,
+            CodeViewKind::NormalizedPcode | CodeViewKind::RawPcode
+        )),
         "auto must fall back to a p-code view: {units:#?}"
     );
     assert!(
@@ -2298,13 +2977,20 @@ fn degraded_body_falls_back_in_auto_and_stays_as_only_in_as_tier() {
     assert!(auto.summary.fallback_to_pcode >= 1, "{auto:#?}");
 
     // As: no p-code view at all — the degraded method renders the unavailability placeholder.
-    let as_opts = DiffOptions { script_mode: ScriptMode::As, ..scripts() };
+    let as_opts = DiffOptions {
+        script_mode: ScriptMode::As,
+        ..scripts()
+    };
     let as_report = diff_swfs(&old, &new, &as_opts).unwrap();
     let units = changed_unit(&as_report);
     assert_eq!(as_report.summary.fallback_to_pcode, 0, "{as_report:#?}");
     for unit in units {
         for view in &unit.views {
-            assert_eq!(view.kind, CodeViewKind::As, "the As tier never renders p-code: {units:#?}");
+            assert_eq!(
+                view.kind,
+                CodeViewKind::As,
+                "the As tier never renders p-code: {units:#?}"
+            );
             assert!(view.fallback.is_none(), "{units:#?}");
         }
     }
@@ -2313,13 +2999,199 @@ fn degraded_body_falls_back_in_auto_and_stays_as_only_in_as_tier() {
 
     // Pcode: raw p-code verbatim, the report phase flips, and no decompilation warning is
     // needed to get there.
-    let pcode_opts = DiffOptions { script_mode: ScriptMode::Pcode, ..scripts() };
+    let pcode_opts = DiffOptions {
+        script_mode: ScriptMode::Pcode,
+        ..scripts()
+    };
     let pcode_report = diff_swfs(&old, &new, &pcode_opts).unwrap();
-    assert_eq!(pcode_report.mode, lumen::diff::ReportMode::Pcode, "{pcode_report:#?}");
+    assert_eq!(
+        pcode_report.mode,
+        lumen::diff::ReportMode::Pcode,
+        "{pcode_report:#?}"
+    );
     let units = changed_unit(&pcode_report);
     assert!(
-        units[0].views.iter().all(|view| view.kind == CodeViewKind::RawPcode),
+        units[0]
+            .views
+            .iter()
+            .all(|view| view.kind == CodeViewKind::RawPcode),
         "the pcode tier renders only raw p-code: {units:#?}"
     );
-    assert!(pcode_report.summary.fallback_to_pcode == 0, "{pcode_report:#?}");
+    assert!(
+        pcode_report.summary.fallback_to_pcode == 0,
+        "{pcode_report:#?}"
+    );
+}
+
+fn two_renamed_classes_abc(first: (&str, &[u8]), second: (&str, &[u8])) -> Abc {
+    let mut abc = Abc::empty();
+    let script_init = method(&mut abc, &[0x47]);
+    let cinit = method(&mut abc, &[0x47]);
+    let iinit = method(&mut abc, &[0x47]);
+    let package = pool::ns(&mut abc, ns_kind::PACKAGE, "demo");
+    let run_name = pool::qname(&mut abc, package, "run");
+    let mut class_traits = Vec::new();
+    for (index, (name, code)) in [first, second].into_iter().enumerate() {
+        let class_qname = pool::qname(&mut abc, package, name);
+        let run = method(&mut abc, code);
+        abc.instances.push(Instance {
+            name: class_qname,
+            super_name: 0,
+            flags: 0,
+            protected_ns: 0,
+            interfaces: vec![],
+            iinit,
+            traits: vec![],
+        });
+        abc.classes.push(Class {
+            cinit,
+            traits: vec![Trait {
+                name: run_name,
+                attrs: 0,
+                data: TraitData::Method {
+                    disp_id: 0,
+                    method: run,
+                },
+                metadata: vec![],
+            }],
+        });
+        class_traits.push(Trait {
+            name: class_qname,
+            attrs: 0,
+            data: TraitData::Class {
+                slot_id: 0,
+                class: index,
+            },
+            metadata: vec![],
+        });
+    }
+    abc.scripts.push(Script {
+        init: script_init,
+        traits: class_traits,
+    });
+    abc
+}
+
+fn class_body(extras: &[u8]) -> Vec<u8> {
+    let mut code = vec![0x20; 10];
+    code.extend_from_slice(extras);
+    code.push(0x48);
+    code
+}
+
+#[test]
+fn ambiguous_renames_choose_total_similarity_over_greedy() {
+    let a = class_body(&[0x21, 0x26, 0x27, 0x29, 0x2a]);
+    let b = class_body(&[0x21, 0x26, 0x27]);
+    let c = class_body(&[0x21, 0x26, 0x27, 0x29]);
+    let d = class_body(&[0x21, 0x29, 0x2a]);
+    let score = |old_name: &str, old_body: &[u8], new_name: &str, new_body: &[u8]| -> u16 {
+        let old = abc_swf(
+            0,
+            "main",
+            &single_class_abc(old_name, 0, old_body, 0, 2, vec![], |_| {}),
+        );
+        let new = abc_swf(
+            0,
+            "main",
+            &single_class_abc(new_name, 0, new_body, 0, 2, vec![], |_| {}),
+        );
+        let report = diff_swfs(&old, &new, &scripts()).unwrap();
+        let scores: Vec<u16> = report
+            .scripts
+            .iter()
+            .filter_map(|s| match &s.change {
+                ScriptChange::Renamed { similarity_bps, .. } => Some(*similarity_bps),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(scores.len(), 1, "{old_name}->{new_name}: {report:#?}");
+        scores[0]
+    };
+    // Greedy takes the two best disjoint pairs, Alpha->Gamma + Beta->Delta;
+    // swapping to Alpha->Delta + Beta->Gamma loses the best edge but raises the total.
+    let alpha_gamma = score("Alpha", &a, "Gamma", &c);
+    let alpha_delta = score("Alpha", &a, "Delta", &d);
+    let beta_gamma = score("Beta", &b, "Gamma", &c);
+    let beta_delta = score("Beta", &b, "Delta", &d);
+    assert!(
+        alpha_gamma > beta_gamma && beta_gamma > alpha_delta && alpha_delta > beta_delta,
+        "{alpha_gamma} {beta_gamma} {alpha_delta} {beta_delta}"
+    );
+    assert!(
+        beta_delta >= scripts().rename_threshold_bps,
+        "both alternatives must be eligible: {beta_delta}"
+    );
+    assert!(
+        alpha_delta + beta_gamma > alpha_gamma + beta_delta,
+        "the alternative must be a strict total-score improvement: \
+         {alpha_delta}+{beta_gamma} vs {alpha_gamma}+{beta_delta}"
+    );
+
+    let old = abc_swf(
+        0,
+        "main",
+        &two_renamed_classes_abc(("Alpha", &a), ("Beta", &b)),
+    );
+    let new = abc_swf(
+        0,
+        "main",
+        &two_renamed_classes_abc(("Gamma", &c), ("Delta", &d)),
+    );
+    let renamed_pairs = |report: &DiffReport| -> Vec<(String, String, u16)> {
+        report
+            .scripts
+            .iter()
+            .filter_map(|s| match &s.change {
+                ScriptChange::Renamed {
+                    old_key,
+                    new_key,
+                    similarity_bps,
+                    ..
+                } => Some((old_key.clone(), new_key.clone(), *similarity_bps)),
+                _ => None,
+            })
+            .collect()
+    };
+    let forward = diff_swfs(&old, &new, &scripts()).unwrap();
+    assert_eq!(
+        (
+            forward.summary.added,
+            forward.summary.removed,
+            forward.summary.renamed
+        ),
+        (0, 0, 2),
+        "{forward:#?}"
+    );
+    assert_eq!(forward.scripts.len(), 2, "{forward:#?}");
+    let pairs = renamed_pairs(&forward);
+    assert!(
+        pairs.contains(&("demo.Alpha".into(), "demo.Delta".into(), alpha_delta)),
+        "{pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("demo.Beta".into(), "demo.Gamma".into(), beta_gamma)),
+        "{pairs:?}"
+    );
+
+    let reverse = diff_swfs(&new, &old, &scripts()).unwrap();
+    assert_eq!(
+        (
+            reverse.summary.added,
+            reverse.summary.removed,
+            reverse.summary.renamed
+        ),
+        (0, 0, 2),
+        "{reverse:#?}"
+    );
+    assert_eq!(reverse.scripts.len(), 2, "{reverse:#?}");
+    let pairs = renamed_pairs(&reverse);
+    assert!(
+        pairs.contains(&("demo.Delta".into(), "demo.Alpha".into(), alpha_delta)),
+        "{pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("demo.Gamma".into(), "demo.Beta".into(), beta_gamma)),
+        "{pairs:?}"
+    );
 }

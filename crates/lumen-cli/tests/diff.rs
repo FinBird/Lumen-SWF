@@ -72,7 +72,6 @@ fn exits_and_writes_output_as_requested() {
 
     for args in [
         vec!["old.swf", "missing.swf"],
-        vec!["old.swf", "new.swf", "--rename-threshold", "101"],
         vec!["old.swf", "new.swf", "--threads", "0"],
         vec!["old.swf", "new.swf", "--kinds", "unknown"],
         vec!["old.swf", "new.swf", "--out", "missing/out.txt"],
@@ -577,20 +576,24 @@ fn summary_groups_limit_and_help_list_all_kinds() {
     let all_text = String::from_utf8(all.stdout).unwrap();
     assert_eq!(all_text.lines().count(), stat_text.lines().count(), "--summary-limit 0 must not truncate");
 
-    // DiffKind::parse accepts every canonical name (the single source of truth) and keeps
-    // the export aliases working.
+    // DiffKind::parse accepts every canonical name (the single source of truth) and no
+    // alias: the names are the plural export folder names plus the four meta kinds.
     for name in DiffKind::canonical_names() {
         assert!(DiffKind::parse(name).is_some(), "{name} must parse");
     }
-    assert!(DiffKind::parse("binary").is_some());
-    assert!(DiffKind::parse("video").is_some());
-    assert!(DiffKind::parse("morph").is_some());
+    assert!(DiffKind::parse("binary").is_none(), "the export alias was removed");
+    assert!(DiffKind::parse("video").is_none(), "the export alias was removed");
+    assert!(DiffKind::parse("morph").is_none(), "the export alias was removed");
+    assert!(DiffKind::parse("image").is_none(), "the singular spelling was removed");
     assert!(DiffKind::parse("nonsense").is_none());
 
-    // The help text lists every canonical kind and explains both script modes and json-stat.
+    // The help text lists every canonical kind and explains the script modes.
     let help = Command::new(env!("CARGO_BIN_EXE_lumen-swf-cli")).arg("diff").arg("--help").output().unwrap();
     assert_eq!(help.status.code(), Some(0), "{help:?}");
     let help_text = String::from_utf8(help.stdout).unwrap();
+    // clap wraps long help at the terminal width; normalize whitespace so the assertions
+    // check content instead of layout.
+    let help_text = help_text.split_whitespace().collect::<Vec<_>>().join(" ");
     for kind in DiffKind::canonical_names() {
         assert!(help_text.contains(kind), "help must list {kind}: {help_text}");
     }
@@ -599,7 +602,17 @@ fn summary_groups_limit_and_help_list_all_kinds() {
         "help must explain the default semantic mode: {help_text}"
     );
     assert!(help_text.contains("--mode"), "help must list --mode: {help_text}");
-    assert!(help_text.contains("json-stat"), "help must list json-stat: {help_text}");
+    assert!(help_text.contains("DocumentClass"), "help must explain the bindings mapping: {help_text}");
+    // Help names where each knob applies and the flag-conditional exit behavior.
+    assert!(help_text.contains("ignored by stat"), "{help_text}");
+    assert!(help_text.contains("skipped with a warning"), "{help_text}");
+    assert!(
+        help_text.contains("incomplete result also exits 2, after the report is written"),
+        "{help_text}"
+    );
+    // Mode detail lives on --mode, and the kinds default is stated once, after the list.
+    assert!(help_text.contains("Script comparison:"), "{help_text}");
+    assert!(help_text.contains("default all"), "{help_text}");
 
     // An unknown kind still exits 2 with an error naming the value.
     let bad = diff(root, &["old.swf", "new.swf", "--kinds", "nonsense", "--exit-code"]);
@@ -607,39 +620,37 @@ fn summary_groups_limit_and_help_list_all_kinds() {
     let bad_text = String::from_utf8_lossy(&bad.stderr);
     assert!(bad_text.contains("unknown diff kind"), "{bad:?}");
     // The error lists the canonical kinds, generated from the same source as the help.
-    assert!(bad_text.contains("valid kinds are header, swf, bindings, abc, images"), "{bad:?}");
+    assert!(
+        bad_text.contains("valid kinds are header, swf, bindings, abc, binaryData"),
+        "{bad:?}"
+    );
 }
 
 #[test]
-fn color_flag_controls_ansi_escapes_and_auto_keeps_piped_output_plain() {
-    let root = TempDir::new("cli-diff-color");
+fn output_stays_plain_on_pipes_files_and_terminals_alike() {
+    let root = TempDir::new("cli-diff-plain");
     let root = root.path();
     register_movie(&root.join("old.swf"), 1);
     register_movie(&root.join("new.swf"), 2);
 
-    // `always` colorizes the section header, the summary line, and the diff lines.
-    let always = diff(root, &["old.swf", "new.swf", "--mode", "pcode", "--color", "always"]);
-    assert_eq!(always.status.code(), Some(0), "{always:?}");
-    let text = String::from_utf8(always.stdout).unwrap();
-    assert!(text.contains("\u{1b}[1m# Summary:"), "{text:?}");
-    assert!(text.contains("\u{1b}[1;36m[scripts]\u{1b}[0m"), "{text:?}");
-    assert!(text.contains("\u{1b}[32m+"), "{text:?}");
-
-    // `never` emits none, and neither does `auto` on a pipe or when writing to `--out`.
-    let never = diff(root, &["old.swf", "new.swf", "--mode", "pcode", "--color", "never"]);
-    assert_eq!(never.status.code(), Some(0), "{never:?}");
-    let never_text = String::from_utf8(never.stdout).unwrap();
-    assert!(!never_text.contains('\u{1b}'), "{never_text:?}");
+    // The renderer never emits ANSI escapes: a piped stdout and a `--out` file carry the
+    // exact same bytes, and the removed `--color` flag is a usage error.
     let piped = diff(root, &["old.swf", "new.swf", "--mode", "pcode"]);
-    assert!(!String::from_utf8(piped.stdout).unwrap().contains('\u{1b}'), "a pipe is not a terminal");
+    assert_eq!(piped.status.code(), Some(0), "{piped:?}");
+    let piped_text = String::from_utf8(piped.stdout.clone()).unwrap();
+    assert!(!piped_text.contains('\u{1b}'), "a pipe is not a terminal: {piped_text:?}");
     let redirected = diff(root, &["old.swf", "new.swf", "--mode", "pcode", "--out", "report.txt"]);
     assert_eq!(redirected.status.code(), Some(0), "{redirected:?}");
     let written = std::fs::read_to_string(root.join("report.txt")).unwrap();
     assert!(!written.contains('\u{1b}'), "{written:?}");
+    assert_eq!(written, piped_text, "a file gets the same bytes as a pipe");
 
-    // Unknown values are rejected by the parser rather than silently ignored.
-    let bad = diff(root, &["old.swf", "new.swf", "--color", "sometimes"]);
-    assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+    let bad = diff(root, &["old.swf", "new.swf", "--color", "always"]);
+    assert_eq!(
+        bad.status.code(),
+        Some(2),
+        "the --color flag was removed: {bad:?}"
+    );
 }
 
 #[test]
@@ -846,7 +857,7 @@ fn image_movie(path: &Path, pixels: &[[u8; 4]], width: u16, height: u16) {
 }
 
 #[test]
-fn export_visuals_writes_a_png_triple_per_changed_image() {
+fn export_visuals_writes_a_png_pair_per_changed_image() {
     let root = TempDir::new("cli-diff-visuals");
     let root = root.path();
     image_movie(&root.join("old.swf"), &[[10, 20, 30, 255]], 1, 1);
@@ -860,7 +871,7 @@ fn export_visuals_writes_a_png_triple_per_changed_image() {
     let text = String::from_utf8(output.stdout.clone()).unwrap();
     assert!(text.contains("image: 1x1 (1/1 pixels changed, 100.00%)"), "{text}");
 
-    for suffix in ["old", "new", "diff"] {
+    for suffix in ["old", "new"] {
         let path = root.join(format!("visuals/images_2.{suffix}.png"));
         let png = std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "{suffix}: not a PNG");
@@ -893,7 +904,7 @@ fn export_visuals_writes_a_png_triple_per_changed_image() {
 }
 
 /// Two changed images whose keys collapse to one sanitized stem (`images:2` and an exported
-/// `images_2`) must not silently overwrite each other's PNG triples. The export disambiguates
+/// `images_2`) must not silently overwrite each other's PNG pairs. The export disambiguates
 /// deterministically, and the same report produces the same file set twice.
 #[test]
 fn export_visuals_disambiguates_colliding_stems() {
@@ -944,14 +955,14 @@ fn export_visuals_disambiguates_colliding_stems() {
     let text = String::from_utf8(output.stdout.clone()).unwrap();
     assert!(text.contains("~ images "), "{text}");
 
-    // Every exported triple must be a real PNG, and there must be six of them: two keys x
-    // three suffixes. A silent overwrite leaves only three.
+    // Every exported PNG must be a real PNG, and there must be four of them: two keys x
+    // two suffixes. A silent overwrite leaves only two.
     let mut files: Vec<_> = std::fs::read_dir(root.join("visuals"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     files.sort();
-    assert_eq!(files.len(), 6, "each changed image keeps its own triple: {files:?}");
+    assert_eq!(files.len(), 4, "each changed image keeps its own pair: {files:?}");
     for file in &files {
         let png = std::fs::read(root.join("visuals").join(file)).unwrap();
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "{file}: not a PNG");
@@ -986,6 +997,7 @@ fn json_format_is_a_versioned_envelope_and_mirrors() {
     let forward = diff(root, &["old.swf", "new.swf", "--format", "json", "--exit-code"]);
     assert_eq!(forward.status.code(), Some(1), "{forward:?}");
     let text = String::from_utf8(forward.stdout.clone()).unwrap();
+    let forward_bytes = forward.stdout.clone();
     let forward: serde_json::Value =
         serde_json::from_str(&text).unwrap_or_else(|error| panic!("{error}: {text}"));
     assert_eq!(forward["schema_version"], 2, "{forward}");
@@ -1023,23 +1035,16 @@ fn json_format_is_a_versioned_envelope_and_mirrors() {
         "{reverse}"
     );
 
-    // json-stat keeps the envelope, counts, and verdicts but drops every rendered hunk.
-    let lean = diff(root, &["old.swf", "new.swf", "--format", "json-stat", "--exit-code"]);
-    assert_eq!(lean.status.code(), Some(1), "{lean:?}");
-    let lean: serde_json::Value =
-        serde_json::from_str(&String::from_utf8(lean.stdout).unwrap()).unwrap();
-    assert_eq!(lean["schema_version"], 2, "{lean}");
-    assert_eq!(lean["mode"], "semantic", "{lean}");
-    assert_eq!(lean["include_hunks"], false, "{lean}");
-    assert_eq!(lean["summary"], forward["summary"], "the counts mirror");
-    assert_eq!(
-        lean["scripts"].as_array().unwrap().len(),
-        forward["scripts"].as_array().unwrap().len(),
-        "{lean}"
+    // Rendering the same inputs twice yields byte-identical envelopes.
+    let repeat = diff(
+        root,
+        &["old.swf", "new.swf", "--format", "json", "--exit-code"],
     );
-    let serialized = lean.to_string();
-    assert!(!serialized.contains("\"hunks\""), "{serialized}");
-    assert!(!serialized.contains("\"views\""), "{serialized}");
+    assert_eq!(repeat.status.code(), Some(1), "{repeat:?}");
+    assert_eq!(
+        repeat.stdout, forward_bytes,
+        "the JSON output is deterministic"
+    );
 }
 
 #[test]

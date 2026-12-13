@@ -1,4 +1,4 @@
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
@@ -37,13 +37,11 @@ With a Flex SDK (FLEX_HOME, or +flexlib=<sdk>/frameworks) the SDK's flex-config.
   lumen-swf-cli diff old.swf new.swf
   lumen-swf-cli diff old.swf new.swf --kinds scripts --mode pcode
   lumen-swf-cli diff old.swf new.swf --format stat --summary-limit 10
-  lumen-swf-cli diff old.swf new.swf --format json-stat --out report.json
+  lumen-swf-cli diff old.swf new.swf --format json --out report.json
 
-Scripts compare in one of three modes (--mode). auto (the default) decompiles changed scripts
-to ActionScript when both bodies are healthy and falls back to normalized p-code otherwise;
-as renders ActionScript only and never falls back; pcode compares raw p-code verbatim and
-skips decompilation. --format json is complete; json-stat drops line hunks and keeps counts,
-verdicts, and the semantic summary.")]
+--format json is complete; stat prints summary counts and the capped semantic overview, with
+no line hunks. bindings covers the SWF's document-class and symbol/export bindings
+(DocumentClass, SymbolClass, ExportAssets tags).")]
     Diff(DiffArgs),
     /// Print the header and any parse warnings
     #[command(after_help = "Examples:
@@ -682,10 +680,10 @@ fn open_output(out: &PathBuf, inputs: &[&Input]) -> Result<io::BufWriter<std::fs
     Ok(io::BufWriter::new(file))
 }
 
-/// Writes `<key>.old.png`, `<key>.new.png`, and `<key>.diff.png` for every changed image.
-/// The PNGs are produced in memory by the diff library; this is the only place that writes
-/// them. A missing directory or unwritable file fails the run: the caller asked for files,
-/// so silently skipping them would hide the failure.
+/// Writes `<key>.old.png` and `<key>.new.png` for every changed image. The PNGs are produced
+/// in memory by the diff library; this is the only place that writes them. A missing
+/// directory or unwritable file fails the run: the caller asked for files, so silently
+/// skipping them would hide the failure.
 fn export_visuals(dir: &PathBuf, old: &Swf, new: &Swf, report: &lumen::diff::DiffReport) -> Result<()> {
     let visuals = lumen::diff::render_visual_diffs(old, new, report);
     if visuals.is_empty() {
@@ -693,17 +691,13 @@ fn export_visuals(dir: &PathBuf, old: &Swf, new: &Swf, report: &lumen::diff::Dif
     }
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     // Two keys can sanitize to one stem (`images:1` and `images_1` both become `images_1`).
-    // Assign every changed image a distinct stem before writing, so one asset's PNG triple can
+    // Assign every changed image a distinct stem before writing, so one asset's PNG pair can
     // never silently overwrite another's. The order is the report's own deterministic order,
     // so the suffix a colliding key receives is stable across runs.
     let mut used = std::collections::BTreeSet::new();
     for visual in visuals {
         let stem = unique_visual_stem(&visual.key, &mut used);
-        for (suffix, png) in [
-            ("old", &visual.old_png),
-            ("new", &visual.new_png),
-            ("diff", &visual.diff_png),
-        ] {
+        for (suffix, png) in [("old", &visual.old_png), ("new", &visual.new_png)] {
             let path = dir.join(format!("{stem}.{suffix}.png"));
             std::fs::write(&path, png).with_context(|| format!("writing {}", path.display()))?;
         }
@@ -711,7 +705,7 @@ fn export_visuals(dir: &PathBuf, old: &Swf, new: &Swf, report: &lumen::diff::Dif
     Ok(())
 }
 
-/// The stem one asset uses for its PNG triples: the sanitized key, or — when an earlier asset
+/// The stem one asset uses for its PNG pair: the sanitized key, or — when an earlier asset
 /// already claimed it — the same sanitized key with the smallest free `_<n>` tail. Control
 /// characters are dropped rather than folded into a name, and the stem keeps at least one
 /// real character so it never becomes `.` / `..` or an empty name.
@@ -889,29 +883,28 @@ fn parse_batch_manifest(manifest: &Path) -> Result<Vec<lumen::export::batch::Bat
 struct DiffArgs {
     old: PathBuf,
     new: PathBuf,
-    /// Comma-separated categories to compare (see the list below; default: all)
+    /// Comma-separated categories to compare (names are listed below)
     #[arg(long, value_delimiter = ',')]
     kinds: Vec<String>,
     /// Script FQN or asset key prefix, or a glob containing * or ?
     #[arg(long)]
     filter: Option<String>,
-    /// Minimum rename similarity in percent (0 disables rename pairing)
-    #[arg(long, default_value_t = 75.0)]
-    rename_threshold: f64,
-    /// Script comparison mode: auto (semantic, with p-code fallback), as (semantic,
-    /// ActionScript only), or pcode (raw p-code verbatim, skips decompilation)
+    /// Script comparison: auto (default) decompiles to ActionScript when both bodies are
+    /// healthy and falls back to normalized p-code otherwise; as renders ActionScript only
+    /// and never falls back; pcode compares raw p-code verbatim and skips decompilation
     #[arg(long, value_enum, default_value_t = ScriptModeChoice::Auto)]
     mode: ScriptModeChoice,
-    /// Context lines around each changed hunk
+    /// Context lines around each changed hunk (unified and json; ignored by stat)
     #[arg(short = 'U', long, default_value_t = 3)]
     context: usize,
     /// Representative entries per semantic summary group (0 shows all)
     #[arg(long, default_value_t = lumen::diff::DEFAULT_SUMMARY_LIMIT)]
     summary_limit: usize,
-    /// Output format: unified diff, stat summary, full JSON, or summary-only JSON (json-stat)
+    /// Output format: unified diff, stat summary, or full JSON
     #[arg(long, value_enum, default_value = "unified")]
     format: DiffFormat,
-    /// Export `<key>.old.png`, `<key>.new.png`, and `<key>.diff.png` for changed images (requires images)
+    /// Export `<key>.old.png` and `<key>.new.png` for changed images (only when --kinds
+    /// includes images; otherwise skipped with a warning)
     #[arg(long, value_name = "DIR")]
     export_visuals: Option<PathBuf>,
     /// Write to this file instead of stdout
@@ -920,21 +913,10 @@ struct DiffArgs {
     /// Number of large-stack worker threads (default: the machine's core count, capped at 8)
     #[arg(long)]
     threads: Option<usize>,
-    /// Colorize the unified output: auto (only when writing to a terminal), always, or never
-    #[arg(long, value_enum, default_value_t = ColorChoice::Auto)]
-    color: ColorChoice,
-    /// Return 0 for identical, 1 for differences, or 2 on error
+    /// Exit 0 for identical, 1 for differences, or 2 on error; with this flag an
+    /// incomplete result also exits 2, after the report is written
     #[arg(long)]
     exit_code: bool,
-}
-
-/// When the unified output is colorized. `auto` keeps escapes out of pipes, files, and the
-/// output of any tool reading this command, which is why it is the default.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-enum ColorChoice {
-    Auto,
-    Always,
-    Never,
 }
 
 /// The script comparison tier, one-to-one with [`lumen::diff::ScriptMode`].
@@ -955,28 +937,14 @@ impl ScriptModeChoice {
     }
 }
 
-impl std::fmt::Display for ColorChoice {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Auto => "auto",
-            Self::Always => "always",
-            Self::Never => "never",
-        })
-    }
-}
-
 #[derive(Clone, Copy, ValueEnum)]
 enum DiffFormat {
     Unified,
     Stat,
     Json,
-    JsonStat,
 }
 
 fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
-    if !(0.0..=100.0).contains(&args.rename_threshold) {
-        return Err(anyhow!("rename threshold must be between 0 and 100 percent"));
-    }
     if args.threads == Some(0) {
         return Err(anyhow!("threads must be greater than zero"));
     }
@@ -1000,12 +968,11 @@ fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
         // One three-tier mode: auto/as are semantic with AST gating, pcode is raw verbatim.
         script_mode: args.mode.into_mode(),
         deobfuscate,
-        show_non_semantic: false,
-        rename_threshold_bps: (args.rename_threshold * 100.0).round() as u16,
         filter: args.filter,
         context_lines: args.context,
-        // `stat` and `json-stat` report verdicts and counts only: no line text is rendered.
+        // `stat` omits line hunks; it still prints summary counts and the capped overview.
         include_hunks: matches!(args.format, DiffFormat::Unified | DiffFormat::Json),
+        ..DiffOptions::default()
     };
     let images_enabled = opts.kinds.is_empty()
         || opts.kinds.contains(&DiffKind::Export(lumen::export::Kind::Images));
@@ -1055,25 +1022,19 @@ fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
             None
         }
     };
-    // `auto` only colorizes a terminal: a redirected `--out` file and a piped stdout both stay
-    // plain, so the bytes a script or a diff tool reads never carry escapes. The labels are the
-    // real input paths, which is what makes the closing hint copy-pasteable.
-    let color = match args.color {
-        ColorChoice::Always => true,
-        ColorChoice::Never => false,
-        ColorChoice::Auto => args.out.is_none() && std::io::stdout().is_terminal(),
-    };
+    // The output is always plain text — no ANSI escapes on any path — so a pipe, a file, or
+    // a diff tool reading this command gets exactly the same bytes. The labels are the real
+    // input paths, which is what makes the closing hint copy-pasteable.
     let render = diff::RenderOptions {
         summary_limit: args.summary_limit,
-        color,
         old_label: Some(args.old.display().to_string()),
         new_label: Some(args.new.display().to_string()),
     };
     let write_report = |out: &mut dyn Write| {
         match args.format {
-            DiffFormat::Unified => diff::write_unified_with_options(&report, out, &render)?,
-            DiffFormat::Stat => diff::write_stat_with_limit(&report, out, args.summary_limit)?,
-            DiffFormat::Json | DiffFormat::JsonStat => diff::write_json_with_limit(&report, out, args.summary_limit)?,
+            DiffFormat::Unified => diff::write_unified(&report, out, &render)?,
+            DiffFormat::Stat => diff::write_stat(&report, out, &render)?,
+            DiffFormat::Json => diff::write_json(&report, out, &render)?,
         }
         out.flush()
     };
@@ -1087,10 +1048,11 @@ fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
         export_visuals(dir, &models.0, &models.1, &report)?;
     }
     // An incomplete verdict is an error for a caller that asked for a machine-readable one:
-    // the raw-byte comparison of an unindexable ABC cannot prove "identical".
+    // the raw-byte comparison of an unindexable ABC or untraversable sprite cannot prove
+    // "identical".
     if !report.is_complete() && args.exit_code {
         eprintln!(
-            "error: {} script comparison(s) incomplete (unparsable or unindexable ABC); the diff verdict is not exhaustive",
+            "error: {} incomplete comparison(s); the diff verdict is not exhaustive",
             report.incomplete.len()
         );
         std::process::exit(2);

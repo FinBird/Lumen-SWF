@@ -5,64 +5,12 @@
 //! affect the result. A registration that cannot be vouched for degrades the whole pack
 //! instead of asserting a shift that may not exist.
 
-use std::collections::BTreeMap;
-
-
 use crate::abc::opcodes::Disassembly;
 use crate::abc::{self, Abc, Trait};
+use crate::diff::frame_events::FrameRegistration;
 use crate::diff::pcode_norm::{decode_body, encode_body, AbcFastPools, CanonEncoder, MethodIds};
 
 use super::as3_format::trait_name;
-
-/// One pack's frame-event registrations keyed by class prefix (`FrameEvents::Registered`'s
-/// payload), named so the pairing function in `diff::mod` can use it in its signature.
-pub(in crate::diff) type Registrations = BTreeMap<String, FrameClassEvents>;
-
-/// One `addFrameScript(frame, method)` registration found in an instance initializer's
-/// bytecode: the one-based frame the handler is attached to, the local (namespace-free)
-/// name of the method trait that handles it, and the two identities the pairing can use.
-/// `body_hash` is a fingerprint of the handler body's normalized p-code, which stays equal
-/// across a rebuild that renames both the generated `frame<N>` handler and the class.
-/// `event_label` is the single non-empty string constant the body names, when it names
-/// exactly one (typically the event a generated handler dispatches).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(in crate::diff) struct FrameRegistration {
-    pub frame: i32,
-    pub method: String,
-    pub body_hash: Option<[u8; 32]>,
-    pub event_label: Option<String>,
-}
-
-/// Frame-event registrations of one class inside a pack, keyed by that class's structure
-/// prefix (`""` for the pack's primary class). The prefix is the alignment key: it survives
-/// a rebuild that renames the class and its generated handlers, where the fully qualified
-/// `name` (used for display) does not.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::diff) struct FrameClassEvents {
-    /// Fully qualified display name of the class (`D_fla.attack_40`, `Hero`).
-    pub name: String,
-    pub registrations: Vec<FrameRegistration>,
-}
-
-/// Frame-event registrations of a pack.
-/// `None` degrades the whole pack: some registration could not be read with certainty
-/// (odd argument count, one frame index pointing at two different handlers, an unresolved
-/// call target), so the pack makes no shift assertions at all.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::diff) enum FrameEvents {
-    Registered(BTreeMap<String, FrameClassEvents>),
-    None,
-}
-
-impl FrameEvents {
-    /// The registration map of a readable pack, or `None` for a degraded one.
-    pub(in crate::diff) fn registrations(&self) -> Option<&Registrations> {
-        match self {
-            Self::Registered(map) => Some(map),
-            Self::None => None,
-        }
-    }
-}
 
 /// One decoded `addFrameScript` argument: a literal (zero-based) frame index or the
 /// multiname index of the handler method reference.
@@ -74,7 +22,11 @@ pub(super) enum FrameOperand {
 /// The local (namespace-free) name of a multiname that can name a method trait.
 pub(super) fn multiname_short_name(abc: &Abc, index: usize) -> Option<String> {
     match abc.constants.multinames.get(index) {
-        Some(abc::Multiname::QName { name, .. } | abc::Multiname::RtqName { name, .. } | abc::Multiname::Multiname { name, .. }) => {
+        Some(
+            abc::Multiname::QName { name, .. }
+            | abc::Multiname::RtqName { name, .. }
+            | abc::Multiname::Multiname { name, .. },
+        ) => {
             let text = abc.str(*name);
             (!text.is_empty()).then(|| text.to_owned())
         }
@@ -90,7 +42,12 @@ pub(super) fn multiname_short_name(abc: &Abc, index: usize) -> Option<String> {
 /// and for a handler reference (`getlocal0` + `getproperty` for `this.handler`, a lexical
 /// reference + `getproperty` for `Class.handler`, and a bare `getlex`/`findpropstrict`
 /// naming the handler directly). Returns `None` when any argument is not one of those.
-pub(super) fn frame_call_arguments(abc: &Abc, disasm: &Disassembly, call: usize, argc: usize) -> Option<Vec<FrameOperand>> {
+pub(super) fn frame_call_arguments(
+    abc: &Abc,
+    disasm: &Disassembly,
+    call: usize,
+    argc: usize,
+) -> Option<Vec<FrameOperand>> {
     const PUSHBYTE: u8 = 0x24;
     const PUSHSHORT: u8 = 0x25;
     const PUSHINT: u8 = 0x2d;
@@ -108,13 +65,23 @@ pub(super) fn frame_call_arguments(abc: &Abc, disasm: &Disassembly, call: usize,
         let ins = disasm.items.get(cursor)?.as_instruction()?;
         let operand = match ins.code {
             PUSHBYTE | PUSHSHORT => FrameOperand::Int(*ins.operands.first()?),
-            PUSHINT => FrameOperand::Int(i64::from(*abc.constants.ints.get(usize::try_from(*ins.operands.first()?).ok()?)?)),
-            PUSHUINT => FrameOperand::Int(i64::from(*abc.constants.uints.get(usize::try_from(*ins.operands.first()?).ok()?)?)),
+            PUSHINT => FrameOperand::Int(i64::from(
+                *abc.constants
+                    .ints
+                    .get(usize::try_from(*ins.operands.first()?).ok()?)?,
+            )),
+            PUSHUINT => FrameOperand::Int(i64::from(
+                *abc.constants
+                    .uints
+                    .get(usize::try_from(*ins.operands.first()?).ok()?)?,
+            )),
             GETPROPERTY => {
                 let handler = usize::try_from(*ins.operands.first()?).ok()?;
                 cursor = cursor.checked_sub(1)?;
                 match disasm.items.get(cursor)?.as_instruction()?.code {
-                    GETLOCAL0 | GETLEX | FINDPROPSTRICT | FINDPROPERTY => FrameOperand::Handler(handler),
+                    GETLOCAL0 | GETLEX | FINDPROPSTRICT | FINDPROPERTY => {
+                        FrameOperand::Handler(handler)
+                    }
                     _ => return None,
                 }
             }
@@ -142,7 +109,11 @@ pub(super) fn event_label(abc: &Abc, disasm: &Disassembly) -> Option<String> {
         if ins.code != PUSHSTRING {
             continue;
         }
-        let Some(index) = ins.operands.first().and_then(|value| usize::try_from(*value).ok()) else {
+        let Some(index) = ins
+            .operands
+            .first()
+            .and_then(|value| usize::try_from(*value).ok())
+        else {
             continue;
         };
         let Some(text) = abc.constants.string(index) else {
@@ -178,8 +149,19 @@ pub(super) fn handler_identity(
     let disasm = decode_body(abc, body);
     let mut bytes = Vec::new();
     let mut out = CanonEncoder::new(&mut bytes, 2);
-    encode_body(&mut out, abc, pools, body, &disasm, false, &mut MethodIds::new(index));
-    (Some(crate::digest::content(&bytes)), event_label(abc, &disasm))
+    encode_body(
+        &mut out,
+        abc,
+        pools,
+        body,
+        &disasm,
+        false,
+        &mut MethodIds::new(index),
+    );
+    (
+        Some(crate::digest::content(&bytes)),
+        event_label(abc, &disasm),
+    )
 }
 
 /// The `addFrameScript(frame, handler)` registrations in one instance initializer, read
@@ -269,20 +251,52 @@ mod frame_scan_tests {
         let mut abc = Abc::empty();
         let iinit = {
             let m = abc.methods.len();
-            abc.methods.push(crate::abc::MethodInfo { param_types: vec![], return_type: 0, name: 0, flags: 0, optional: vec![], param_names: vec![] });
+            abc.methods.push(crate::abc::MethodInfo {
+                param_types: vec![],
+                return_type: 0,
+                name: 0,
+                flags: 0,
+                optional: vec![],
+                param_names: vec![],
+            });
             abc.body_of.push(Some(abc.bodies.len()));
-            abc.bodies.push(crate::abc::MethodBody { method: m, max_stack: 4, max_regs: 4, init_scope_depth: 0, max_scope_depth: 2, code: vec![0x47], exceptions: vec![], traits: vec![] });
+            abc.bodies.push(crate::abc::MethodBody {
+                method: m,
+                max_stack: 4,
+                max_regs: 4,
+                init_scope_depth: 0,
+                max_scope_depth: 2,
+                code: vec![0x47],
+                exceptions: vec![],
+                traits: vec![],
+            });
             m
         };
         let pkg = pool::ns(&mut abc, ns_kind::PACKAGE, "demo");
         let call_mn = pool::qname(&mut abc, pkg, "addFrameScript");
         let handler_mn = pool::qname(&mut abc, pkg, "onEnter");
-        abc.bodies[iinit].code = vec![0x5d, call_mn as u8, 0x24, 2, 0x60, handler_mn as u8, 0x4f, call_mn as u8, 0x02, 0x47];
+        abc.bodies[iinit].code = vec![
+            0x5d,
+            call_mn as u8,
+            0x24,
+            2,
+            0x60,
+            handler_mn as u8,
+            0x4f,
+            call_mn as u8,
+            0x02,
+            0x47,
+        ];
         let pools = AbcFastPools::new(&abc);
         let frame = 2;
-        let pairs = scan_frame_registrations(&abc, &pools, iinit, &[]).expect("readable registration");
+        let pairs =
+            scan_frame_registrations(&abc, &pools, iinit, &[]).expect("readable registration");
         assert_eq!(pairs.len(), 1, "{pairs:?}");
-        assert_eq!(pairs[0].frame, frame + 1, "addFrameScript is zero-based: {pairs:?}");
+        assert_eq!(
+            pairs[0].frame,
+            frame + 1,
+            "addFrameScript is zero-based: {pairs:?}"
+        );
         assert_eq!(pairs[0].method, "onEnter", "{pairs:?}");
     }
 
@@ -291,9 +305,25 @@ mod frame_scan_tests {
         let mut abc = Abc::empty();
         let iinit = {
             let m = abc.methods.len();
-            abc.methods.push(crate::abc::MethodInfo { param_types: vec![], return_type: 0, name: 0, flags: 0, optional: vec![], param_names: vec![] });
+            abc.methods.push(crate::abc::MethodInfo {
+                param_types: vec![],
+                return_type: 0,
+                name: 0,
+                flags: 0,
+                optional: vec![],
+                param_names: vec![],
+            });
             abc.body_of.push(Some(abc.bodies.len()));
-            abc.bodies.push(crate::abc::MethodBody { method: m, max_stack: 4, max_regs: 4, init_scope_depth: 0, max_scope_depth: 2, code: vec![0x47], exceptions: vec![], traits: vec![] });
+            abc.bodies.push(crate::abc::MethodBody {
+                method: m,
+                max_stack: 4,
+                max_regs: 4,
+                init_scope_depth: 0,
+                max_scope_depth: 2,
+                code: vec![0x47],
+                exceptions: vec![],
+                traits: vec![],
+            });
             m
         };
         let pkg = pool::ns(&mut abc, ns_kind::PACKAGE, "demo");
@@ -303,10 +333,24 @@ mod frame_scan_tests {
         // getlocal0; callpropvoid stop 0; findpropstrict addFrameScript;
         // pushbyte 4; getlex onEnter; callpropvoid addFrameScript 2; returnvoid
         abc.bodies[iinit].code = vec![
-            0xd0, 0x4f, stop_mn as u8, 0x00, 0x5d, call_mn as u8, 0x24, 4, 0x60, handler_mn as u8, 0x4f, call_mn as u8, 0x02, 0x47,
+            0xd0,
+            0x4f,
+            stop_mn as u8,
+            0x00,
+            0x5d,
+            call_mn as u8,
+            0x24,
+            4,
+            0x60,
+            handler_mn as u8,
+            0x4f,
+            call_mn as u8,
+            0x02,
+            0x47,
         ];
         let pools = AbcFastPools::new(&abc);
-        let pairs = scan_frame_registrations(&abc, &pools, iinit, &[]).expect("unrelated calls are not registrations");
+        let pairs = scan_frame_registrations(&abc, &pools, iinit, &[])
+            .expect("unrelated calls are not registrations");
         assert_eq!(pairs.len(), 1, "{pairs:?}");
         assert_eq!(pairs[0].frame, 5, "{pairs:?}");
     }

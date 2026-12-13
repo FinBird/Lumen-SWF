@@ -2,7 +2,6 @@ use std::collections::BTreeSet;
 
 use rustc_hash::FxHashMap;
 
-use super::script::normalize::LocalMasker;
 use super::{DiffLine, TextHunk};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,6 +9,51 @@ enum Edit {
     Equal,
     Delete,
     Insert,
+}
+
+/// One side's secondary-alignment mask: rewrites a line into a comparison key with generated
+/// names erased, so the realignment pass can anchor on the unchanged skeleton instead of the
+/// generated numbering. Stateful: one instance carries per-view state across its lines (an
+/// open block comment, say), and a diff builds one instance per side so that state never
+/// crosses sides.
+pub(in crate::diff) trait LocalRegisterMask {
+    /// The masked comparison key plus the masked numbers in appearance order, or `None` when
+    /// the line carries no generated token and needs no generated-name-specific alignment.
+    fn mask_line(&mut self, line: &str) -> Option<(String, Vec<u32>)>;
+}
+
+/// Builds one [`LocalRegisterMask`] per side; called twice per realignment pass.
+pub(in crate::diff) type MaskFactory = fn() -> Box<dyn LocalRegisterMask>;
+
+/// When the generated-name realignment pass may run. `align_always` mirrors the keyed
+/// callers that already fold their lines and want the realignment on every change; without
+/// it, only a wide footprint (see `REALIGN_RATIO_*`) — a rewrite of the middle rather than an
+/// incremental patch — earns the second pass. The strategy stays generic: it never names what
+/// the masks erase, so AS3 lexing lives only in the factory.
+#[derive(Clone, Copy)]
+pub(in crate::diff) struct MaskStrategy {
+    /// Run the realignment on every differing middle, not only on wide footprints.
+    pub align_always: bool,
+    /// Builds the per-side masks the realignment pass reads.
+    pub factory: MaskFactory,
+}
+
+impl MaskStrategy {
+    /// Realignment on every change, as the keyed semantic views want.
+    pub(in crate::diff) fn always(factory: MaskFactory) -> Self {
+        Self {
+            align_always: true,
+            factory,
+        }
+    }
+
+    /// Realignment only when the plain alignment rewrote the middle.
+    pub(in crate::diff) fn on_wide_changes(factory: MaskFactory) -> Self {
+        Self {
+            align_always: false,
+            factory,
+        }
+    }
 }
 
 // A change footprint this wide (a fraction of the longer side) is a rewrite, not an incremental
@@ -36,7 +80,8 @@ fn intern_lines(old: &[String], new: &[String]) -> (Vec<u32>, Vec<u32>) {
 }
 
 fn intern_strs<'s>(old: &[&'s str], new: &[&'s str]) -> (Vec<u32>, Vec<u32>) {
-    let mut ids: FxHashMap<&'s str, u32> = FxHashMap::with_capacity_and_hasher(old.len() + new.len(), Default::default());
+    let mut ids: FxHashMap<&'s str, u32> =
+        FxHashMap::with_capacity_and_hasher(old.len() + new.len(), Default::default());
     let mut next_id = 0u32;
     let old_ids = intern_refs(old, &mut ids, &mut next_id);
     let new_ids = intern_refs(new, &mut ids, &mut next_id);
@@ -97,11 +142,7 @@ fn divide(old: &[u32], new: &[u32], edits: &mut Vec<Edit>) {
 /// trivial script or splits at the middle snake. The split point is the snake's end, so the
 /// halves' common-prefix trim re-discovers the snake itself.
 fn divide_with_budget(old: &[u32], new: &[u32], edits: &mut Vec<Edit>, budget: usize) {
-    let prefix = old
-        .iter()
-        .zip(new)
-        .take_while(|(a, b)| a == b)
-        .count();
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
     for _ in 0..prefix {
         edits.push(Edit::Equal);
     }
@@ -112,10 +153,7 @@ fn divide_with_budget(old: &[u32], new: &[u32], edits: &mut Vec<Edit>, budget: u
         .zip(new.iter().rev())
         .take_while(|(a, b)| a == b)
         .count();
-    let (old, new) = (
-        &old[..old.len() - suffix],
-        &new[..new.len() - suffix],
-    );
+    let (old, new) = (&old[..old.len() - suffix], &new[..new.len() - suffix]);
     if old.is_empty() {
         edits.extend(std::iter::repeat_n(Edit::Insert, new.len()));
         edits.extend(std::iter::repeat_n(Edit::Equal, suffix));
@@ -346,8 +384,36 @@ fn snake_step_budget(total_len: usize) -> usize {
     MIN_SNAKE_STEPS.max(scaled)
 }
 
-pub(super) fn diff_lines(old: &[String], new: &[String], context_lines: usize, header_note: Option<String>) -> Vec<TextHunk> {
-    diff_lines_by_key(old, new, old, new, context_lines, header_note, false)
+/// Plain-text line diff: no mask strategy is consulted, so generic text assets never get the
+/// script-register realignment. Script and p-code callers use [`diff_lines_realigning`].
+pub(super) fn diff_lines(
+    old: &[String],
+    new: &[String],
+    context_lines: usize,
+    header_note: Option<String>,
+) -> Vec<TextHunk> {
+    diff_lines_by_key(old, new, old, new, context_lines, header_note, None)
+}
+
+/// Like [`diff_lines`], but opts into the generated-name realignment with the caller's mask
+/// strategy. Only callers whose lines are generated script/p-code use this; plain text assets
+/// stay on [`diff_lines`] and are never script-masked.
+pub(super) fn diff_lines_realigning(
+    old: &[String],
+    new: &[String],
+    context_lines: usize,
+    header_note: Option<String>,
+    strategy: MaskStrategy,
+) -> Vec<TextHunk> {
+    diff_lines_by_key(
+        old,
+        new,
+        old,
+        new,
+        context_lines,
+        header_note,
+        Some(strategy),
+    )
 }
 
 /// Like [`diff_lines`], but pairs lines on separate comparison keys. The emitted text always
@@ -356,12 +422,12 @@ pub(super) fn diff_lines(old: &[String], new: &[String], context_lines: usize, h
 /// as context instead of a `- / +` pair. Callers must pass exactly one key per line; equal
 /// context renders the new side's spelling.
 ///
-/// `align_locals` asks for the generated-register realignment on every change, not only when
-/// the plain alignment is a rewrite or hits the distance cap. The semantic `.as` view passes
-/// `true` so a function whose registers all shifted by one keeps its unchanged lines anchored.
-/// A line pair that differs only in `local<N>` numbers is still emitted as `Delete` + `Insert`
-/// unless `MIN_SHIFT_PAIRS` pairs over `MIN_SHIFT_REGISTERS` registers prove one consistent
-/// global offset.
+/// `strategy` opts into the generated-name realignment — on every change when
+/// `align_always` is set (the semantic keyed views ask for it, so a function whose registers
+/// all shifted by one keeps its unchanged lines anchored), otherwise only on wide footprints.
+/// A line pair that differs only in the masked numbers is still emitted as `Delete` +
+/// `Insert` unless `MIN_SHIFT_PAIRS` pairs over `MIN_SHIFT_REGISTERS` distinct numbers prove
+/// one consistent global offset.
 pub(super) fn diff_lines_by_key(
     old: &[String],
     new: &[String],
@@ -369,7 +435,7 @@ pub(super) fn diff_lines_by_key(
     new_keys: &[String],
     context_lines: usize,
     header_note: Option<String>,
-    align_locals: bool,
+    strategy: Option<MaskStrategy>,
 ) -> Vec<TextHunk> {
     assert_eq!(old.len(), old_keys.len(), "one old key per old line");
     assert_eq!(new.len(), new_keys.len(), "one new key per new line");
@@ -379,8 +445,11 @@ pub(super) fn diff_lines_by_key(
     if old_middle.is_empty() && new_middle.is_empty() {
         return Vec::new();
     }
-    let middle = Middle { old_keys: old_middle, new_keys: new_middle };
-    let (edits, header_note) = compute_middle_edits(&middle, align_locals, header_note);
+    let middle = Middle {
+        old_keys: old_middle,
+        new_keys: new_middle,
+    };
+    let (edits, header_note) = compute_middle_edits(&middle, strategy, header_note);
     let edits: Vec<Edit> = std::iter::repeat_n(Edit::Equal, prefix)
         .chain(edits)
         .chain(std::iter::repeat_n(Edit::Equal, suffix))
@@ -399,7 +468,11 @@ struct Middle<'a> {
 
 /// Lengths of the identical key prefix and suffix shared by both sides.
 fn trim_common_edges(old_keys: &[String], new_keys: &[String]) -> (usize, usize) {
-    let prefix = old_keys.iter().zip(new_keys).take_while(|(a, b)| a == b).count();
+    let prefix = old_keys
+        .iter()
+        .zip(new_keys)
+        .take_while(|(a, b)| a == b)
+        .count();
     let suffix = old_keys[prefix..]
         .iter()
         .rev()
@@ -410,10 +483,14 @@ fn trim_common_edges(old_keys: &[String], new_keys: &[String]) -> (usize, usize)
 }
 
 /// The edit script for the differing middle. The alignment itself is exact — linear-space
-/// Myers handles any edit distance without a cap — but a wide footprint gets one second pass
-/// with generated register names masked, whose anchoring on the unchanged skeleton is often
-/// the more readable result.
-fn compute_middle_edits(middle: &Middle<'_>, align_locals: bool, header_note: Option<String>) -> (Vec<Edit>, Option<String>) {
+/// Myers handles any edit distance without a cap — but a wide footprint, or a caller that
+/// asked for the realignment on every change, gets one second pass with generated names
+/// masked, whose anchoring on the unchanged skeleton is often the more readable result.
+fn compute_middle_edits(
+    middle: &Middle<'_>,
+    strategy: Option<MaskStrategy>,
+    header_note: Option<String>,
+) -> (Vec<Edit>, Option<String>) {
     if middle.old_keys.is_empty() {
         return (vec![Edit::Insert; middle.new_keys.len()], header_note);
     }
@@ -422,9 +499,13 @@ fn compute_middle_edits(middle: &Middle<'_>, align_locals: bool, header_note: Op
     }
     let (old_ids, new_ids) = intern_lines(middle.old_keys, middle.new_keys);
     let edits = myers(&old_ids, &new_ids);
-    let widened = align_locals || is_wide_change(&edits, middle.old_keys.len(), middle.new_keys.len());
-    if widened {
-        if let Some(realigned) = align_generated_locals(middle) {
+    let realign = strategy.is_some_and(|strategy| {
+        strategy.align_always
+            || is_wide_change(&edits, middle.old_keys.len(), middle.new_keys.len())
+    });
+    if realign {
+        let strategy = strategy.expect("realign is only set when a strategy exists");
+        if let Some(realigned) = align_generated_locals(middle, strategy.factory) {
             if changed_edits(&realigned) < changed_edits(&edits) {
                 return (realigned, header_note);
             }
@@ -434,40 +515,71 @@ fn compute_middle_edits(middle: &Middle<'_>, align_locals: bool, header_note: Op
 }
 
 fn changed_edits(edits: &[Edit]) -> usize {
-    edits.iter().filter(|edit| !matches!(edit, Edit::Equal)).count()
+    edits
+        .iter()
+        .filter(|edit| !matches!(edit, Edit::Equal))
+        .count()
 }
 
 /// Whether the script's footprint is so wide that the plain alignment rewrote the middle
 /// instead of patching it.
 fn is_wide_change(edits: &[Edit], old_len: usize, new_len: usize) -> bool {
     let longest = old_len.max(new_len);
-    longest > 0 && changed_edits(edits) * REALIGN_RATIO_DENOMINATOR >= longest * REALIGN_RATIO_NUMERATOR
+    longest > 0
+        && changed_edits(edits) * REALIGN_RATIO_DENOMINATOR >= longest * REALIGN_RATIO_NUMERATOR
 }
 
-/// Second alignment pass with generated register numbers erased. A temporary inserted at the
-/// top of a function renumbers every later `local<N>`; masking those numbers lets Myers anchor
-/// on the unchanged skeleton instead of exploding into per-line `- / +` pairs.
+/// Second alignment pass with generated names erased. A temporary inserted at the top of a
+/// function renumbers every later generated token; masking those numbers lets Myers anchor on
+/// the unchanged skeleton instead of exploding into per-line `- / +` pairs.
 ///
-/// A shift only folds when the line counts explain it: the new side must have gained at least
-/// `shift` lines, because registers renumber when something was inserted before them. A body
-/// that grew nothing but happens to renumber several statements is a set of real edits, not a
-/// cascade, and stays `- / +` throughout.
+/// A shift only folds when the line counts explain it in the direction it points: an upward
+/// shift needs at least `shift` added lines, a downward one at least `-shift` removed lines,
+/// because generated tokens renumber when a line is inserted or removed before them. A body
+/// whose line count does not move that way is a set of real edits, not a cascade, and stays
+/// `- / +` throughout.
 ///
 /// `old_keys` (the primary comparison keys) still decide which pairs were context before
 /// masking; only pairs the masks newly aligned are re-examined, so an unchanged line whose
 /// key already matched is never re-read as an edit.
-fn align_generated_locals(middle: &Middle<'_>) -> Option<Vec<Edit>> {
-    // One masker per side so an open block comment carries across lines.
-    let mut old_masker = LocalMasker::default();
-    let masked_old: Vec<Option<(String, Vec<u32>)>> = middle.old_keys.iter().map(|key| old_masker.line(key)).collect();
-    let mut new_masker = LocalMasker::default();
-    let masked_new: Vec<Option<(String, Vec<u32>)>> = middle.new_keys.iter().map(|key| new_masker.line(key)).collect();
-    if masked_old.iter().chain(masked_new.iter()).all(Option::is_none) {
+fn align_generated_locals(middle: &Middle<'_>, masker: MaskFactory) -> Option<Vec<Edit>> {
+    // One masker per side so per-view state (an open block comment, say) never crosses sides.
+    let mut old_masker = masker();
+    let masked_old: Vec<Option<(String, Vec<u32>)>> = middle
+        .old_keys
+        .iter()
+        .map(|key| old_masker.mask_line(key))
+        .collect();
+    let mut new_masker = masker();
+    let masked_new: Vec<Option<(String, Vec<u32>)>> = middle
+        .new_keys
+        .iter()
+        .map(|key| new_masker.mask_line(key))
+        .collect();
+    if masked_old
+        .iter()
+        .chain(masked_new.iter())
+        .all(Option::is_none)
+    {
         return None;
     }
-    let key = |line: &str, masked: &Option<(String, Vec<u32>)>| masked.as_ref().map_or_else(|| line.to_owned(), |(masked, _)| masked.clone());
-    let old_masked_keys: Vec<String> = middle.old_keys.iter().zip(&masked_old).map(|(line, masked)| key(line, masked)).collect();
-    let new_masked_keys: Vec<String> = middle.new_keys.iter().zip(&masked_new).map(|(line, masked)| key(line, masked)).collect();
+    let key = |line: &str, masked: &Option<(String, Vec<u32>)>| {
+        masked
+            .as_ref()
+            .map_or_else(|| line.to_owned(), |(masked, _)| masked.clone())
+    };
+    let old_masked_keys: Vec<String> = middle
+        .old_keys
+        .iter()
+        .zip(&masked_old)
+        .map(|(line, masked)| key(line, masked))
+        .collect();
+    let new_masked_keys: Vec<String> = middle
+        .new_keys
+        .iter()
+        .zip(&masked_new)
+        .map(|(line, masked)| key(line, masked))
+        .collect();
     let (old_ids, new_ids) = intern_lines(&old_masked_keys, &new_masked_keys);
     let edits = myers(&old_ids, &new_ids);
     let candidates: Vec<(usize, usize)> = equal_pairs(&edits)
@@ -480,8 +592,13 @@ fn align_generated_locals(middle: &Middle<'_>) -> Option<Vec<Edit>> {
         return Some(split_aligned_pairs(&edits, &split));
     };
     let grown = middle.new_keys.len() as i64 - middle.old_keys.len() as i64;
-    if grown < shift {
-        // The lines to absorb a shift of this size were never added, so the renumbering is the
+    let explained = if shift > 0 {
+        grown >= shift
+    } else {
+        grown <= shift
+    };
+    if !explained {
+        // The line counts do not explain a shift of this size, so the renumbering is the
         // change itself: keep every renumbered pair visible.
         let split: BTreeSet<(usize, usize)> = candidates.into_iter().collect();
         return Some(split_aligned_pairs(&edits, &split));
@@ -505,10 +622,13 @@ fn pair_shift(
     masked_old: &[Option<(String, Vec<u32>)>],
     masked_new: &[Option<(String, Vec<u32>)>],
 ) -> Option<i64> {
-    let (Some((old_masked, old_numbers)), Some((new_masked, new_numbers))) = (&masked_old[x], &masked_new[y]) else {
+    let (Some((old_masked, old_numbers)), Some((new_masked, new_numbers))) =
+        (&masked_old[x], &masked_new[y])
+    else {
         return None;
     };
-    if old_masked != new_masked || old_numbers.is_empty() || old_numbers.len() != new_numbers.len() {
+    if old_masked != new_masked || old_numbers.is_empty() || old_numbers.len() != new_numbers.len()
+    {
         return None;
     }
     let delta = i64::from(new_numbers[0]) - i64::from(old_numbers[0]);
@@ -589,7 +709,10 @@ fn dominant_local_shift(
         let Some((_, numbers)) = &masked_old[x] else {
             continue;
         };
-        match evidence.iter_mut().find(|(candidate, ..)| *candidate == shift) {
+        match evidence
+            .iter_mut()
+            .find(|(candidate, ..)| *candidate == shift)
+        {
             Some((_, pairs, registers)) => {
                 *pairs += 1;
                 registers.extend(numbers.iter().copied());
@@ -599,7 +722,9 @@ fn dominant_local_shift(
     }
     evidence
         .into_iter()
-        .filter(|(_, pairs, registers)| *pairs >= MIN_SHIFT_PAIRS && registers.len() >= MIN_SHIFT_REGISTERS)
+        .filter(|(_, pairs, registers)| {
+            *pairs >= MIN_SHIFT_PAIRS && registers.len() >= MIN_SHIFT_REGISTERS
+        })
         .max_by_key(|(_, pairs, registers)| (*pairs, registers.len()))
         .map(|(shift, ..)| shift)
 }
@@ -640,7 +765,12 @@ fn slide_hunks(old_keys: &[String], new_keys: &[String], edits: Vec<Edit>) -> Ve
             index += 1;
         }
         let len = index - start;
-        blocks.push(SlideBlock { kind, old_pos: x, new_pos: y, len });
+        blocks.push(SlideBlock {
+            kind,
+            old_pos: x,
+            new_pos: y,
+            len,
+        });
         match kind {
             Edit::Insert => y += len,
             Edit::Delete => x += len,
@@ -676,14 +806,18 @@ fn choose_shift(
             let new_end = block.new_pos + block.len;
             (
                 gap_before.min(block.old_pos).min(block.new_pos),
-                gap_after.min(old_keys.len() - block.old_pos).min(new_keys.len() - new_end),
+                gap_after
+                    .min(old_keys.len() - block.old_pos)
+                    .min(new_keys.len() - new_end),
             )
         }
         Edit::Delete => {
             let old_end = block.old_pos + block.len;
             (
                 gap_before.min(block.old_pos).min(block.new_pos),
-                gap_after.min(old_keys.len() - old_end).min(new_keys.len() - block.new_pos),
+                gap_after
+                    .min(old_keys.len() - old_end)
+                    .min(new_keys.len() - block.new_pos),
             )
         }
         Edit::Equal => unreachable!("blocks are one pure edit kind"),
@@ -693,8 +827,12 @@ fn choose_shift(
     // Moving the block up one swaps its last line with the following pair; moving it down one
     // swaps its first line with the next pair. Both directions require those keys to match.
     let up_ok = |step: usize| match block.kind {
-        Edit::Insert => old_keys[block.old_pos - step] == new_keys[block.new_pos + block.len - step],
-        Edit::Delete => old_keys[block.old_pos + block.len - step] == new_keys[block.new_pos - step],
+        Edit::Insert => {
+            old_keys[block.old_pos - step] == new_keys[block.new_pos + block.len - step]
+        }
+        Edit::Delete => {
+            old_keys[block.old_pos + block.len - step] == new_keys[block.new_pos - step]
+        }
         Edit::Equal => unreachable!("blocks are one pure edit kind"),
     };
     let down_ok = |step: usize| match block.kind {
@@ -784,7 +922,10 @@ fn group_hunk_ranges(edits: &[Edit], context_lines: usize) -> Vec<std::ops::Rang
             continue;
         }
         let start = index.saturating_sub(context_lines);
-        let end = index.saturating_add(context_lines).saturating_add(1).min(edits.len());
+        let end = index
+            .saturating_add(context_lines)
+            .saturating_add(1)
+            .min(edits.len());
         if let Some(last) = ranges.last_mut().filter(|range| start <= range.end) {
             last.end = end;
         } else {
@@ -846,6 +987,57 @@ fn build_hunks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A minimal generated-register masker for the realignment tests: it erases non-member
+    /// `local<N>` identifiers and returns their numbers in appearance order. The test lines
+    /// carry no strings, comments, or member accesses, so no literal/comment state is needed.
+    struct TestMasker;
+
+    impl LocalRegisterMask for TestMasker {
+        fn mask_line(&mut self, line: &str) -> Option<(String, Vec<u32>)> {
+            let mut out = String::with_capacity(line.len());
+            let mut numbers = Vec::new();
+            let mut rest = line;
+            let mut previous: Option<char> = None;
+            while let Some(ch) = rest.chars().next() {
+                if ch.is_alphanumeric() || matches!(ch, '_' | '$') {
+                    let len = identifier_prefix_len(rest);
+                    let word = &rest[..len];
+                    let after = &rest[len..];
+                    if previous != Some('.') {
+                        if let Some(digits) = word.strip_prefix("local") {
+                            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                                out.push_str("local#");
+                                numbers.push(digits.parse::<u32>().ok()?);
+                                rest = after;
+                                previous = Some('#');
+                                continue;
+                            }
+                        }
+                    }
+                    out.push_str(word);
+                    rest = after;
+                    previous = word.chars().last().or(Some(ch));
+                    continue;
+                }
+                out.push(ch);
+                rest = &rest[ch.len_utf8()..];
+                if !ch.is_whitespace() {
+                    previous = Some(ch);
+                }
+            }
+            (!numbers.is_empty()).then_some((out, numbers))
+        }
+    }
+
+    fn identifier_prefix_len(text: &str) -> usize {
+        text.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$')))
+            .unwrap_or(text.len())
+    }
+
+    fn test_masker() -> Box<dyn LocalRegisterMask> {
+        Box::new(TestMasker)
+    }
 
     fn lines(text: &str) -> Vec<String> {
         text.lines().map(str::to_owned).collect()
@@ -916,21 +1108,37 @@ mod tests {
             panic!("expected one replacement hunk")
         };
         assert_eq!((hunk.old_lines, hunk.new_lines), (count, count));
-        assert!(hunk.header_note.is_none(), "no distance limit note: {hunk:#?}");
-        assert!(hunk.lines[..count].iter().all(|line| matches!(line, DiffLine::Delete(_))));
-        assert!(hunk.lines[count..].iter().all(|line| matches!(line, DiffLine::Insert(_))));
+        assert!(
+            hunk.header_note.is_none(),
+            "no distance limit note: {hunk:#?}"
+        );
+        assert!(hunk.lines[..count]
+            .iter()
+            .all(|line| matches!(line, DiffLine::Delete(_))));
+        assert!(hunk.lines[count..]
+            .iter()
+            .all(|line| matches!(line, DiffLine::Insert(_))));
     }
 
     #[test]
     fn myers_matches_small_lcs_distances() {
         for a in 0..32 {
             for b in 0..32 {
-                let make = |n: usize| format!("{n:b}").chars().map(|c| c.to_string()).collect::<Vec<_>>();
+                let make = |n: usize| {
+                    format!("{n:b}")
+                        .chars()
+                        .map(|c| c.to_string())
+                        .collect::<Vec<_>>()
+                };
                 let (old, new) = (make(a), make(b));
                 let mut lcs = vec![vec![0; new.len() + 1]; old.len() + 1];
                 for (i, x) in old.iter().enumerate() {
                     for (j, y) in new.iter().enumerate() {
-                        lcs[i + 1][j + 1] = if x == y { lcs[i][j] + 1 } else { lcs[i][j + 1].max(lcs[i + 1][j]) };
+                        lcs[i + 1][j + 1] = if x == y {
+                            lcs[i][j] + 1
+                        } else {
+                            lcs[i][j + 1].max(lcs[i + 1][j])
+                        };
                     }
                 }
                 let (old_ids, new_ids) = intern_lines(&old, &new);
@@ -948,7 +1156,10 @@ mod tests {
                         Edit::Insert => j += 1,
                     }
                 }
-                assert_eq!((i, j, equal), (old.len(), new.len(), lcs[old.len()][new.len()]));
+                assert_eq!(
+                    (i, j, equal),
+                    (old.len(), new.len(), lcs[old.len()][new.len()])
+                );
             }
         }
     }
@@ -1016,7 +1227,7 @@ mod tests {
         let new = lines("if(this.a) {\n  --this.x;\n  other();\n}");
         let old_keys = lines("if(a) {\n  dec(x);\n  real();\n}");
         let new_keys = lines("if(a) {\n  dec(x);\n  other();\n}");
-        let hunks = diff_lines_by_key(&old, &new, &old_keys, &new_keys, 0, None, false);
+        let hunks = diff_lines_by_key(&old, &new, &old_keys, &new_keys, 0, None, None);
         let [hunk] = hunks.as_slice() else {
             panic!("expected one hunk: {hunks:?}")
         };
@@ -1053,15 +1264,18 @@ mod tests {
             .chain((0..half).map(|i| format!("first{i}")))
             .collect();
         let hunks = diff_lines(&old, &new, 0, None);
-        assert!(hunks.iter().all(|hunk| hunk.header_note.is_none()), "{hunks:#?}");
-        let (deletes, inserts, contexts) = hunks
-            .iter()
-            .flat_map(|hunk| &hunk.lines)
-            .fold((0, 0, 0), |(d, i, c), line| match line {
+        assert!(
+            hunks.iter().all(|hunk| hunk.header_note.is_none()),
+            "{hunks:#?}"
+        );
+        let (deletes, inserts, contexts) = hunks.iter().flat_map(|hunk| &hunk.lines).fold(
+            (0, 0, 0),
+            |(d, i, c), line| match line {
                 DiffLine::Delete(_) => (d + 1, i, c),
                 DiffLine::Insert(_) => (d, i + 1, c),
                 DiffLine::Context(_) => (d, i, c + 1),
-            });
+            },
+        );
         // 500 deletions + 500 insertions = the optimal edit distance; with zero context
         // lines the unchanged middle never appears in a hunk.
         assert_eq!((deletes, inserts, contexts), (half, half, 0), "{hunks:#?}");
@@ -1077,7 +1291,10 @@ mod tests {
             new.remove(index);
         }
         let hunks = diff_lines(&old, &new, 0, None);
-        assert!(hunks.iter().all(|hunk| hunk.header_note.is_none()), "{hunks:?}");
+        assert!(
+            hunks.iter().all(|hunk| hunk.header_note.is_none()),
+            "{hunks:?}"
+        );
         let shown: Vec<&DiffLine> = hunks.iter().flat_map(|hunk| &hunk.lines).collect();
         let deletes: Vec<&str> = shown
             .iter()
@@ -1086,8 +1303,17 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(deletes, vec!["line3", "line7", "line12", "line15", "line18"], "{hunks:?}");
-        assert!(shown.iter().all(|line| !matches!(line, DiffLine::Insert(_))), "{hunks:?}");
+        assert_eq!(
+            deletes,
+            vec!["line3", "line7", "line12", "line15", "line18"],
+            "{hunks:?}"
+        );
+        assert!(
+            shown
+                .iter()
+                .all(|line| !matches!(line, DiffLine::Insert(_))),
+            "{hunks:?}"
+        );
     }
 
     #[test]
@@ -1101,10 +1327,21 @@ mod tests {
         let new = lines(
             "switch (x) {\n   case 1:\n      a();\n      break;\n   case 2:\n      b();\n      break;\n   case 2b:\n      d();\n      break;\n   case 3:\n      c();\n      break;\n}",
         );
-        let edits: Vec<Edit> = [Edit::Equal; 6].into_iter().chain([Edit::Insert; 3]).chain([Edit::Equal; 5]).collect();
-        assert!(applies(&old, &new, &edits), "the hand-built script is valid");
+        let edits: Vec<Edit> = [Edit::Equal; 6]
+            .into_iter()
+            .chain([Edit::Insert; 3])
+            .chain([Edit::Equal; 5])
+            .collect();
+        assert!(
+            applies(&old, &new, &edits),
+            "the hand-built script is valid"
+        );
         let slid = slide_hunks(&old, &new, edits.clone());
-        let expected: Vec<Edit> = [Edit::Equal; 7].into_iter().chain([Edit::Insert; 3]).chain([Edit::Equal; 4]).collect();
+        let expected: Vec<Edit> = [Edit::Equal; 7]
+            .into_iter()
+            .chain([Edit::Insert; 3])
+            .chain([Edit::Equal; 4])
+            .collect();
         assert_eq!(slid, expected);
         assert!(applies(&old, &new, &slid));
         for kind in [Edit::Equal, Edit::Delete, Edit::Insert] {
@@ -1125,7 +1362,9 @@ mod tests {
             panic!("expected one hunk: {hunks:?}")
         };
         assert!(
-            hunk.lines.iter().all(|line| !matches!(line, DiffLine::Delete(_))),
+            hunk.lines
+                .iter()
+                .all(|line| !matches!(line, DiffLine::Delete(_))),
             "a pure insertion must not delete an old case line: {hunk:?}"
         );
         let inserts: Vec<&str> = hunk
@@ -1136,7 +1375,11 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(inserts, vec!["   case 2b:", "      e();", "      break;"], "{hunk:?}");
+        assert_eq!(
+            inserts,
+            vec!["   case 2b:", "      e();", "      break;"],
+            "{hunk:?}"
+        );
     }
 
     #[test]
@@ -1167,9 +1410,15 @@ mod tests {
         let [hunk] = hunks.as_slice() else {
             panic!("expected one hunk: {hunks:?}")
         };
-        assert_eq!((hunk.old_lines, hunk.new_lines), (0, 3), "one pure insertion: {hunk:?}");
+        assert_eq!(
+            (hunk.old_lines, hunk.new_lines),
+            (0, 3),
+            "one pure insertion: {hunk:?}"
+        );
         assert!(
-            hunk.lines.iter().all(|line| !matches!(line, DiffLine::Delete(_))),
+            hunk.lines
+                .iter()
+                .all(|line| !matches!(line, DiffLine::Delete(_))),
             "no old case line may be deleted: {hunk:?}"
         );
         assert_eq!(
@@ -1188,7 +1437,10 @@ mod tests {
         struct Rng(u64);
         impl Rng {
             fn next(&mut self, limit: usize) -> usize {
-                self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 ((self.0 >> 33) as usize) % limit.max(1)
             }
         }
@@ -1196,16 +1448,31 @@ mod tests {
         const ALPHABET: [&str; 6] = ["a", "b", "", "}", "   break;", "local0;"];
         let mut rng = Rng(0x5eed);
         for _ in 0..500 {
-            let old: Vec<String> = (0..rng.next(10)).map(|_| ALPHABET[rng.next(ALPHABET.len())].to_owned()).collect();
-            let new: Vec<String> = (0..rng.next(10)).map(|_| ALPHABET[rng.next(ALPHABET.len())].to_owned()).collect();
+            let old: Vec<String> = (0..rng.next(10))
+                .map(|_| ALPHABET[rng.next(ALPHABET.len())].to_owned())
+                .collect();
+            let new: Vec<String> = (0..rng.next(10))
+                .map(|_| ALPHABET[rng.next(ALPHABET.len())].to_owned())
+                .collect();
             let (old_ids, new_ids) = intern_lines(&old, &new);
             let edits = myers(&old_ids, &new_ids);
             assert!(applies(&old, &new, &edits));
             let slid = slide_hunks(&old, &new, edits.clone());
-            assert!(applies(&old, &new, &slid), "old={old:?} new={new:?} edits={edits:?} slid={slid:?}");
-            assert_eq!(slid.len(), edits.len(), "sliding never changes an edit's kind or count");
+            assert!(
+                applies(&old, &new, &slid),
+                "old={old:?} new={new:?} edits={edits:?} slid={slid:?}"
+            );
+            assert_eq!(
+                slid.len(),
+                edits.len(),
+                "sliding never changes an edit's kind or count"
+            );
             for kind in [Edit::Equal, Edit::Delete, Edit::Insert] {
-                assert_eq!(count(&slid, kind), count(&edits, kind), "{old:?} -> {new:?}");
+                assert_eq!(
+                    count(&slid, kind),
+                    count(&edits, kind),
+                    "{old:?} -> {new:?}"
+                );
             }
         }
     }
@@ -1214,60 +1481,216 @@ mod tests {
     fn generated_local_shift_folds_but_single_reassignment_stays() {
         // A temp inserted at the top renumbers every later local: all lines shift together.
         let old: Vec<String> = (0..24)
-            .flat_map(|i| [format!("var local{i}:int = {i};"), format!("use(local{i});")])
+            .flat_map(|i| {
+                [
+                    format!("var local{i}:int = {i};"),
+                    format!("use(local{i});"),
+                ]
+            })
             .collect();
         let new: Vec<String> = std::iter::once("var local0:int = 99;".to_owned())
             .chain((0..24).flat_map(|i| {
                 let shifted = i + 1;
-                [format!("var local{shifted}:int = {i};"), format!("use(local{shifted});")]
+                [
+                    format!("var local{shifted}:int = {i};"),
+                    format!("use(local{shifted});"),
+                ]
             }))
             .collect();
-        let hunks = diff_lines_by_key(&old, &new, &old, &new, 64, None, true);
+        let hunks = diff_lines_by_key(
+            &old,
+            &new,
+            &old,
+            &new,
+            64,
+            None,
+            Some(MaskStrategy::always(test_masker)),
+        );
         let shown: Vec<&DiffLine> = hunks.iter().flat_map(|hunk| &hunk.lines).collect();
-        let changed: Vec<&&DiffLine> = shown.iter().filter(|line| !matches!(line, DiffLine::Context(_))).collect();
-        assert_eq!(changed.len(), 1, "the whole-function shift must not explode into per-line pairs: {hunks:?}");
+        let changed: Vec<&&DiffLine> = shown
+            .iter()
+            .filter(|line| !matches!(line, DiffLine::Context(_)))
+            .collect();
+        assert_eq!(
+            changed.len(),
+            1,
+            "the whole-function shift must not explode into per-line pairs: {hunks:?}"
+        );
         assert!(
             matches!(changed[0], DiffLine::Insert(text) if text == "var local0:int = 99;"),
             "the new temp must be the only edit: {hunks:?}"
         );
         // Every unchanged line survives as context, rendered from the new side.
         assert!(
-            shown.iter().any(|line| matches!(line, DiffLine::Context(text) if text == "use(local24);")),
+            shown
+                .iter()
+                .any(|line| matches!(line, DiffLine::Context(text) if text == "use(local24);")),
             "the shifted body must stay context: {hunks:?}"
         );
 
         // No insertion, one line really reassigns a different register: it must stay a - / +.
         let old = lines("var local0:int = 1;\nvar local1:int = 2;\nuse(local0);\nuse(local1);");
         let new = lines("var local0:int = 1;\nvar local1:int = 2;\nuse(local1);\nuse(local1);");
-        let hunks = diff_lines_by_key(&old, &new, &old, &new, 0, None, true);
+        let hunks = diff_lines_by_key(
+            &old,
+            &new,
+            &old,
+            &new,
+            0,
+            None,
+            Some(MaskStrategy::always(test_masker)),
+        );
         let [hunk] = hunks.as_slice() else {
             panic!("expected one hunk: {hunks:?}")
         };
         assert_eq!(
             hunk.lines,
-            vec![DiffLine::Delete("use(local0);".into()), DiffLine::Insert("use(local1);".into())],
+            vec![
+                DiffLine::Delete("use(local0);".into()),
+                DiffLine::Insert("use(local1);".into())
+            ],
             "a single real register reassignment must never fold into context"
         );
 
         // A whole body renumbers with no lines added on either side: nothing was inserted to
         // cause a cascade, so the renumbered declaration and tail stay visible instead of
         // folding into context.
-        let old = lines("var local0:int = 1;\nvar local1:int = 2;\nuse(local0);\nuse(local1);\nreturn(local1);");
-        let new = lines("var local1:int = 1;\nvar local2:int = 2;\nuse(local1);\nuse(local2);\nreturn(local2);");
-        let hunks = diff_lines_by_key(&old, &new, &old, &new, 0, None, true);
+        let old = lines(
+            "var local0:int = 1;\nvar local1:int = 2;\nuse(local0);\nuse(local1);\nreturn(local1);",
+        );
+        let new = lines(
+            "var local1:int = 1;\nvar local2:int = 2;\nuse(local1);\nuse(local2);\nreturn(local2);",
+        );
+        let hunks = diff_lines_by_key(
+            &old,
+            &new,
+            &old,
+            &new,
+            0,
+            None,
+            Some(MaskStrategy::always(test_masker)),
+        );
         let shown: Vec<&DiffLine> = hunks.iter().flat_map(|hunk| &hunk.lines).collect();
         assert!(
-            shown.iter().any(|line| matches!(line, DiffLine::Delete(text) if text == "var local0:int = 1;")),
+            shown.iter().any(
+                |line| matches!(line, DiffLine::Delete(text) if text == "var local0:int = 1;")
+            ),
             "an uncaused renumbering must not fold: {hunks:?}"
         );
         assert!(
-            shown.iter().any(|line| matches!(line, DiffLine::Insert(text) if text == "var local1:int = 1;")),
+            shown.iter().any(
+                |line| matches!(line, DiffLine::Insert(text) if text == "var local1:int = 1;")
+            ),
             "an uncaused renumbering must not fold: {hunks:?}"
         );
         assert!(
-            shown.iter().any(|line| matches!(line, DiffLine::Delete(text) if text == "return(local1);")),
+            shown
+                .iter()
+                .any(|line| matches!(line, DiffLine::Delete(text) if text == "return(local1);")),
             "the renumbered tail must stay visible: {hunks:?}"
         );
+    }
+
+    /// The guard reads the line-count delta in the same direction as the register shift: an
+    /// upward renumbering needs added lines, a downward one removed lines, and a line change
+    /// pointing the other way explains nothing. Rows are `(name, old, new, caused_lines,
+    /// folds)` where `caused_lines` counts the genuine inserts/deletes; a folding row must show
+    /// exactly those, a visible one must show more.
+    #[test]
+    fn generated_local_shift_guard_follows_line_count_direction() {
+        let body = |start: u32, count: u32| -> Vec<String> {
+            (0..count)
+                .flat_map(|i| {
+                    let local = start + i;
+                    [
+                        format!("var local{local}:int = {i};"),
+                        format!("use(local{local});"),
+                    ]
+                })
+                .collect()
+        };
+        let with_prefix = |prefix: &[&str], body: Vec<String>| -> Vec<String> {
+            prefix
+                .iter()
+                .map(|line| (*line).to_owned())
+                .chain(body)
+                .collect()
+        };
+        let changed = |hunks: &[TextHunk]| -> Vec<String> {
+            hunks
+                .iter()
+                .flat_map(|hunk| &hunk.lines)
+                .filter_map(|line| match line {
+                    DiffLine::Delete(text) => Some(format!("-{text}")),
+                    DiffLine::Insert(text) => Some(format!("+{text}")),
+                    DiffLine::Context(_) => None,
+                })
+                .collect()
+        };
+        let cases = [
+            ("no growth, upward shift", body(0, 3), body(1, 3), 0, false),
+            (
+                "no growth, downward shift",
+                body(1, 3),
+                body(0, 3),
+                0,
+                false,
+            ),
+            (
+                "one line lost, downward shift of two",
+                with_prefix(&["trace(0);"], body(2, 3)),
+                body(0, 3),
+                1,
+                false,
+            ),
+            (
+                "one line gained, downward shift",
+                body(1, 3),
+                with_prefix(&["trace(1);"], body(0, 3)),
+                1,
+                false,
+            ),
+            (
+                "two lines lost, downward shift of one",
+                with_prefix(&["trace(0);", "trace(1);"], body(1, 3)),
+                body(0, 3),
+                2,
+                true,
+            ),
+            (
+                "inserted temp, upward shift",
+                body(0, 3),
+                with_prefix(&["var local0:int = 99;"], body(1, 3)),
+                1,
+                true,
+            ),
+            (
+                "deleted temp, downward shift",
+                with_prefix(&["var local0:int = 99;"], body(1, 3)),
+                body(0, 3),
+                1,
+                true,
+            ),
+        ];
+        for (name, old, new, caused, folds) in cases {
+            let shown = changed(&diff_lines_by_key(
+                &old,
+                &new,
+                &old,
+                &new,
+                0,
+                None,
+                Some(MaskStrategy::always(test_masker)),
+            ));
+            if folds {
+                assert_eq!(shown.len(), caused, "{name}: must fold: {shown:?}");
+            } else {
+                assert!(
+                    shown.len() > caused,
+                    "{name}: unexplained shift must stay visible: {shown:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1276,21 +1699,47 @@ mod tests {
         // `local3` for `local5` in one line: the renumbering folds as context, that one line
         // does not.
         let old: Vec<String> = (0..8)
-            .flat_map(|i| [format!("var local{i}:int = {i};"), format!("use(local{i});")])
+            .flat_map(|i| {
+                [
+                    format!("var local{i}:int = {i};"),
+                    format!("use(local{i});"),
+                ]
+            })
             .collect();
         let mut new: Vec<String> = std::iter::once("var local0:int = 99;".to_owned())
             .chain((0..8).flat_map(|i| {
                 let shifted = i + 1;
-                [format!("var local{shifted}:int = {i};"), format!("use(local{shifted});")]
+                [
+                    format!("var local{shifted}:int = {i};"),
+                    format!("use(local{shifted});"),
+                ]
             }))
             .collect();
         // Replace line 7 (`use(local3);` became `use(local4);`) with a real register swap.
-        let swapped = new.iter().position(|line| line == "use(local4);").expect("line 7 exists");
+        let swapped = new
+            .iter()
+            .position(|line| line == "use(local4);")
+            .expect("line 7 exists");
         new[swapped] = "use(local6);".to_owned();
-        let hunks = diff_lines_by_key(&old, &new, &old, &new, 64, None, true);
+        let hunks = diff_lines_by_key(
+            &old,
+            &new,
+            &old,
+            &new,
+            64,
+            None,
+            Some(MaskStrategy::always(test_masker)),
+        );
         let shown: Vec<&DiffLine> = hunks.iter().flat_map(|hunk| &hunk.lines).collect();
-        let changed: Vec<&&DiffLine> = shown.iter().filter(|line| !matches!(line, DiffLine::Context(_))).collect();
-        assert_eq!(changed.len(), 3, "one inserted temp plus one real - / + pair: {hunks:?}");
+        let changed: Vec<&&DiffLine> = shown
+            .iter()
+            .filter(|line| !matches!(line, DiffLine::Context(_)))
+            .collect();
+        assert_eq!(
+            changed.len(),
+            3,
+            "one inserted temp plus one real - / + pair: {hunks:?}"
+        );
         assert!(
             changed
                 .iter()
@@ -1298,8 +1747,96 @@ mod tests {
             "{hunks:?}"
         );
         assert!(
-            changed.iter().any(|line| matches!(line, DiffLine::Insert(text) if text == "use(local6);")),
+            changed
+                .iter()
+                .any(|line| matches!(line, DiffLine::Insert(text) if text == "use(local6);")),
             "{hunks:?}"
+        );
+    }
+
+    #[test]
+    fn wide_change_realignment_follows_the_passed_strategy() {
+        // A whole body that renumbers with nothing inserted is a wide footprint (every line
+        // changed), so `on_wide_changes` runs the masked second pass — yet the renumbering is
+        // uncaused (the line counts do not explain it), so the folding guard keeps it
+        // visible. `None` skips the second pass entirely and shows the same pairs through the
+        // raw alignment; either way the visible outcome is the baseline's. The distinction
+        // that matters is internal: the second pass runs for the wide case and is skipped for
+        // `None`.
+        let old: Vec<String> = (0..5)
+            .flat_map(|i| {
+                [
+                    format!("var local{i}:int = {i};"),
+                    format!("use(local{i});"),
+                ]
+            })
+            .collect();
+        let new: Vec<String> = (0..5)
+            .flat_map(|i| {
+                let shifted = i + 1;
+                [
+                    format!("var local{shifted}:int = {i};"),
+                    format!("use(local{shifted});"),
+                ]
+            })
+            .collect();
+
+        let strategy_hunks = diff_lines_realigning(
+            &old,
+            &new,
+            0,
+            None,
+            MaskStrategy::on_wide_changes(test_masker),
+        );
+        let plain_hunks = diff_lines(&old, &new, 0, None);
+        // The renumbering is uncaused (the line counts do not explain it), so even where the
+        // second pass runs it must keep every renumbered pair visible — the visible script is
+        // the baseline's raw alignment either way.
+        assert_eq!(
+            strategy_hunks, plain_hunks,
+            "an uncaused wide renumbering must render identically with or without the strategy"
+        );
+
+        // A temp inserted at the top is the wide footprint the trigger exists for: with the
+        // strategy the masked second pass anchors the renumbered body on the unchanged
+        // skeleton and only the temp stays a change.
+        let old: Vec<String> = (0..24)
+            .flat_map(|i| {
+                [
+                    format!("var local{i}:int = {i};"),
+                    format!("use(local{i});"),
+                ]
+            })
+            .collect();
+        let new: Vec<String> = std::iter::once("var local0:int = 99;".to_owned())
+            .chain((0..24).flat_map(|i| {
+                let shifted = i + 1;
+                [
+                    format!("var local{shifted}:int = {i};"),
+                    format!("use(local{shifted});"),
+                ]
+            }))
+            .collect();
+        let folded = diff_lines_realigning(
+            &old,
+            &new,
+            64,
+            None,
+            MaskStrategy::on_wide_changes(test_masker),
+        );
+        let changed: Vec<&DiffLine> = folded
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .filter(|line| !matches!(line, DiffLine::Context(_)))
+            .collect();
+        assert_eq!(
+            changed.len(),
+            1,
+            "the wide caused shift must fold into context: {folded:?}"
+        );
+        assert!(
+            matches!(changed[0], DiffLine::Insert(text) if text == "var local0:int = 99;"),
+            "{folded:?}"
         );
     }
 
@@ -1339,8 +1876,14 @@ mod tests {
                 }
             }
         }
-        assert_eq!(rendered_old, old, "delete/context lines must rebuild the old side");
-        assert_eq!(rendered_new, new, "insert/context lines must rebuild the new side");
+        assert_eq!(
+            rendered_old, old,
+            "delete/context lines must rebuild the old side"
+        );
+        assert_eq!(
+            rendered_new, new,
+            "insert/context lines must rebuild the new side"
+        );
     }
 
     #[test]
@@ -1350,7 +1893,10 @@ mod tests {
         struct Rng(u64);
         impl Rng {
             fn next(&mut self, limit: usize) -> usize {
-                self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 ((self.0 >> 33) as usize) % limit.max(1)
             }
         }
@@ -1358,20 +1904,25 @@ mod tests {
         for len in [64usize, 200, 400, 800] {
             for _ in 0..8 {
                 let alphabet = len / 4 + 2;
-                let old: Vec<u32> = (0..len).map(|_| (rng.next(alphabet) * 2654435761) as u32).collect();
-                let mut new: Vec<u32> = old
-                    .iter()
-                    .filter(|_| rng.next(4) != 0)
-                    .copied()
+                let old: Vec<u32> = (0..len)
+                    .map(|_| (rng.next(alphabet) * 2654435761) as u32)
                     .collect();
+                let mut new: Vec<u32> = old.iter().filter(|_| rng.next(4) != 0).copied().collect();
                 for _ in 0..rng.next(len / 8) {
-                    new.insert(rng.next(new.len() + 1), (rng.next(alphabet) * 2654435761) as u32);
+                    new.insert(
+                        rng.next(new.len() + 1),
+                        (rng.next(alphabet) * 2654435761) as u32,
+                    );
                 }
                 // Reference LCS by dynamic programming.
                 let mut lcs = vec![vec![0u32; new.len() + 1]; old.len() + 1];
                 for (i, x) in old.iter().enumerate() {
                     for (j, y) in new.iter().enumerate() {
-                        lcs[i + 1][j + 1] = if x == y { lcs[i][j] + 1 } else { lcs[i][j + 1].max(lcs[i + 1][j]) };
+                        lcs[i + 1][j + 1] = if x == y {
+                            lcs[i][j] + 1
+                        } else {
+                            lcs[i][j + 1].max(lcs[i + 1][j])
+                        };
                     }
                 }
                 let edits = myers(&old, &new);
@@ -1392,19 +1943,45 @@ mod tests {
         // goes through the same budgeted path: a whole-function renumbering still folds into
         // context around the one inserted temp.
         let old: Vec<String> = (0..600)
-            .flat_map(|i| [format!("var local{i}:int = {i};"), format!("use(local{i});")])
+            .flat_map(|i| {
+                [
+                    format!("var local{i}:int = {i};"),
+                    format!("use(local{i});"),
+                ]
+            })
             .collect();
         let new: Vec<String> = std::iter::once("var local0:int = 99;".to_owned())
             .chain((0..600).flat_map(|i| {
                 let shifted = i + 1;
-                [format!("var local{shifted}:int = {i};"), format!("use(local{shifted});")]
+                [
+                    format!("var local{shifted}:int = {i};"),
+                    format!("use(local{shifted});"),
+                ]
             }))
             .collect();
-        let hunks = diff_lines_by_key(&old, &new, &old, &new, 0, None, true);
+        let hunks = diff_lines_by_key(
+            &old,
+            &new,
+            &old,
+            &new,
+            0,
+            None,
+            Some(MaskStrategy::always(test_masker)),
+        );
         let shown: Vec<&DiffLine> = hunks.iter().flat_map(|hunk| &hunk.lines).collect();
-        let changed: Vec<&&DiffLine> = shown.iter().filter(|line| !matches!(line, DiffLine::Context(_))).collect();
-        assert_eq!(changed.len(), 1, "the shift must fold, leaving only the temp: {hunks:?}");
-        assert!(matches!(changed[0], DiffLine::Insert(text) if text == "var local0:int = 99;"), "{hunks:?}");
+        let changed: Vec<&&DiffLine> = shown
+            .iter()
+            .filter(|line| !matches!(line, DiffLine::Context(_)))
+            .collect();
+        assert_eq!(
+            changed.len(),
+            1,
+            "the shift must fold, leaving only the temp: {hunks:?}"
+        );
+        assert!(
+            matches!(changed[0], DiffLine::Insert(text) if text == "var local0:int = 99;"),
+            "{hunks:?}"
+        );
     }
 
     #[test]
@@ -1423,11 +2000,20 @@ mod tests {
         let count = 10_000usize;
         let old: Vec<String> = (0..count).map(|i| format!("old{i}")).collect();
         let new: Vec<String> = (0..count)
-            .map(|i| if i % 2_000 == 7 { format!("old{i}") } else { format!("new{i}") })
+            .map(|i| {
+                if i % 2_000 == 7 {
+                    format!("old{i}")
+                } else {
+                    format!("new{i}")
+                }
+            })
             .collect();
         let (old_ids, new_ids) = intern_lines(&old, &new);
         let edits = myers(&old_ids, &new_ids);
-        assert!(applies_ids(&old, &new, &edits), "the script must reconstruct the new text");
+        assert!(
+            applies_ids(&old, &new, &edits),
+            "the script must reconstruct the new text"
+        );
     }
 
     #[test]
@@ -1441,14 +2027,20 @@ mod tests {
         for &index in &[7usize, 1_007, 2_007, 3_007] {
             new[index] = old[index];
         }
-        assert!(!shares_no_line(&old, &new), "the fragment must share lines inside");
+        assert!(
+            !shares_no_line(&old, &new),
+            "the fragment must share lines inside"
+        );
         let expected: Vec<Edit> = std::iter::repeat_n(Edit::Delete, old.len())
             .chain(std::iter::repeat_n(Edit::Insert, new.len()))
             .collect();
 
         let mut edits = Vec::new();
         divide_with_budget(&old, &new, &mut edits, 0);
-        assert_eq!(edits, expected, "zero budget must emit one whole-block replacement");
+        assert_eq!(
+            edits, expected,
+            "zero budget must emit one whole-block replacement"
+        );
         assert!(applies_ids(&old, &new, &edits));
 
         let mut again = Vec::new();

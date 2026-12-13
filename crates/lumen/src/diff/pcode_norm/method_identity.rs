@@ -50,7 +50,7 @@ use crate::abc::names::NameCache;
 use crate::abc::opcodes::Disassembly;
 use crate::abc::{Abc, Trait, TraitData};
 
-use super::decode_body;
+use super::{decode_body, method_signature};
 
 const NEWFUNCTION: u8 = 0x40;
 
@@ -398,8 +398,7 @@ fn fill_orphan_identities(abc: &Abc, names: &NameCache, ids: &mut [Option<Identi
         if identity.is_some() {
             continue;
         }
-        let signature =
-            crate::diff::index::scripts::method_signature(abc, names, method, false);
+        let signature = method_signature(abc, names, method, false);
         let occurrence = {
             let counter = signature_occurrences.entry(signature.clone()).or_insert(0);
             *counter += 1;
@@ -673,7 +672,7 @@ mod tests {
 
         let names = abc.build_name_cache(false);
         let ids = MethodIdentities::new(&abc, &names);
-        let signature = crate::diff::index::scripts::method_signature(&abc, &names, shared, false);
+        let signature = method_signature(&abc, &names, shared, false);
         assert_eq!(
             ids.get(shared),
             Some(format!("orphan|{}|#1", escaped(&signature)).as_str())
@@ -714,7 +713,7 @@ mod tests {
 
         let names = abc.build_name_cache(false);
         let ids = MethodIdentities::new(&abc, &names);
-        let signature = crate::diff::index::scripts::method_signature(&abc, &names, first, false);
+        let signature = method_signature(&abc, &names, first, false);
         assert_eq!(
             ids.get(first),
             Some(format!("orphan|{}|#1", escaped(&signature)).as_str())

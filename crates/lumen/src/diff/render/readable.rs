@@ -6,11 +6,12 @@ use std::io::{self, Write};
 use serde::Serialize;
 
 use super::super::{
-    AbcMetaChange, AssetChange, BindingChange, CodeViewKind, DiffLine, DiffReport, FallbackReason, FieldChange, ImageDiff,
-    RenderOptions, ReportMode, ScriptChange, ScriptDiff, ScriptLanguage, SemanticSummary, SemanticVerdict, TextHunk, UnitDiff,
+    AbcMetaChange, AssetChange, BindingChange, CodeViewKind, DiffLine, DiffReport, FallbackReason,
+    FieldChange, ImageDiff, RenderOptions, ReportMode, ScriptChange, ScriptDiff, ScriptLanguage,
+    SemanticSummary, SemanticVerdict, TextHunk, UnitDiff,
 };
-use super::style::{plain, id, percent, DigestStyle};
-pub(super) use super::style::{short_hash, shorten_blake3, StyledWriter};
+use super::style::{id, percent, plain, DigestStyle};
+pub(super) use super::style::{short_hash, shorten_blake3};
 
 /// How the old input is named when no caller supplied a real path.
 const DEFAULT_OLD_LABEL: &str = "OLD.swf";
@@ -30,19 +31,27 @@ struct JsonEnvelope<'a> {
     report: &'a DiffReport,
 }
 
-pub(crate) fn format_json(report: &DiffReport, out: &mut dyn Write, summary_limit: usize) -> io::Result<()> {
+pub(crate) fn format_json(
+    report: &DiffReport,
+    out: &mut dyn Write,
+    opts: &RenderOptions,
+) -> io::Result<()> {
     let envelope = JsonEnvelope {
         schema_version: super::super::JSON_SCHEMA_VERSION,
         mode: report.mode,
         include_hunks: report.include_hunks,
-        semantic_summary: report.semantic_summary(summary_limit),
+        semantic_summary: report.semantic_summary(opts.summary_limit),
         report,
     };
     serde_json::to_writer_pretty(&mut *out, &envelope).map_err(io::Error::other)?;
     writeln!(out)
 }
 
-pub(crate) fn format_stat(report: &DiffReport, out: &mut dyn Write, summary_limit: usize) -> io::Result<()> {
+pub(crate) fn format_stat(
+    report: &DiffReport,
+    out: &mut dyn Write,
+    opts: &RenderOptions,
+) -> io::Result<()> {
     let s = &report.summary;
     writeln!(
         out,
@@ -50,14 +59,27 @@ pub(crate) fn format_stat(report: &DiffReport, out: &mut dyn Write, summary_limi
         s.added, s.removed, s.modified, s.renamed, s.non_semantic_suppressed, s.fallback_to_pcode
     )?;
     if !report.incomplete.is_empty() {
-        writeln!(out, "# Incomplete: {} uncomparable script{}", report.incomplete.len(), if report.incomplete.len() == 1 { "" } else { "s" })?;
+        writeln!(
+            out,
+            "# Incomplete: {} uncomparable script{}",
+            report.incomplete.len(),
+            if report.incomplete.len() == 1 {
+                ""
+            } else {
+                "s"
+            }
+        )?;
     }
-    write_semantic_summary(report, summary_limit, out)
+    write_semantic_summary(report, opts.summary_limit, out)
 }
 
 /// The derived semantic overview: a `# Changes` count line, then one block per non-empty
 /// group with deterministic representative entries and a "... and M more" tail when capped.
-fn write_semantic_summary(report: &DiffReport, limit: usize, out: &mut dyn Write) -> io::Result<()> {
+fn write_semantic_summary(
+    report: &DiffReport,
+    limit: usize,
+    out: &mut dyn Write,
+) -> io::Result<()> {
     let summary = report.semantic_summary(limit);
     if summary.groups.is_empty() {
         return Ok(());
@@ -98,7 +120,13 @@ fn write_semantic_summary(report: &DiffReport, limit: usize, out: &mut dyn Write
 /// numbers rather than a misleading seconds figure.
 fn write_frame_event_shifts(script: &ScriptDiff, out: &mut dyn Write) -> io::Result<()> {
     for shift in &script.frame_event_shifts {
-        write!(out, "frame event {}: {} -> {}", plain(&shift.class), shift.old_frame, shift.new_frame)?;
+        write!(
+            out,
+            "frame event {}: {} -> {}",
+            plain(&shift.class),
+            shift.old_frame,
+            shift.new_frame
+        )?;
         if let Some(rate_8_8) = shift.root_frame_rate {
             let rate = f64::from(rate_8_8) / 256.0;
             let seconds = (shift.new_frame - shift.old_frame).abs() as f64 / rate;
@@ -114,65 +142,88 @@ fn write_frame_event_shifts(script: &ScriptDiff, out: &mut dyn Write) -> io::Res
 
 /// The unified renderer: the stat block first, then one section per compared kind.
 ///
-/// Presentation lives entirely here: `opts` carries color, the summary cap, and the labels the
-/// hints name the inputs by, while [`TextMode`] decides whether ActionScript-facing text is
-/// cleaned up or printed verbatim. The report itself is only ever read.
-pub(crate) fn format_unified_with_options(report: &DiffReport, out: &mut dyn Write, opts: &RenderOptions) -> io::Result<()> {
-    let mut styled = StyledWriter::new(out, opts.color);
+/// Presentation lives entirely here: `opts` carries the summary cap and the labels the hints
+/// name the inputs by, while [`TextMode`] decides whether ActionScript-facing text is cleaned
+/// up or printed verbatim. Output is plain text on every path — no ANSI escapes are ever
+/// emitted — and the report itself is only ever read.
+pub(crate) fn format_unified(
+    report: &DiffReport,
+    out: &mut dyn Write,
+    opts: &RenderOptions,
+) -> io::Result<()> {
+    let mut out = out as &mut dyn Write;
     let mode = TextMode::for_report(report);
-    format_stat(report, &mut styled, opts.summary_limit)?;
+    format_stat(report, out, opts)?;
     if !report.header.is_empty() {
-        writeln!(styled, "\n[header]")?;
-        write_fields(&report.header, &mut styled, TextMode::Raw, DigestStyle::Full)?;
+        writeln!(out, "\n[header]")?;
+        write_fields(&report.header, &mut out, TextMode::Raw, DigestStyle::Full)?;
     }
     if !report.swf.is_empty() {
-        writeln!(styled, "\n[swf]")?;
-        write_fields(&report.swf, &mut styled, TextMode::Raw, DigestStyle::Full)?;
+        writeln!(out, "\n[swf]")?;
+        write_fields(&report.swf, &mut out, TextMode::Raw, DigestStyle::Full)?;
     }
     if !report.bindings.is_empty() {
-        writeln!(styled, "\n[bindings]")?;
+        writeln!(out, "\n[bindings]")?;
     }
     for binding in &report.bindings {
         let kind = binding.kind.short_name();
         let name = plain(&binding.name);
         match &binding.change {
             BindingChange::Added { target } => {
-                writeln!(styled, "+ {kind} {name} -> {}", plain(target))?;
+                writeln!(out, "+ {kind} {name} -> {}", plain(target))?;
             }
             BindingChange::Removed { target } => {
-                writeln!(styled, "- {kind} {name} -> {}", plain(target))?;
+                writeln!(out, "- {kind} {name} -> {}", plain(target))?;
             }
-            BindingChange::Modified { old_target, new_target } => {
-                writeln!(styled, "~ {kind} {name}: {} -> {}", plain(old_target), plain(new_target))?;
+            BindingChange::Modified {
+                old_target,
+                new_target,
+            } => {
+                writeln!(
+                    out,
+                    "~ {kind} {name}: {} -> {}",
+                    plain(old_target),
+                    plain(new_target)
+                )?;
             }
         }
     }
     if !report.abc.is_empty() {
-        writeln!(styled, "\n[abc]")?;
+        writeln!(out, "\n[abc]")?;
     }
     for abc in &report.abc {
         let loc = plain(&abc.location);
         match &abc.change {
             AbcMetaChange::Added { details } => {
-                writeln!(styled, "+ abc {loc}")?;
+                writeln!(out, "+ abc {loc}")?;
                 for field in details {
-                    writeln!(styled, "+ {}: {}", plain(&field.field), mode.field(&field.field, &field.new, DigestStyle::Full))?;
+                    writeln!(
+                        out,
+                        "+ {}: {}",
+                        plain(&field.field),
+                        mode.field(&field.field, &field.new, DigestStyle::Full)
+                    )?;
                 }
             }
             AbcMetaChange::Removed { details } => {
-                writeln!(styled, "- abc {loc}")?;
+                writeln!(out, "- abc {loc}")?;
                 for field in details {
-                    writeln!(styled, "- {}: {}", plain(&field.field), mode.field(&field.field, &field.old, DigestStyle::Full))?;
+                    writeln!(
+                        out,
+                        "- {}: {}",
+                        plain(&field.field),
+                        mode.field(&field.field, &field.old, DigestStyle::Full)
+                    )?;
                 }
             }
             AbcMetaChange::Modified { details } => {
-                writeln!(styled, "~ abc {loc}")?;
-                write_fields(details, &mut styled, mode, DigestStyle::Full)?;
+                writeln!(out, "~ abc {loc}")?;
+                write_fields(details, &mut out, mode, DigestStyle::Full)?;
             }
         }
     }
     if !report.assets.is_empty() {
-        writeln!(styled, "\n[assets]")?;
+        writeln!(out, "\n[assets]")?;
     }
     for asset in &report.assets {
         let kind = asset.kind.dir();
@@ -184,7 +235,7 @@ pub(crate) fn format_unified_with_options(report: &DiffReport, out: &mut dyn Wri
                 new_bytes,
             } => {
                 writeln!(
-                    styled,
+                    out,
                     "+ {kind} {key} ({} bytes, blake3 {}, id {})",
                     new_bytes,
                     short_hash(&plain(new_hash)),
@@ -197,7 +248,7 @@ pub(crate) fn format_unified_with_options(report: &DiffReport, out: &mut dyn Wri
                 old_bytes,
             } => {
                 writeln!(
-                    styled,
+                    out,
                     "- {kind} {key} ({} bytes, blake3 {}, id {})",
                     old_bytes,
                     short_hash(&plain(old_hash)),
@@ -215,15 +266,35 @@ pub(crate) fn format_unified_with_options(report: &DiffReport, out: &mut dyn Wri
                 text_hunks,
                 image,
             } => {
-                writeln!(styled, "~ {kind} {key}")?;
-                writeln!(styled, "- {} bytes, blake3 {}, id {}", old_bytes, short_hash(&plain(old_hash)), id(*old_id))?;
-                writeln!(styled, "+ {} bytes, blake3 {}, id {}", new_bytes, short_hash(&plain(new_hash)), id(*new_id))?;
-                write_fields(details, &mut styled, TextMode::Raw, DigestStyle::Short)?;
-                write_hunks(text_hunks, &mut styled, TextMode::Raw)?;
-                write_image(image.as_ref(), &mut styled)?;
+                writeln!(out, "~ {kind} {key}")?;
+                writeln!(
+                    out,
+                    "- {} bytes, blake3 {}, id {}",
+                    old_bytes,
+                    short_hash(&plain(old_hash)),
+                    id(*old_id)
+                )?;
+                writeln!(
+                    out,
+                    "+ {} bytes, blake3 {}, id {}",
+                    new_bytes,
+                    short_hash(&plain(new_hash)),
+                    id(*new_id)
+                )?;
+                write_fields(details, &mut out, TextMode::Raw, DigestStyle::Short)?;
+                write_hunks(text_hunks, &mut out, TextMode::Raw)?;
+                write_image(image.as_ref(), &mut out)?;
             }
-            AssetChange::IdShifted { old_id, new_id, hash } => {
-                writeln!(styled, "~ {kind} {key} (id {old_id} -> {new_id}, blake3 {})", short_hash(&plain(hash)))?;
+            AssetChange::IdShifted {
+                old_id,
+                new_id,
+                hash,
+            } => {
+                writeln!(
+                    out,
+                    "~ {kind} {key} (id {old_id} -> {new_id}, blake3 {})",
+                    short_hash(&plain(hash))
+                )?;
             }
             AssetChange::Renamed {
                 old_key,
@@ -241,7 +312,7 @@ pub(crate) fn format_unified_with_options(report: &DiffReport, out: &mut dyn Wri
                     format!("{} -> {}", id(*old_id), id(*new_id))
                 };
                 writeln!(
-                    styled,
+                    out,
                     "> {kind} {} -> {} ({bytes} bytes, blake3 {}, id {id_text})",
                     plain(old_key),
                     plain(new_key),
@@ -251,39 +322,45 @@ pub(crate) fn format_unified_with_options(report: &DiffReport, out: &mut dyn Wri
         }
     }
     if !report.scripts.is_empty() {
-        writeln!(styled, "\n[scripts]")?;
-        write_scripts(report, &mut styled, mode, opts)?;
+        writeln!(out, "\n[scripts]")?;
+        write_scripts(report, &mut out, mode, opts)?;
     }
     if !report.incomplete.is_empty() {
-        writeln!(styled, "\n[incomplete]")?;
+        writeln!(out, "\n[incomplete]")?;
         for entry in &report.incomplete {
             let bytes = match entry.raw_bytes_differ {
                 Some(true) => "raw ABC bytes differ",
                 Some(false) => "raw ABC bytes identical",
                 None => "raw ABC bytes unavailable on one side",
             };
-            writeln!(styled, "! {} {}: {} ({})", entry.side, plain(&entry.location), plain(&entry.reason), bytes)?;
+            writeln!(
+                out,
+                "! {} {}: {} ({})",
+                entry.side,
+                plain(&entry.location),
+                plain(&entry.reason),
+                bytes
+            )?;
         }
     }
     if !report.warnings.is_empty() {
-        writeln!(styled, "\n[warnings]")?;
+        writeln!(out, "\n[warnings]")?;
         for warning in &report.warnings {
-            writeln!(styled, "{}", plain(warning))?;
+            writeln!(out, "{}", plain(warning))?;
         }
     }
-    styled.flush()
-}
-
-/// Thin wrapper for the plain entry points: callers that want color or real input labels go
-/// through [`format_unified_with_options`].
-pub(crate) fn format_unified(report: &DiffReport, out: &mut dyn Write, summary_limit: usize) -> io::Result<()> {
-    format_unified_with_options(report, out, &RenderOptions { summary_limit, ..Default::default() })
+    Ok(())
 }
 
 /// The `[scripts]` section: one buffered block per script, a blank line between consecutive
 /// blocks, and at most one closing hint. Buffering is what makes the visual separation
 /// possible without threading state through every write of a script body.
-fn write_scripts(report: &DiffReport, out: &mut impl Write, mode: TextMode, opts: &RenderOptions) -> io::Result<()> {
+fn write_scripts(
+    report: &DiffReport,
+    out: &mut impl Write,
+    mode: TextMode,
+    opts: &RenderOptions,
+) -> io::Result<()> {
     let mut emitted = false;
     let mut per_unit_hint = false;
     for script in &report.scripts {
@@ -314,23 +391,39 @@ struct ScriptBlock {
     per_unit_hint: bool,
 }
 
-fn render_script(script: &ScriptDiff, mode: TextMode, opts: &RenderOptions) -> io::Result<ScriptBlock> {
+fn render_script(
+    script: &ScriptDiff,
+    mode: TextMode,
+    opts: &RenderOptions,
+) -> io::Result<ScriptBlock> {
     let mut bytes = Vec::new();
     let language = match script.language {
         ScriptLanguage::As2 => "as2",
         ScriptLanguage::As3 => "as3",
+    };
+    // The descriptor cleanup is ABC-specific: AS2 units are verbatim source text, so a literal
+    // such as `trace("[flags 00]")` must survive untouched.
+    let mode = match script.language {
+        ScriptLanguage::As2 => TextMode::Raw,
+        ScriptLanguage::As3 => mode,
     };
     let key = plain(&script.key);
     let (structure, units) = match &script.change {
         ScriptChange::Added { hunks } => {
             writeln!(bytes, "+ {language} {key}")?;
             write_whole_script_hunks(hunks, &mut bytes, mode)?;
-            return Ok(ScriptBlock { bytes, per_unit_hint: false });
+            return Ok(ScriptBlock {
+                bytes,
+                per_unit_hint: false,
+            });
         }
         ScriptChange::Removed { hunks } => {
             writeln!(bytes, "- {language} {key}")?;
             write_whole_script_hunks(hunks, &mut bytes, mode)?;
-            return Ok(ScriptBlock { bytes, per_unit_hint: false });
+            return Ok(ScriptBlock {
+                bytes,
+                per_unit_hint: false,
+            });
         }
         ScriptChange::Modified { structure, units } => {
             writeln!(bytes, "~ {language} {key}")?;
@@ -362,8 +455,16 @@ fn render_script(script: &ScriptDiff, mode: TextMode, opts: &RenderOptions) -> i
             SemanticVerdict::Added => write!(bytes, "added")?,
             SemanticVerdict::Removed => write!(bytes, "removed")?,
             SemanticVerdict::NonSemantic => write!(bytes, "non-semantic")?,
-            SemanticVerdict::Changed { signature, metadata, body } => {
-                let changed = [(signature, "signature"), (metadata, "metadata"), (body, "body")];
+            SemanticVerdict::Changed {
+                signature,
+                metadata,
+                body,
+            } => {
+                let changed = [
+                    (signature, "signature"),
+                    (metadata, "metadata"),
+                    (body, "body"),
+                ];
                 write!(
                     bytes,
                     "{} changed",
@@ -402,7 +503,10 @@ fn render_script(script: &ScriptDiff, mode: TextMode, opts: &RenderOptions) -> i
             write_hunks(&view.hunks, &mut bytes, mode)?;
         }
     }
-    Ok(ScriptBlock { bytes, per_unit_hint })
+    Ok(ScriptBlock {
+        bytes,
+        per_unit_hint,
+    })
 }
 
 /// The per-unit inspect hint. An ordinary semantic unit gets none — the section footer already
@@ -414,12 +518,20 @@ fn write_inspect_hint(
     out: &mut dyn Write,
     opts: &RenderOptions,
 ) -> io::Result<bool> {
-    if script.language != ScriptLanguage::As3 || !unit.views.iter().any(|view| view.fallback.is_some()) {
+    if script.language != ScriptLanguage::As3
+        || !unit.views.iter().any(|view| view.fallback.is_some())
+    {
         return Ok(false);
     }
-    let Some(class) = unit_class(&script.key, &unit.name) else { return Ok(false) };
+    let Some(class) = unit_class(&script.key, &unit.name) else {
+        return Ok(false);
+    };
     let old = opts.old_label.as_deref().unwrap_or(DEFAULT_OLD_LABEL);
-    writeln!(out, "    # inspect: {}", inspect_command(old, class, &unit.name))?;
+    writeln!(
+        out,
+        "    # inspect: {}",
+        inspect_command(old, class, &unit.name)
+    )?;
     Ok(true)
 }
 
@@ -435,13 +547,21 @@ pub(super) fn footer_tip(report: &DiffReport, opts: &RenderOptions) -> Option<St
             ScriptChange::Modified { units, .. } | ScriptChange::Renamed { units, .. } => units,
             _ => return None,
         };
-        units.iter().find_map(|unit| unit_class(&script.key, &unit.name).map(|class| (class, unit.name.as_str())))
+        units.iter().find_map(|unit| {
+            unit_class(&script.key, &unit.name).map(|class| (class, unit.name.as_str()))
+        })
     })?;
     let old = opts.old_label.as_deref().unwrap_or(DEFAULT_OLD_LABEL);
     let new = opts.new_label.as_deref().filter(|new| *new != old);
-    let mut tip = format!("# Tip: inspect bytecode with: {}", inspect_command(old, class, method));
+    let mut tip = format!(
+        "# Tip: inspect bytecode with: {}",
+        inspect_command(old, class, method)
+    );
     if let Some(new) = new {
-        tip.push_str(&format!(" (new side: {})", inspect_command(new, class, method)));
+        tip.push_str(&format!(
+            " (new side: {})",
+            inspect_command(new, class, method)
+        ));
     }
     Some(tip)
 }
@@ -463,7 +583,9 @@ pub(super) fn inspect_command(file: &str, class: &str, method: &str) -> String {
 /// closed, emitted as `\'`, and reopened (`'it'\''s.swf'`). Double quotes are safe inside the
 /// single quotes but are not themselves escaping-safe under every shell.
 fn shell_file_arg(file: &str) -> String {
-    let plain_name = file.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '/'));
+    let plain_name = file
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '/'));
     if plain_name {
         return file.to_owned();
     }
@@ -477,13 +599,22 @@ fn unit_class<'a>(key: &'a str, label: &'a str) -> Option<&'a str> {
     if label.contains('#') || label.contains(" (") || label.contains("::") || label.ends_with(')') {
         return None;
     }
-    Some(label.strip_suffix(" initializer").map_or(key, |prefix| match prefix {
-        "" => key,
-        _ => prefix.strip_suffix('.').unwrap_or(key),
-    }))
+    Some(
+        label
+            .strip_suffix(" initializer")
+            .map_or(key, |prefix| match prefix {
+                "" => key,
+                _ => prefix.strip_suffix('.').unwrap_or(key),
+            }),
+    )
 }
 
-fn write_fields(fields: &[FieldChange], out: &mut dyn Write, mode: TextMode, digests: DigestStyle) -> io::Result<()> {
+fn write_fields(
+    fields: &[FieldChange],
+    out: &mut dyn Write,
+    mode: TextMode,
+    digests: DigestStyle,
+) -> io::Result<()> {
     for field in fields {
         let name = plain(&field.field);
         let old = mode.field(&field.field, &field.old, digests);
@@ -517,9 +648,11 @@ fn write_image(image: Option<&ImageDiff>, out: &mut dyn Write) -> io::Result<()>
         )?;
     } else if image.pixel_equal {
         writeln!(out, "  image: {old_width}x{old_height} (pixels identical)")?;
-    } else if let (Some(changed), Some(total), Some(ratio_bps)) =
-        (image.changed_pixels, image.total_pixels, image.changed_ratio_bps)
-    {
+    } else if let (Some(changed), Some(total), Some(ratio_bps)) = (
+        image.changed_pixels,
+        image.total_pixels,
+        image.changed_ratio_bps,
+    ) {
         writeln!(
             out,
             "  image: {old_width}x{old_height} ({changed}/{total} pixels changed, {:.2}%)",
@@ -533,7 +666,11 @@ fn write_image(image: Option<&ImageDiff>, out: &mut dyn Write) -> io::Result<()>
 
 fn write_hunks(hunks: &[TextHunk], out: &mut dyn Write, mode: TextMode) -> io::Result<()> {
     for h in hunks {
-        write!(out, "@@ -{},{} +{},{} @@", h.old_start, h.old_lines, h.new_start, h.new_lines)?;
+        write!(
+            out,
+            "@@ -{},{} +{},{} @@",
+            h.old_start, h.old_lines, h.new_start, h.new_lines
+        )?;
         if let Some(note) = &h.header_note {
             write!(out, " {}", plain(note))?;
         }
@@ -551,7 +688,11 @@ fn write_hunks(hunks: &[TextHunk], out: &mut dyn Write, mode: TextMode) -> io::R
 /// empty `implements` value and an initializer hunk whose body is only the default
 /// `() -> *` signature — are dropped, and the hunk counts are recomputed so they still
 /// describe what is printed.
-fn write_whole_script_hunks(hunks: &[TextHunk], out: &mut dyn Write, mode: TextMode) -> io::Result<()> {
+fn write_whole_script_hunks(
+    hunks: &[TextHunk],
+    out: &mut dyn Write,
+    mode: TextMode,
+) -> io::Result<()> {
     for hunk in hunks {
         if mode.is_semantic() && trivial_initializer(hunk) {
             continue;
@@ -561,7 +702,10 @@ fn write_whole_script_hunks(hunks: &[TextHunk], out: &mut dyn Write, mode: TextM
             .iter()
             .filter_map(|line| {
                 let (prefix, text) = split_line(line);
-                if mode.is_semantic() && matches!(prefix, '-' | '+') && text.trim_end() == "implements:" {
+                if mode.is_semantic()
+                    && matches!(prefix, '-' | '+')
+                    && text.trim_end() == "implements:"
+                {
                     return None;
                 }
                 Some((prefix, mode.line(text)))
@@ -570,8 +714,16 @@ fn write_whole_script_hunks(hunks: &[TextHunk], out: &mut dyn Write, mode: TextM
         if mode.is_semantic() && body.is_empty() {
             continue;
         }
-        let (old_lines, new_lines) = if mode.is_semantic() { line_counts(&body) } else { (hunk.old_lines, hunk.new_lines) };
-        write!(out, "@@ -{},{} +{},{} @@", hunk.old_start, old_lines, hunk.new_start, new_lines)?;
+        let (old_lines, new_lines) = if mode.is_semantic() {
+            line_counts(&body)
+        } else {
+            (hunk.old_lines, hunk.new_lines)
+        };
+        write!(
+            out,
+            "@@ -{},{} +{},{} @@",
+            hunk.old_start, old_lines, hunk.new_start, new_lines
+        )?;
         if let Some(note) = &hunk.header_note {
             write!(out, " {}", plain(note))?;
         }
@@ -616,15 +768,23 @@ pub(super) fn trivial_initializer(hunk: &TextHunk) -> bool {
         return false;
     };
     let name = note.split(" [").next().unwrap_or_default();
-    if !matches!(name, "class initializer" | "script initializer" | "instance initializer") || hunk.lines.len() != 1 {
+    if !matches!(
+        name,
+        "class initializer" | "script initializer" | "instance initializer"
+    ) || hunk.lines.len() != 1
+    {
         return false;
     }
     let (prefix, text) = split_line(&hunk.lines[0]);
-    matches!(prefix, '-' | '+') && matches!(text.trim(), "signature () -> * [flags 00]" | "signature () -> *")
+    matches!(prefix, '-' | '+')
+        && matches!(
+            text.trim(),
+            "signature () -> * [flags 00]" | "signature () -> *"
+        )
 }
 
 /// Report-driven text cleanup. `Semantic` reports drop the ABC descriptor noise from the
-/// ActionScript-facing text; `Raw` — a p-code report, the asset hunks, and the plain
+/// ActionScript-facing text; `Raw` — a p-code report, AS2 source, the asset hunks, and the plain
 /// `write_unified` entry points — keeps every byte, so raw ABC descriptors stay reachable.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum TextMode {
@@ -634,7 +794,11 @@ pub(super) enum TextMode {
 
 impl TextMode {
     pub(super) fn for_report(report: &DiffReport) -> Self {
-        if report.mode == ReportMode::Semantic { Self::Semantic } else { Self::Raw }
+        if report.mode == ReportMode::Semantic {
+            Self::Semantic
+        } else {
+            Self::Raw
+        }
     }
 
     pub(super) fn is_semantic(self) -> bool {
@@ -668,7 +832,9 @@ impl TextMode {
 /// trait's owner from the field name; every other line gets the plain descriptor cleanup.
 pub(super) fn readable_line(line: &str) -> String {
     match line.split_once(": ") {
-        Some((name, value)) if trait_owner(name).is_some() => format!("{name}: {}", readable_field(name, value)),
+        Some((name, value)) if trait_owner(name).is_some() => {
+            format!("{name}: {}", readable_field(name, value))
+        }
         _ => readable_text(line),
     }
 }
@@ -693,7 +859,9 @@ fn trait_owner(name: &str) -> Option<&str> {
 /// Drops the leading `QName(...)` descriptor of a trait value when it names the very trait the
 /// field already names; the bracketed owner is the owned name, so the descriptor is redundant.
 fn drop_owner_prefix(owner: &str, value: &str) -> String {
-    let Some((end, local)) = split_qname(value) else { return value.to_owned() };
+    let Some((end, local)) = split_qname(value) else {
+        return value.to_owned();
+    };
     if !owner.contains(&local) {
         return value.to_owned();
     }
@@ -760,7 +928,9 @@ fn rewrite_namespace_descriptors(text: &str) -> String {
         };
         out.push_str(&rest[..at]);
         let after = &rest[at + kind.len()..];
-        match close_paren(after).and_then(|close| unquote(after[..close].trim()).map(|name| (close, name))) {
+        match close_paren(after)
+            .and_then(|close| unquote(after[..close].trim()).map(|name| (close, name)))
+        {
             Some((close, name)) => {
                 out.push_str(&name);
                 rest = &after[close + 1..];
@@ -797,7 +967,9 @@ fn qname_access(ns: &str) -> Option<(Option<&'static str>, Option<String>)> {
         let inner = inner.trim();
         return (inner == "null" || inner.starts_with("null,")).then_some((Some("private"), None));
     }
-    if strip_call(ns, "ProtectedNamespace").is_some() || strip_call(ns, "StaticProtectedNs").is_some() {
+    if strip_call(ns, "ProtectedNamespace").is_some()
+        || strip_call(ns, "StaticProtectedNs").is_some()
+    {
         return Some((Some("protected"), None));
     }
     None
@@ -896,5 +1068,7 @@ fn unquote(text: &str) -> Option<String> {
 
 /// The inside of `Name(inner)`, or `None` when `text` is not exactly that call.
 fn strip_call<'a>(text: &'a str, name: &str) -> Option<&'a str> {
-    text.strip_prefix(name)?.strip_prefix('(')?.strip_suffix(')')
+    text.strip_prefix(name)?
+        .strip_prefix('(')?
+        .strip_suffix(')')
 }

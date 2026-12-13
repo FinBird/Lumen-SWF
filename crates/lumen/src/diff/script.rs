@@ -13,21 +13,23 @@ use crate::Swf;
 
 use super::ast::{self, AstBody};
 use super::index::scripts::{
-    self as script_index, AlignedAs3, As2Entry, As3PairIndex, MethodEntry, MethodGraph, PackEntry, PackKey, UnitKey,
+    self as script_index, AlignedAs3, As2Entry, As3PairIndex, MethodEntry, MethodGraph, PackEntry,
+    PackKey, UnitKey,
 };
 use super::index::{IdMap, Side};
-use super::line_diff::{diff_lines, diff_lines_by_key};
+use super::line_diff::{diff_lines_by_key, diff_lines_realigning, MaskStrategy};
 mod as2;
 mod frame_shift;
+mod mask;
 pub(in crate::diff) mod normalize;
-use self::{as2::*, frame_shift::*, normalize::*};
+use self::{as2::*, frame_shift::*, mask::local_register_mask, normalize::*};
 use super::align::{self, Pair, ScriptFingerprint};
 use super::pcode_norm::{as2_fingerprint, format_as2_pcode, pcode_similarity_bps, CanonEncoder};
 use super::util::matches_filter;
 use super::{
-    CodeViewDiff, CodeViewKind, DiffOptions, DiffReport, FallbackReason, FieldChange,
-    NON_SEMANTIC_FIELD_SUFFIX, ScriptChange, ScriptDiff, ScriptLanguage, ScriptMode, SemanticVerdict,
-    TextHunk, UnitDiff,
+    CodeViewDiff, CodeViewKind, DiffOptions, DiffReport, FallbackReason, FieldChange, ScriptChange,
+    ScriptDiff, ScriptLanguage, ScriptMode, SemanticVerdict, TextHunk, UnitDiff,
+    NON_SEMANTIC_FIELD_SUFFIX,
 };
 
 pub(super) fn diff_scripts(
@@ -93,9 +95,15 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
         compare_bodies(&index, a, b, buffers, opts)
     };
     let plans: Vec<_> = if parallel && pairs.len() > 1 {
-        pairs.par_iter().map_init(BodyBuffers::default, prepare).collect()
+        pairs
+            .par_iter()
+            .map_init(BodyBuffers::default, prepare)
+            .collect()
     } else {
-        pairs.iter().map(|pair| prepare(&mut scratch, pair)).collect()
+        pairs
+            .iter()
+            .map(|pair| prepare(&mut scratch, pair))
+            .collect()
     };
     for (pair, plan) in pairs.iter().zip(&plans) {
         let (a, b) = pair.keys();
@@ -108,13 +116,19 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
         }
         for unit in &plan.units {
             if let Some(ak) = a.filter(|key| index.old_packs[*key].units.contains_key(&unit.key)) {
-                old_requests.entry(ak.clone()).or_default().insert(unit.key.clone());
+                old_requests
+                    .entry(ak.clone())
+                    .or_default()
+                    .insert(unit.key.clone());
                 if let Some(graphs) = &unit.graphs {
                     old_graphs.insert((ak.clone(), unit.key.clone()), Arc::clone(&graphs.old));
                 }
             }
             if let Some(bk) = b.filter(|key| index.new_packs[*key].units.contains_key(&unit.key)) {
-                new_requests.entry(bk.clone()).or_default().insert(unit.key.clone());
+                new_requests
+                    .entry(bk.clone())
+                    .or_default()
+                    .insert(unit.key.clone());
                 if let Some(graphs) = &unit.graphs {
                     new_graphs.insert((bk.clone(), unit.key.clone()), Arc::clone(&graphs.new));
                 }
@@ -125,13 +139,49 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
 
     let (mut old_code, mut new_code) = join(
         parallel,
-        || as3_code(&index, &index.old_packs, &old_requests, &old_graphs, opts, parallel),
-        || as3_code(&index, &index.new_packs, &new_requests, &new_graphs, opts, parallel),
+        || {
+            as3_code(
+                &index,
+                &index.old_packs,
+                &old_requests,
+                &old_graphs,
+                opts,
+                parallel,
+            )
+        },
+        || {
+            as3_code(
+                &index,
+                &index.new_packs,
+                &new_requests,
+                &new_graphs,
+                opts,
+                parallel,
+            )
+        },
     );
     let (mut old_ast, mut new_ast) = join(
         parallel,
-        || inspect(&index.old_inventory, &index.old_packs, &old_requests, opts, parallel, "old"),
-        || inspect(&index.new_inventory, &index.new_packs, &new_requests, opts, parallel, "new"),
+        || {
+            inspect(
+                &index.old_inventory,
+                &index.old_packs,
+                &old_requests,
+                opts,
+                parallel,
+                "old",
+            )
+        },
+        || {
+            inspect(
+                &index.new_inventory,
+                &index.new_packs,
+                &new_requests,
+                opts,
+                parallel,
+                "new",
+            )
+        },
     );
     report.warnings.append(&mut old_ast.warnings);
     report.warnings.append(&mut new_ast.warnings);
@@ -155,19 +205,26 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
     for (pair, plan) in pairs.into_iter().zip(plans) {
         let (a_pack, b_pack) = match &pair {
             AlignedAs3::SamePair(k) => (Some(&index.old_packs[k]), Some(&index.new_packs[k])),
-            AlignedAs3::Renamed(ak, bk, _) => (Some(&index.old_packs[ak]), Some(&index.new_packs[bk])),
+            AlignedAs3::Renamed(ak, bk, _) => {
+                (Some(&index.old_packs[ak]), Some(&index.new_packs[bk]))
+            }
             AlignedAs3::Added(bk) => (None, Some(&index.new_packs[bk])),
             AlignedAs3::Removed(ak) => (Some(&index.old_packs[ak]), None),
         };
         let (old_key, new_key) = pair.keys();
         let mut units = Vec::new();
-        for PlannedUnit { key: uk, body, graphs: _ } in plan.units {
-            let a = a_pack
-                .zip(old_key)
-                .and_then(|(pack, pk)| take_unit(pack, pk, &uk, &mut old_code, &mut old_ast.bodies));
-            let b = b_pack
-                .zip(new_key)
-                .and_then(|(pack, pk)| take_unit(pack, pk, &uk, &mut new_code, &mut new_ast.bodies));
+        for PlannedUnit {
+            key: uk,
+            body,
+            graphs: _,
+        } in plan.units
+        {
+            let a = a_pack.zip(old_key).and_then(|(pack, pk)| {
+                take_unit(pack, pk, &uk, &mut old_code, &mut old_ast.bodies)
+            });
+            let b = b_pack.zip(new_key).and_then(|(pack, pk)| {
+                take_unit(pack, pk, &uk, &mut new_code, &mut new_ast.bodies)
+            });
             if a.is_some() || b.is_some() {
                 units.push((a, b, body));
             }
@@ -179,12 +236,22 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
         // (8.8 fixed point) decide whether the shift lines carry the approximate-seconds
         // note.
         let shifts = frame_event_shifts(
-            a_pack.map(|p| &p.frame_events).and_then(|e| e.registrations()),
-            b_pack.map(|p| &p.frame_events).and_then(|e| e.registrations()),
+            a_pack
+                .map(|p| &p.frame_events)
+                .and_then(|e| e.registrations()),
+            b_pack
+                .map(|p| &p.frame_events)
+                .and_then(|e| e.registrations()),
             old.frame_rate_8_8(),
             new.frame_rate_8_8(),
         );
-        tasks.push(PairTask { pair, structure, structure_non_semantic, units, frame_shifts: shifts });
+        tasks.push(PairTask {
+            pair,
+            structure,
+            structure_non_semantic,
+            units,
+            frame_shifts: shifts,
+        });
     }
 
     let run_pair = |task: PairTask| -> PairOutcome {
@@ -194,7 +261,14 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
         for (a, b, body) in task.units {
             let a_ref = a.as_ref().map(UnitOwned::as_unit);
             let b_ref = b.as_ref().map(UnitOwned::as_unit);
-            if let Some(u) = compare_unit(a_ref.as_ref(), b_ref.as_ref(), body, opts, &mut non_semantic_suppressed, &mut fallback_to_pcode) {
+            if let Some(u) = compare_unit(
+                a_ref.as_ref(),
+                b_ref.as_ref(),
+                body,
+                opts,
+                &mut non_semantic_suppressed,
+                &mut fallback_to_pcode,
+            ) {
                 units.push(u);
             }
         }
@@ -254,7 +328,13 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
         report.summary.non_semantic_suppressed += out.non_semantic_suppressed;
         report.summary.fallback_to_pcode += out.fallback_to_pcode;
         if let Some(sd) = out.diff {
-            record(sd.key, sd.language, sd.change, sd.frame_event_shifts, report);
+            record(
+                sd.key,
+                sd.language,
+                sd.change,
+                sd.frame_event_shifts,
+                report,
+            );
         }
     }
 }
@@ -295,11 +375,27 @@ struct UnitPlan {
     non_semantic: usize,
 }
 
-fn compare_bodies(index: &As3PairIndex<'_>, old: Option<&PackEntry>, new: Option<&PackEntry>, buffers: &mut BodyBuffers, opts: &DiffOptions) -> UnitPlan {
-    let keys: BTreeSet<_> = old.into_iter().chain(new).flat_map(|p| p.units.keys()).collect();
-    let mut plan = UnitPlan { units: Vec::new(), non_semantic: 0 };
+fn compare_bodies(
+    index: &As3PairIndex<'_>,
+    old: Option<&PackEntry>,
+    new: Option<&PackEntry>,
+    buffers: &mut BodyBuffers,
+    opts: &DiffOptions,
+) -> UnitPlan {
+    let keys: BTreeSet<_> = old
+        .into_iter()
+        .chain(new)
+        .flat_map(|p| p.units.keys())
+        .collect();
+    let mut plan = UnitPlan {
+        units: Vec::new(),
+        non_semantic: 0,
+    };
     let sides = old.zip(new).map(|(a, b)| {
-        ((index.abc_of_pack(a), index.pools_of_pack(a)), (index.abc_of_pack(b), index.pools_of_pack(b)))
+        (
+            (index.abc_of_pack(a), index.pools_of_pack(a)),
+            (index.abc_of_pack(b), index.pools_of_pack(b)),
+        )
     });
     let pcode = opts.script_mode == ScriptMode::Pcode;
     for key in keys {
@@ -308,8 +404,7 @@ fn compare_bodies(index: &As3PairIndex<'_>, old: Option<&PackEntry>, new: Option
         let mut body = BodyChange::default();
         let mut graphs: Option<SideGraphs> = None;
         if let Some((a, b)) = a.zip(b) {
-            body.metadata_drift =
-                !pcode && a.metadata != b.metadata && a.drift_key == b.drift_key;
+            body.metadata_drift = !pcode && a.metadata != b.metadata && a.drift_key == b.drift_key;
             let declaration_changed = a.signature != b.signature
                 || (a.metadata != b.metadata && !body.metadata_drift)
                 || a.has_body != b.has_body;
@@ -320,22 +415,44 @@ fn compare_bodies(index: &As3PairIndex<'_>, old: Option<&PackEntry>, new: Option
                 let mut changed = |strict| {
                     buffers.old.clear();
                     buffers.new.clear();
-                    script_index::encode_graph(old_abc, old_pools, &old_graph, strict, &mut buffers.old);
-                    script_index::encode_graph(new_abc, new_pools, &new_graph, strict, &mut buffers.new);
+                    script_index::encode_graph(
+                        old_abc,
+                        old_pools,
+                        &old_graph,
+                        strict,
+                        &mut buffers.old,
+                    );
+                    script_index::encode_graph(
+                        new_abc,
+                        new_pools,
+                        &new_graph,
+                        strict,
+                        &mut buffers.new,
+                    );
                     buffers.old != buffers.new
                 };
                 body.raw = changed(true);
                 if body.raw && !pcode && !opts.show_non_semantic {
                     body.normalized = Some(changed(false));
                 }
-                graphs = Some(SideGraphs { old: old_graph, new: new_graph });
+                graphs = Some(SideGraphs {
+                    old: old_graph,
+                    new: new_graph,
+                });
             }
-            if !declaration_changed && (!body.raw || body.normalized == Some(false)) && !body.metadata_drift {
+            if !declaration_changed
+                && (!body.raw || body.normalized == Some(false))
+                && !body.metadata_drift
+            {
                 plan.non_semantic += usize::from(body.raw);
                 continue;
             }
         }
-        plan.units.push(PlannedUnit { key: key.clone(), body, graphs });
+        plan.units.push(PlannedUnit {
+            key: key.clone(),
+            body,
+            graphs,
+        });
     }
     plan
 }
@@ -347,7 +464,11 @@ fn structure_changes(
 ) -> (Vec<FieldChange>, usize) {
     let a_map = a.map(|pack| &pack.structure);
     let b_map = b.map(|pack| &pack.structure);
-    let keys: BTreeSet<_> = a_map.into_iter().chain(b_map).flat_map(BTreeMap::keys).collect();
+    let keys: BTreeSet<_> = a_map
+        .into_iter()
+        .chain(b_map)
+        .flat_map(BTreeMap::keys)
+        .collect();
     let mut fields = Vec::new();
     let mut non_semantic = 0usize;
     for key in keys {
@@ -365,7 +486,9 @@ fn structure_changes(
         // the semantic modes by default, kept annotated under `show_non_semantic`, verbatim
         // under raw p-code. One-sided entries (added/removed metadata or a field appearing on
         // one side only) never match.
-        let is_non_semantic = old.zip(new).is_some_and(|(o, n)| is_non_semantic_structure_change(key, o, n, a, b));
+        let is_non_semantic = old
+            .zip(new)
+            .is_some_and(|(o, n)| is_non_semantic_structure_change(key, o, n, a, b));
         if is_non_semantic {
             if opts.script_mode == ScriptMode::Pcode {
                 fields.push(field(key));
@@ -524,7 +647,9 @@ fn take_unit(
     // Owners arrive one unit at a time and never repeat within a pack, so a hash lookup
     // replaces the linear scan; the entry is removed to keep the "consume once" property the
     // linear `swap_remove` version had.
-    let ast = ast.get_mut(&pack.id).and_then(|bodies| bodies.remove(owner));
+    let ast = ast
+        .get_mut(&pack.id)
+        .and_then(|bodies| bodies.remove(owner));
     Some(UnitOwned {
         name: name.clone(),
         signature: signature.clone(),
@@ -551,9 +676,14 @@ struct Unit<'a> {
 
 impl Unit<'_> {
     fn state(&self) -> BodyState {
-        self.ast
-            .as_ref()
-            .map_or(if self.has_body { BodyState::InFlight } else { BodyState::Ok }, |ast| ast.state)
+        self.ast.as_ref().map_or(
+            if self.has_body {
+                BodyState::InFlight
+            } else {
+                BodyState::Ok
+            },
+            |ast| ast.state,
+        )
     }
 
     fn source(&self, raw: bool) -> &[String] {
@@ -571,7 +701,9 @@ impl Unit<'_> {
             lines.push(format!("metadata {}", self.metadata));
         }
         match kind {
-            CodeViewKind::As if self.ast.is_none() && self.has_body => lines.push("// ActionScript unavailable".into()),
+            CodeViewKind::As if self.ast.is_none() && self.has_body => {
+                lines.push("// ActionScript unavailable".into())
+            }
             CodeViewKind::As => lines.extend_from_slice(self.source(raw_source)),
             CodeViewKind::RawPcode => lines.extend_from_slice(&self.code.raw),
             CodeViewKind::NormalizedPcode => lines.extend_from_slice(&self.code.normalized),
@@ -618,7 +750,11 @@ fn judge_unit(
             };
             let body = a.has_body != b.has_body || (change.raw && code_changed);
             if signature || metadata || body {
-                Some(SemanticVerdict::Changed { signature, metadata, body })
+                Some(SemanticVerdict::Changed {
+                    signature,
+                    metadata,
+                    body,
+                })
             } else if !opts.show_non_semantic {
                 *non_semantic_suppressed += 1;
                 None
@@ -655,9 +791,9 @@ fn select_code_views(
         CodeViewKind::NormalizedPcode
     };
     let needs_raw_view = (opts.script_mode == ScriptMode::Pcode || non_semantic)
-        && old
-            .zip(new)
-            .is_some_and(|(a, b)| a.source(true) == b.source(true) && change.raw && !change.metadata_drift);
+        && old.zip(new).is_some_and(|(a, b)| {
+            a.source(true) == b.source(true) && change.raw && !change.metadata_drift
+        });
     let semantic_pcode_only = opts.script_mode != ScriptMode::Pcode
         && body_changed
         && old
@@ -700,52 +836,55 @@ fn build_view_hunks(
         && !opts.show_non_semantic
         && !a.is_empty()
         && !b.is_empty())
-        .then(|| {
-            let shadowed = old.map_or_else(
-                || shared_shadowed("", &[], unit_signature(new), &b),
-                |unit| shared_shadowed(unit.signature, &a, unit_signature(new), &b),
-            );
-            (canonical_lines(&a, &shadowed), canonical_lines(&b, &shadowed))
-        });
+    .then(|| {
+        let shadowed = old.map_or_else(
+            || shared_shadowed("", &[], unit_signature(new), &b),
+            |unit| shared_shadowed(unit.signature, &a, unit_signature(new), &b),
+        );
+        (
+            canonical_lines(&a, &shadowed),
+            canonical_lines(&b, &shadowed),
+        )
+    });
     let (sim_a, sim_b): (&Vec<String>, &Vec<String>) = match fold.as_ref() {
         Some((old_keys, new_keys)) => (old_keys, new_keys),
         None => (&a, &b),
     };
-    let pcode_similarity_bps = if kind == CodeViewKind::As && sim_a != sim_b && !sim_a.is_empty() && !sim_b.is_empty() {
-        let prefix = sim_a.iter().zip(sim_b).take_while(|(x, y)| x == y).count();
-        let suffix = sim_a[prefix..]
-            .iter()
-            .rev()
-            .zip(sim_b[prefix..].iter().rev())
-            .take_while(|(x, y)| x == y)
-            .count();
-        let trivial_overlap = prefix + suffix;
-        let max_len = sim_a.len().max(sim_b.len());
-        let guaranteed_ok = (trivial_overlap as u64 * 10_000) / (max_len as u64) >= 7500;
-        if guaranteed_ok {
-            None
-        } else {
-            let min_len = sim_a.len().min(sim_b.len());
-            let max_possible = (min_len as u64 * 10_000) / (max_len as u64);
-            let as_low = max_possible < 7500 || pcode_similarity_bps(sim_a, sim_b) < 7500;
-            if as_low {
-                old.zip(new).and_then(|(a, b)| {
-                    let (a, b) = if pcode_run {
-                        (&a.code.raw, &b.code.raw)
-                    } else {
-                        (&a.code.normalized, &b.code.normalized)
-                    };
-                    let score = pcode_similarity_bps(a, b);
-                    (score >= 9000 && !a.is_empty() && !b.is_empty()).then_some(score)
-                })
-            } else {
+    let pcode_similarity_bps =
+        if kind == CodeViewKind::As && sim_a != sim_b && !sim_a.is_empty() && !sim_b.is_empty() {
+            let prefix = sim_a.iter().zip(sim_b).take_while(|(x, y)| x == y).count();
+            let suffix = sim_a[prefix..]
+                .iter()
+                .rev()
+                .zip(sim_b[prefix..].iter().rev())
+                .take_while(|(x, y)| x == y)
+                .count();
+            let trivial_overlap = prefix + suffix;
+            let max_len = sim_a.len().max(sim_b.len());
+            let guaranteed_ok = (trivial_overlap as u64 * 10_000) / (max_len as u64) >= 7500;
+            if guaranteed_ok {
                 None
+            } else {
+                let min_len = sim_a.len().min(sim_b.len());
+                let max_possible = (min_len as u64 * 10_000) / (max_len as u64);
+                let as_low = max_possible < 7500 || pcode_similarity_bps(sim_a, sim_b) < 7500;
+                if as_low {
+                    old.zip(new).and_then(|(a, b)| {
+                        let (a, b) = if pcode_run {
+                            (&a.code.raw, &b.code.raw)
+                        } else {
+                            (&a.code.normalized, &b.code.normalized)
+                        };
+                        let score = pcode_similarity_bps(a, b);
+                        (score >= 9000 && !a.is_empty() && !b.is_empty()).then_some(score)
+                    })
+                } else {
+                    None
+                }
             }
-        }
-    } else {
-        None
-    };
-    let align_locals = fold.is_some();
+        } else {
+            None
+        };
     let mut hunks = match fold.as_ref() {
         Some((old_keys, new_keys)) => diff_lines_by_key(
             &a,
@@ -754,14 +893,26 @@ fn build_view_hunks(
             new_keys,
             opts.context_lines,
             None,
-            align_locals,
+            Some(MaskStrategy::always(local_register_mask)),
         ),
-        None => diff_lines(&a, &b, opts.context_lines, None),
+        None => diff_lines_realigning(
+            &a,
+            &b,
+            opts.context_lines,
+            None,
+            MaskStrategy::on_wide_changes(local_register_mask),
+        ),
     };
     if fold.is_some() && hunks.is_empty() && a != b {
         // The keys folded every line while the text still differs (for example two spellings
         // of one update): never hide that, fall back to the raw alignment.
-        hunks = diff_lines(&a, &b, opts.context_lines, None);
+        hunks = diff_lines_realigning(
+            &a,
+            &b,
+            opts.context_lines,
+            None,
+            MaskStrategy::on_wide_changes(local_register_mask),
+        );
     }
     CodeViewDiff {
         kind,
@@ -781,32 +932,68 @@ fn compare_unit(
 ) -> Option<UnitDiff> {
     let name = new.or(old)?.name.to_owned();
     let degradation = fallback(old, new);
-    let verdict = judge_unit(old, new, &change, opts, degradation, non_semantic_suppressed)?;
+    let verdict = judge_unit(
+        old,
+        new,
+        &change,
+        opts,
+        degradation,
+        non_semantic_suppressed,
+    )?;
     let (kinds, fallback) = select_code_views(old, new, &change, opts, degradation, verdict);
     *fallback_to_pcode += usize::from(fallback.is_some());
     if !opts.include_hunks {
         // Verdict-only run (`--format stat` / `json-stat`): the counts and the flow above are
         // untouched, but no source text is rendered or diffed.
-        return Some(UnitDiff { name, verdict, views: Vec::new() });
+        return Some(UnitDiff {
+            name,
+            verdict,
+            views: Vec::new(),
+        });
     }
     let non_semantic = verdict == SemanticVerdict::NonSemantic;
     let views = kinds
         .into_iter()
         .map(|kind| build_view_hunks(old, new, kind, opts, non_semantic, fallback))
         .collect();
-    Some(UnitDiff { name, verdict, views })
+    Some(UnitDiff {
+        name,
+        verdict,
+        views,
+    })
 }
 
-fn pack_hunks(structure: Vec<FieldChange>, units: Vec<UnitDiff>, added: bool, opts: &DiffOptions) -> Vec<TextHunk> {
+fn pack_hunks(
+    structure: Vec<FieldChange>,
+    units: Vec<UnitDiff>,
+    added: bool,
+    opts: &DiffOptions,
+) -> Vec<TextHunk> {
     if !opts.include_hunks {
         return Vec::new();
     }
     let lines: Vec<_> = structure
         .into_iter()
-        .map(|field| format!("{}: {}", field.field, if added { field.new } else { field.old }))
+        .map(|field| {
+            format!(
+                "{}: {}",
+                field.field,
+                if added { field.new } else { field.old }
+            )
+        })
         .collect();
-    let (a, b) = if added { (&[][..], &lines[..]) } else { (&lines[..], &[][..]) };
-    let mut hunks = diff_lines(a, b, opts.context_lines, Some("structure".into()));
+    let (a, b) = if added {
+        (&[][..], &lines[..])
+    } else {
+        (&lines[..], &[][..])
+    };
+    let mut hunks = diff_lines_realigning(
+        a,
+        b,
+        opts.context_lines,
+        Some("structure".into()),
+        MaskStrategy::on_wide_changes(local_register_mask),
+    );
     hunks.extend(unit_hunks(units));
     hunks
 }
@@ -835,36 +1022,60 @@ fn unit_hunks(units: Vec<UnitDiff>) -> impl Iterator<Item = TextHunk> {
     })
 }
 
-fn record(key: String, language: ScriptLanguage, change: ScriptChange, frame_event_shifts: Vec<super::FrameEventShift>, report: &mut DiffReport) {
+fn record(
+    key: String,
+    language: ScriptLanguage,
+    change: ScriptChange,
+    frame_event_shifts: Vec<super::FrameEventShift>,
+    report: &mut DiffReport,
+) {
     match &change {
         ScriptChange::Added { .. } => report.summary.added += 1,
         ScriptChange::Removed { .. } => report.summary.removed += 1,
         ScriptChange::Modified { .. } => report.summary.modified += 1,
         ScriptChange::Renamed { .. } => report.summary.renamed += 1,
     }
-    report.scripts.push(ScriptDiff { key, language, change, frame_event_shifts });
+    report.scripts.push(ScriptDiff {
+        key,
+        language,
+        change,
+        frame_event_shifts,
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::{diff_swfs, CodeViewKind, DiffKind, ScriptMode, Swf};
-    use crate::abc::{ns_kind, pool, Abc, Class, Instance, MethodBody, MethodInfo, Script, Trait, TraitData};
+    use crate::abc::{
+        ns_kind, pool, Abc, Class, Instance, MethodBody, MethodInfo, Script, Trait, TraitData,
+    };
+    use crate::diff::{DiffLine, DiffOptions, ScriptChange, SemanticVerdict};
     use crate::tags::code;
     use crate::types::Rect;
     use crate::{Compression, SaveOptions, Tag};
-    use crate::diff::{DiffLine, DiffOptions, ScriptChange, SemanticVerdict};
 
     fn parsed(tags: Vec<Tag>) -> Swf {
         let mut tags = tags;
-        tags.extend([Tag::new(code::SHOW_FRAME, vec![]), Tag::new(code::END, vec![])]);
+        tags.extend([
+            Tag::new(code::SHOW_FRAME, vec![]),
+            Tag::new(code::END, vec![]),
+        ]);
         let bytes = Swf::new(
             10,
-            Rect { x_min: 0, x_max: 800, y_min: 0, y_max: 600 },
+            Rect {
+                x_min: 0,
+                x_max: 800,
+                y_min: 0,
+                y_max: 600,
+            },
             24.0,
             1,
             tags,
         )
-        .save(&SaveOptions { compression: Compression::None, encrypt: false })
+        .save(&SaveOptions {
+            compression: Compression::None,
+            encrypt: false,
+        })
         .unwrap();
         Swf::parse(&bytes).unwrap()
     }
@@ -918,7 +1129,10 @@ mod tests {
             traits: vec![Trait {
                 name: run_name,
                 attrs: 0,
-                data: TraitData::Method { disp_id: 0, method: run },
+                data: TraitData::Method {
+                    disp_id: 0,
+                    method: run,
+                },
                 metadata: vec![],
             }],
         });
@@ -927,7 +1141,10 @@ mod tests {
             traits: vec![Trait {
                 name: cls,
                 attrs: 0,
-                data: TraitData::Class { slot_id: 0, class: 0 },
+                data: TraitData::Class {
+                    slot_id: 0,
+                    class: 0,
+                },
                 metadata: vec![],
             }],
         });
@@ -976,16 +1193,21 @@ mod tests {
         assert_eq!(report.summary.modified, 1, "{report:#?}");
         let lines = body_hunk_lines(&report);
         assert!(
-            lines.iter().any(|(op, text)| *op == 1 && text.ends_with("pushbyte 7")),
+            lines
+                .iter()
+                .any(|(op, text)| *op == 1 && text.ends_with("pushbyte 7")),
             "{lines:?}"
         );
         assert!(
-            lines.iter().any(|(op, text)| *op == 2 && text.ends_with("pushbyte 8")),
+            lines
+                .iter()
+                .any(|(op, text)| *op == 2 && text.ends_with("pushbyte 8")),
             "{lines:?}"
         );
         // No line from either side's graph leaks into the other unit or side.
         assert!(
-            lines.iter().all(|(op, text)| *op == 0 || !text.contains("pushbyte 6") && !text.contains("pushbyte 9")),
+            lines.iter().all(|(op, text)| *op == 0
+                || !text.contains("pushbyte 6") && !text.contains("pushbyte 9")),
             "{lines:?}"
         );
 
@@ -996,8 +1218,19 @@ mod tests {
             panic!("{auto:#?}");
         };
         let names: Vec<_> = units.iter().map(|u| u.name.clone()).collect();
-        let unit = units.iter().find(|u| u.name == "static run").unwrap_or_else(|| panic!("run unit missing, names: {names:?}"));        assert!(matches!(unit.verdict, SemanticVerdict::Changed { body: true, .. }), "{unit:#?}");
-        let as_view = unit.views.iter().find(|v| v.kind == CodeViewKind::As).expect("as view");
+        let unit = units
+            .iter()
+            .find(|u| u.name == "static run")
+            .unwrap_or_else(|| panic!("run unit missing, names: {names:?}"));
+        assert!(
+            matches!(unit.verdict, SemanticVerdict::Changed { body: true, .. }),
+            "{unit:#?}"
+        );
+        let as_view = unit
+            .views
+            .iter()
+            .find(|v| v.kind == CodeViewKind::As)
+            .expect("as view");
         let as_lines: Vec<(u8, &str)> = as_view
             .hunks
             .iter()

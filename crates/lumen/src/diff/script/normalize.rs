@@ -11,6 +11,7 @@
 
 use std::collections::BTreeSet;
 
+use super::mask::identifier_prefix;
 use super::*;
 
 /// Whether a one-sided-matched structure pair is layout noise: compiler position metadata
@@ -75,9 +76,9 @@ pub(super) fn is_numeric_default_equiv(old: &str, new: &str, allow_slot_renumber
 pub(super) fn split_slot_suffix(value: &str) -> (&str, Option<&str>) {
     match value.rsplit_once(" [slot ") {
         Some((head, tail))
-            if tail
-                .strip_suffix(']')
-                .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())) =>
+            if tail.strip_suffix(']').is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            }) =>
         {
             (head, Some(tail))
         }
@@ -88,10 +89,16 @@ pub(super) fn split_slot_suffix(value: &str) -> (&str, Option<&str>) {
 /// The exact integer a rendered default token denotes, when it denotes one: integer-pool
 /// literals directly, and finite integral `double` bit patterns that round-trip through f64.
 pub(super) fn integer_value(token: &str) -> Option<i128> {
-    if let Some(inner) = token.strip_prefix("Integer(").and_then(|rest| rest.strip_suffix(')')) {
+    if let Some(inner) = token
+        .strip_prefix("Integer(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
         return inner.parse::<i64>().ok().map(i128::from);
     }
-    if let Some(inner) = token.strip_prefix("UInteger(").and_then(|rest| rest.strip_suffix(')')) {
+    if let Some(inner) = token
+        .strip_prefix("UInteger(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
         return inner.parse::<u64>().ok().map(i128::from);
     }
     let inner = token.strip_prefix("double(")?.strip_suffix(')')?;
@@ -120,8 +127,14 @@ pub(super) fn is_slot_renumber_only(old: &str, new: &str) -> bool {
     old_prefix == new_prefix && old_id != new_id
 }
 
-pub(super) fn equivalent(a: &Unit<'_>, b: &Unit<'_>, ast_healthy: bool, normalized: Option<bool>) -> bool {
-    if normalized == Some(false) || (normalized.is_none() && a.code.normalized == b.code.normalized) {
+pub(super) fn equivalent(
+    a: &Unit<'_>,
+    b: &Unit<'_>,
+    ast_healthy: bool,
+    normalized: Option<bool>,
+) -> bool {
+    if normalized == Some(false) || (normalized.is_none() && a.code.normalized == b.code.normalized)
+    {
         return true;
     }
     if !ast_healthy
@@ -239,7 +252,9 @@ fn scan_declarations(line: &str, in_block_comment: &mut bool, names: &mut BTreeS
 /// quote may be `§` for an escaped identifier; a backslash escape keeps the closing quote from
 /// ending the literal.
 fn skip_quoted(text: &str) -> &str {
-    let Some(quote) = text.chars().next() else { return text };
+    let Some(quote) = text.chars().next() else {
+        return text;
+    };
     let mut escaped = false;
     let len = text
         .char_indices()
@@ -316,7 +331,9 @@ fn skip_initializer<'a>(
             rest = &rest[2..];
             continue;
         }
-        let Some(ch) = rest.chars().next() else { return rest };
+        let Some(ch) = rest.chars().next() else {
+            return rest;
+        };
         if ch.is_alphanumeric() || matches!(ch, '_' | '$') {
             let ident = identifier_prefix(rest);
             let after = &rest[ident.len()..];
@@ -357,7 +374,9 @@ fn skip_initializer<'a>(
 /// Collects the binding of a `catch (`clause: `catch (e:Type)` declares `e`.
 fn collect_catch_binding<'a>(text: &'a str, names: &mut BTreeSet<String>) -> &'a str {
     let rest = text.trim_start();
-    let Some(inner) = rest.strip_prefix('(') else { return rest };
+    let Some(inner) = rest.strip_prefix('(') else {
+        return rest;
+    };
     let binding = inner.trim_start();
     if !is_declaration_start(binding) {
         return rest;
@@ -382,9 +401,10 @@ fn collect_function_params<'a>(
         let ident = identifier_prefix(rest);
         rest = rest[ident.len()..].trim_start();
     }
-    let Some(inner) = rest.strip_prefix('(') else { return rest };
-    collect_parameter_list(inner, in_block_comment, names)
-        .map_or(rest, |after| after)
+    let Some(inner) = rest.strip_prefix('(') else {
+        return rest;
+    };
+    collect_parameter_list(inner, in_block_comment, names).map_or(rest, |after| after)
 }
 
 /// Walks a parameter list up to its closing parenthesis and records the names that precede a
@@ -463,13 +483,11 @@ fn collect_parameter_list<'a>(
     None
 }
 
-pub(super) fn identifier_prefix(text: &str) -> &str {
-    text.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$')))
-        .map_or(text, |index| &text[..index])
-}
-
 pub(super) fn is_plain_identifier(text: &str) -> bool {
-    !text.is_empty() && text.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
 }
 
 pub(super) fn is_generated_local(name: &str) -> bool {
@@ -477,93 +495,6 @@ pub(super) fn is_generated_local(name: &str) -> bool {
     ["local", "param"]
         .iter()
         .any(|prefix| name.strip_prefix(prefix).is_some_and(digits))
-}
-
-/// One rendered line with every generated `local<N>` identifier replaced by `local#`, plus the
-/// numbers in appearance order; the block-comment state carries from line to line. `None` when
-/// no generated local appears outside a string literal or a comment: such a line needs no
-/// register-specific alignment.
-///
-/// This is only a secondary alignment key, used when a whole function's registers shifted
-/// (`localN` became `local(N+1)` after a temp appeared at the top of the body). A member after
-/// `.` that merely happens to be named `local<N>` is left alone, and the caller still decides
-/// whether the aligned pairs prove one global renumbering before folding anything.
-#[derive(Default)]
-pub(in crate::diff) struct LocalMasker {
-    block_comment: bool,
-}
-
-impl LocalMasker {
-    pub(in crate::diff) fn line(&mut self, line: &str) -> Option<(String, Vec<u32>)> {
-        let mut out = String::with_capacity(line.len());
-        let mut numbers = Vec::new();
-        let mut rest = line;
-        let mut previous: Option<char> = None;
-        while let Some(ch) = rest.chars().next() {
-            if self.block_comment {
-                let len = rest.find("*/").map_or(rest.len(), |index| index + 2);
-                out.push_str(&rest[..len]);
-                self.block_comment = len == rest.len();
-                rest = &rest[len..];
-                continue;
-            }
-            if rest.starts_with("//") {
-                out.push_str(rest);
-                break;
-            }
-            if rest.starts_with("/*") {
-                out.push_str("/*");
-                rest = &rest[2..];
-                self.block_comment = true;
-                continue;
-            }
-            if matches!(ch, '\'' | '"' | '§') {
-                let mut escaped = false;
-                let len = rest
-                    .char_indices()
-                    .skip(1)
-                    .find_map(|(index, c)| {
-                        let end = !escaped && c == ch;
-                        escaped = !escaped && c == '\\';
-                        end.then_some(index + c.len_utf8())
-                    })
-                    .unwrap_or(rest.len());
-                out.push_str(&rest[..len]);
-                rest = &rest[len..];
-                previous = Some(ch);
-                continue;
-            }
-            if ch.is_alphanumeric() || matches!(ch, '_' | '$') {
-                let len = identifier_prefix(rest).len();
-                let word = &rest[..len];
-                let after = &rest[len..];
-                if previous != Some('.') {
-                    if let Some(digits) = word
-                        .strip_prefix("local")
-                        .filter(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
-                    {
-                        if let Ok(number) = digits.parse::<u32>() {
-                            out.push_str("local#");
-                            numbers.push(number);
-                            rest = after;
-                            previous = Some('#');
-                            continue;
-                        }
-                    }
-                }
-                out.push_str(word);
-                rest = after;
-                previous = word.chars().last().or(Some(ch));
-                continue;
-            }
-            out.push(ch);
-            rest = &rest[ch.len_utf8()..];
-            if !ch.is_whitespace() {
-                previous = Some(ch);
-            }
-        }
-        (!numbers.is_empty()).then_some((out, numbers))
-    }
 }
 
 /// Implicit-receiver folding: `this.<member>` becomes `<member>` when the member is not a
@@ -582,7 +513,10 @@ pub(super) struct LineStripper<'a> {
 
 impl<'a> LineStripper<'a> {
     pub(super) fn new(shadowed: &'a BTreeSet<String>) -> Self {
-        Self { shadowed, block_comment: false }
+        Self {
+            shadowed,
+            block_comment: false,
+        }
     }
 
     pub(super) fn line(&mut self, line: &str) -> String {
@@ -631,7 +565,10 @@ impl<'a> LineStripper<'a> {
                     if let Some(after_dot) = after.strip_prefix('.') {
                         let ident_len = identifier_prefix(after_dot).len();
                         let ident = &after_dot[..ident_len];
-                        if !ident.is_empty() && !is_generated_local(ident) && !self.shadowed.contains(ident) {
+                        if !ident.is_empty()
+                            && !is_generated_local(ident)
+                            && !self.shadowed.contains(ident)
+                        {
                             out.push_str(ident);
                             rest = &after_dot[ident_len..];
                             previous = ident.chars().last();
@@ -673,7 +610,12 @@ pub(super) fn canonical_lines(lines: &[String], shadowed: &BTreeSet<String>) -> 
 /// their prefix/postfix/compound spellings compare equal **at the same position**. The
 /// comparison stays positional: that is what proves the bytecode order is unchanged (a
 /// statement moved across a branch is a real difference, not non-semantic noise).
-pub(super) fn as_lines_eq_ignoring_this(a_signature: &str, b_signature: &str, a: &[String], b: &[String]) -> bool {
+pub(super) fn as_lines_eq_ignoring_this(
+    a_signature: &str,
+    b_signature: &str,
+    a: &[String],
+    b: &[String],
+) -> bool {
     if a.len() != b.len() || a.is_empty() {
         return false;
     }
@@ -689,7 +631,12 @@ pub(super) fn as_lines_eq_ignoring_this(a_signature: &str, b_signature: &str, a:
 /// The shadowed-identifier set two rendered units share: the declared locals/parameters of
 /// both signatures and both bodies. Equivalence and hunk alignment fold the same spellings,
 /// so both passes take this set from one computation.
-pub(super) fn shared_shadowed(a_signature: &str, a: &[String], b_signature: &str, b: &[String]) -> BTreeSet<String> {
+pub(super) fn shared_shadowed(
+    a_signature: &str,
+    a: &[String],
+    b_signature: &str,
+    b: &[String],
+) -> BTreeSet<String> {
     let mut shadowed = declared_identifiers(a_signature, a);
     shadowed.extend(declared_identifiers(b_signature, b));
     shadowed
@@ -801,7 +748,8 @@ pub(super) fn structural_eq(a_lines: &[String], b_lines: &[String]) -> bool {
     // (`L0 -> L1`) does not break AST equivalence, while semantic changes to catch count,
     // type, var, or relative label topology are still caught.
     fn canonical_catches(lines: &[String]) -> Vec<String> {
-        let mut label_map: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        let mut label_map: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
         let mut out = Vec::new();
         for line in lines {
             if !line.starts_with("catch ") {
@@ -835,52 +783,13 @@ pub(super) fn structural_eq(a_lines: &[String], b_lines: &[String]) -> bool {
 mod non_semantic_tests {
     use std::collections::BTreeSet;
 
-    use super::{as_lines_eq_ignoring_this, canonical_lines, diff_lines_by_key, is_slot_renumber_only, LocalMasker};
+    use super::{
+        as_lines_eq_ignoring_this, canonical_lines, diff_lines_by_key, is_slot_renumber_only,
+    };
     use crate::diff::DiffLine;
 
     fn lines(values: &[&str]) -> Vec<String> {
         values.iter().copied().map(str::to_owned).collect()
-    }
-
-    /// Masks one line as a one-line view.
-    fn mask(line: &str) -> Option<(String, Vec<u32>)> {
-        LocalMasker::default().line(line)
-    }
-
-    #[test]
-    fn generated_locals_are_masked_outside_literals_comments_and_members() {
-        // A plain body: every number is kept in appearance order, and the line gets one key.
-        let (masked, numbers) = mask("   use(local2, local7);").expect("two generated locals");
-        assert_eq!(masked, "   use(local#, local#);");
-        assert_eq!(numbers, vec![2, 7]);
-
-        // Nothing generated: the caller must not use a mask key.
-        assert!(mask("   use(param1);").is_none());
-        assert!(mask("   trace(\"local3\");").is_none());
-        assert!(mask("   // local3 stays").is_none());
-        assert!(mask("   /** local3 */").is_none());
-
-        // A member that happens to be named `localN` is not a register.
-        assert!(mask("   obj.local3;").is_none());
-        // ... but a register next to one is still masked.
-        let (mixed, numbers) = mask("   obj.local3 = local4;").expect("one register");
-        assert_eq!(mixed, "   obj.local3 = local#;");
-        assert_eq!(numbers, vec![4]);
-
-        // A string next to a register keeps its text.
-        let (quoted, numbers) = mask("   trace(\"local9\", local5);").expect("one register");
-        assert_eq!(quoted, "   trace(\"local9\", local#);");
-        assert_eq!(numbers, vec![5]);
-
-        // A block comment opened on one line is documentation through the next: a `localN`
-        // inside it is not a register, so neither line contributes a mask key.
-        let mut masker = LocalMasker::default();
-        assert!(masker.line("   /* local3 here").is_none());
-        assert!(masker.line("      local4 too */").is_none());
-        // After the comment closes, a register on the same line is masked again.
-        let (closed, numbers) = masker.line("   /* x */ use(local6);").expect("one register");
-        assert_eq!(closed, "   /* x */ use(local#);");
-        assert_eq!(numbers, vec![6]);
     }
 
     fn eq(one: &[&str], two: &[&str]) -> bool {
@@ -919,11 +828,17 @@ mod non_semantic_tests {
         // parameter, so the receiver must not be stripped.
         let single =
             "method [attributes 0] \"demo:Demo/run\" (\"state\": QName(PackageNamespace(\"\"),\"String\")) -> * [flags 08]";
-        assert!(!eq_sig(single, &["return this.state;"], &["return state;"]), "a shadowed field name cannot be folded");
+        assert!(
+            !eq_sig(single, &["return this.state;"], &["return state;"]),
+            "a shadowed field name cannot be folded"
+        );
 
         // Every parameter in a multi-parameter signature shadows, not just the first.
         let multi = "method [attributes 0] \"demo:Demo/run\" (\"a\": QName(PackageNamespace(\"\"),\"int\"), \"state\": QName(PackageNamespace(\"\"),\"String\")) -> * [flags 08]";
-        assert!(!eq_sig(multi, &["return this.state;"], &["return state;"]), "the second parameter must shadow too");
+        assert!(
+            !eq_sig(multi, &["return this.state;"], &["return state;"]),
+            "the second parameter must shadow too"
+        );
         // A member no parameter names still folds.
         assert!(eq_sig(multi, &["return this.alpha;"], &["return alpha;"]));
 
@@ -945,7 +860,10 @@ mod non_semantic_tests {
             &["var state:String;", "return state;"],
         ));
         // `myvar` is not a `var` declaration; it must not shadow the field.
-        assert!(eq(&["myvar(state);", "return this.state;"], &["myvar(state);", "return state;"]));
+        assert!(eq(
+            &["myvar(state);", "return this.state;"],
+            &["myvar(state);", "return state;"]
+        ));
         // A `var` inside a string is not a declaration either.
         assert!(eq(
             &["trace(\"var state\");", "return this.state;"],
@@ -968,7 +886,12 @@ mod non_semantic_tests {
         ));
         // A `catch (`e:Type)` binding shadows.
         assert!(!eq(
-            &["try {", "} catch(error:Error) {", "   return this.error;", "}"],
+            &[
+                "try {",
+                "} catch(error:Error) {",
+                "   return this.error;",
+                "}"
+            ],
             &["try {", "} catch(error:Error) {", "   return error;", "}"],
         ));
         // Only a binding with a type is a catch binding.
@@ -980,19 +903,38 @@ mod non_semantic_tests {
         ));
         // An initializer containing a comma or a call does not hide the next declarator.
         assert!(!eq(
-            &["var a:int = f(1, 2), state:String = g(3);", "return this.state;"],
+            &[
+                "var a:int = f(1, 2), state:String = g(3);",
+                "return this.state;"
+            ],
             &["var a:int = f(1, 2), state:String = g(3);", "return state;"],
         ));
         // A nested function literal's parameter shadows inside its own body (and anywhere in
         // the unit, which is the conservative direction).
         assert!(!eq(
-            &["var cb = function (state:String):void {", "   return this.state;", "};"],
-            &["var cb = function (state:String):void {", "   return state;", "};"],
+            &[
+                "var cb = function (state:String):void {",
+                "   return this.state;",
+                "};"
+            ],
+            &[
+                "var cb = function (state:String):void {",
+                "   return state;",
+                "};"
+            ],
         ));
         // A `for (var i = 0; ...)` header declares `i`.
         assert!(!eq(
-            &["for (var index:int = 0; index < 3; index++) {", "   return this.index;", "}"],
-            &["for (var index:int = 0; index < 3; index++) {", "   return index;", "}"],
+            &[
+                "for (var index:int = 0; index < 3; index++) {",
+                "   return this.index;",
+                "}"
+            ],
+            &[
+                "for (var index:int = 0; index < 3; index++) {",
+                "   return index;",
+                "}"
+            ],
         ));
     }
 
@@ -1030,7 +972,10 @@ mod non_semantic_tests {
             "QName(PrivateNamespace(null,\"4\"),\"_combatData\") slot [attributes 0] QName(...CombatData) [slot 13]",
         ));
         // Same id is not a renumbering (and would have compared equal already).
-        assert!(!is_slot_renumber_only("QName(Pkg,\"Object\") [slot 10]", "QName(Pkg,\"Object\") [slot 10]"));
+        assert!(!is_slot_renumber_only(
+            "QName(Pkg,\"Object\") [slot 10]",
+            "QName(Pkg,\"Object\") [slot 10]"
+        ));
         // Different payload text is a real change, even if both carry ids.
         assert!(!is_slot_renumber_only(
             "QName(PackageNamespace(\"\"),\"Object\") [slot 7]",
@@ -1043,7 +988,11 @@ mod non_semantic_tests {
 
     #[test]
     fn canonical_keys_fold_in_hunk_noise_but_keep_real_edits() {
-        let old = lines(&["  if (x.id == _data.id) {", "    effectnm = effectnm - 1;", "  }"]);
+        let old = lines(&[
+            "  if (x.id == _data.id) {",
+            "    effectnm = effectnm - 1;",
+            "  }",
+        ]);
         let new = lines(&[
             "  if (x.id == this._data.id) {",
             "    --this.effectnm;",
@@ -1053,7 +1002,17 @@ mod non_semantic_tests {
         let shadowed = BTreeSet::new();
         let old_keys = canonical_lines(&old, &shadowed);
         let new_keys = canonical_lines(&new, &shadowed);
-        let hunks = diff_lines_by_key(&old, &new, &old_keys, &new_keys, 0, None, true);
+        let hunks = diff_lines_by_key(
+            &old,
+            &new,
+            &old_keys,
+            &new_keys,
+            0,
+            None,
+            Some(crate::diff::line_diff::MaskStrategy::always(
+                crate::diff::script::mask::local_register_mask,
+            )),
+        );
         let shown: Vec<_> = hunks.iter().flat_map(|hunk| &hunk.lines).collect();
         // Only the inserted statement survives; the receiver and update spellings are context.
         assert_eq!(shown.len(), 1, "{hunks:?}");
@@ -1083,7 +1042,10 @@ mod numeric_and_update_tests {
             &["--this.effectnm;", "if(this.effectnm <= 0)"],
         ));
         assert!(eq(
-            &["   this.totalCount = this.totalCount - 1;", "if(this.totalCount == 0)"],
+            &[
+                "   this.totalCount = this.totalCount - 1;",
+                "if(this.totalCount == 0)"
+            ],
             &["   --this.totalCount;", "if(this.totalCount == 0)"],
         ));
         // A moved update changes execution order: it stays a real difference.
@@ -1100,14 +1062,24 @@ mod numeric_and_update_tests {
 
     #[test]
     fn update_spellings_canonicalize_to_the_same_marker() {
-        for spelling in ["--this.effectnm;", "this.effectnm--;", "this.effectnm -= 1;", "this.effectnm = this.effectnm - 1;"] {
+        for spelling in [
+            "--this.effectnm;",
+            "this.effectnm--;",
+            "this.effectnm -= 1;",
+            "this.effectnm = this.effectnm - 1;",
+        ] {
             assert_eq!(
                 canonicalize_update(&super::LineStripper::new(&Default::default()).line(spelling)),
                 "\u{1}dec(effectnm);",
                 "{spelling}"
             );
         }
-        for spelling in ["++this.totalCount;", "this.totalCount++;", "this.totalCount += 1;", "this.totalCount = this.totalCount + 1;"] {
+        for spelling in [
+            "++this.totalCount;",
+            "this.totalCount++;",
+            "this.totalCount += 1;",
+            "this.totalCount = this.totalCount + 1;",
+        ] {
             assert_eq!(
                 canonicalize_update(&super::LineStripper::new(&Default::default()).line(spelling)),
                 "\u{1}inc(totalCount);",
@@ -1121,7 +1093,10 @@ mod numeric_and_update_tests {
     #[test]
     fn exact_integral_double_matches_the_integer_pool() {
         let prefix = "QName(PrivateNamespace(null,\"4\"),\"ballId\") slot [attributes 0] QName(PackageNamespace(\"\"),\"int\")";
-        let as_double = format!("{prefix} = double({:016x}) [slot 5]", 17039362.0f64.to_bits());
+        let as_double = format!(
+            "{prefix} = double({:016x}) [slot 5]",
+            17039362.0f64.to_bits()
+        );
         let as_int = format!("{prefix} = Integer(17039362) [slot 5]");
         assert!(is_numeric_default_equiv(&as_double, &as_int, false));
         assert!(is_numeric_default_equiv(&as_int, &as_double, false));
@@ -1138,7 +1113,10 @@ mod numeric_and_update_tests {
         // Different slot ids alone are not folded unless the caller allows an instance renumber.
         let other_slot = format!("{prefix} = Integer(17039362) [slot 6]");
         assert!(!is_numeric_default_equiv(&other_slot, &as_int, false));
-        assert!(is_numeric_default_equiv(&other_slot, &as_int, true), "combined instance renumber");
+        assert!(
+            is_numeric_default_equiv(&other_slot, &as_int, true),
+            "combined instance renumber"
+        );
         // A missing id on either side is a real layout difference, even for an instance slot.
         let no_slot = format!("{prefix} = Integer(17039362)");
         assert!(!is_numeric_default_equiv(&no_slot, &as_int, true));

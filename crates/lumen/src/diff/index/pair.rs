@@ -1,25 +1,20 @@
-//! Asset pairing and report emission.
+//! Asset pairing.
 //!
 //! Pairing runs in stages: named assets by symbol, then unnamed assets by payload hash, then
 //! by character ID, and finally by a single SymbolClass fallback. Every stage is reported as
-//! an [`Outcome`] so the emitted [`AssetDiff`] list is deterministic and mirrors under a
-//! swapped old/new pair.
+//! an [`Outcome`] so the emitted [`AssetDiff`](super::AssetDiff) list is deterministic and
+//! mirrors under a swapped old/new pair. Report emission lives in [`super::emit`].
 
-use std::cell::OnceCell;
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::export::Kind;
-use crate::render::Renderer;
-
-use crate::diff::util::diff_field_maps;
 
 use super::*;
-use crate::diff::line_diff::diff_lines;
 
 /// A pairing outcome with its report key, assigned before output filters run.
 pub(super) struct Paired<'a> {
-    key: String,
-    outcome: Outcome<'a>,
+    pub(super) key: String,
+    pub(super) outcome: Outcome<'a>,
 }
 
 pub(super) enum Outcome<'a> {
@@ -169,11 +164,9 @@ pub(super) fn pair_assets<'a>(
     let named_node_of = |side: &SideIndex<'_>, id: u16| -> Option<usize> {
         // A reference targets a sprite when the id carries a sprite definition with that
         // export name; duplicates share the bucket.
-        side.named
-            .iter()
-            .position(|((kind, _), entries)| {
-                *kind == Kind::Sprites && entries.iter().any(|e| e.id == Some(id))
-            })
+        side.named.iter().position(|((kind, _), entries)| {
+            *kind == Kind::Sprites && entries.iter().any(|e| e.id == Some(id))
+        })
     };
     for (bucket, key) in sprite_keys.iter().enumerate() {
         for entry in old.named.get(key).map_or(&[][..], Vec::as_slice) {
@@ -191,7 +184,10 @@ pub(super) fn pair_assets<'a>(
             }
         }
     }
-    for entry in old_unnamed_by_stage[3].iter().chain(new_unnamed_by_stage[3].iter()) {
+    for entry in old_unnamed_by_stage[3]
+        .iter()
+        .chain(new_unnamed_by_stage[3].iter())
+    {
         for child in sprite_references(entry.tag) {
             if let Some(node) = named_node_of(&old, child).or_else(|| named_node_of(&new, child)) {
                 deps[unnamed_node].insert(node);
@@ -202,11 +198,13 @@ pub(super) fn pair_assets<'a>(
     for (bucket, key) in sprite_keys.iter().enumerate() {
         for entry in old.named.get(key).map_or(&[][..], Vec::as_slice) {
             for child in sprite_references(entry.tag) {
-                let named_somewhere = named_node_of(&old, child).is_some()
-                    || named_node_of(&new, child).is_some();
+                let named_somewhere =
+                    named_node_of(&old, child).is_some() || named_node_of(&new, child).is_some();
                 if !named_somewhere
-                    && (old_unnamed_by_stage[3].iter().chain(new_unnamed_by_stage[3].iter()))
-                        .any(|e| e.id == Some(child))
+                    && (old_unnamed_by_stage[3]
+                        .iter()
+                        .chain(new_unnamed_by_stage[3].iter()))
+                    .any(|e| e.id == Some(child))
                 {
                     deps[bucket].insert(unnamed_node);
                 }
@@ -214,11 +212,13 @@ pub(super) fn pair_assets<'a>(
         }
         for entry in new.named.get(key).map_or(&[][..], Vec::as_slice) {
             for child in sprite_references(entry.tag) {
-                let named_somewhere = named_node_of(&old, child).is_some()
-                    || named_node_of(&new, child).is_some();
+                let named_somewhere =
+                    named_node_of(&old, child).is_some() || named_node_of(&new, child).is_some();
                 if !named_somewhere
-                    && (old_unnamed_by_stage[3].iter().chain(new_unnamed_by_stage[3].iter()))
-                        .any(|e| e.id == Some(child))
+                    && (old_unnamed_by_stage[3]
+                        .iter()
+                        .chain(new_unnamed_by_stage[3].iter()))
+                    .any(|e| e.id == Some(child))
                 {
                     deps[bucket].insert(unnamed_node);
                 }
@@ -503,7 +503,12 @@ pub(super) fn pair_assets<'a>(
         // canonicals for exactly the settled pairing.
         sprite_id_map = base_map.clone();
         let mut stage_next = base_next;
-        assign_stage_canonicals(round_pairs, &mut stage_next, &mut sprite_id_map, &mut round_outcomes);
+        assign_stage_canonicals(
+            round_pairs,
+            &mut stage_next,
+            &mut sprite_id_map,
+            &mut round_outcomes,
+        );
         let settled = converged;
         sprite_outcomes = round_outcomes;
         previous_pairs = Some(pair_key);
@@ -554,7 +559,9 @@ pub(super) fn pair_assets<'a>(
 /// Symmetric pair ordering key. Uses only round-stable fields (name, original file id, walk
 /// order): the normalized digest changes between fixpoint rounds, and folding it in would
 /// churn the canonical numbering forever.
-pub(super) fn entry_sym_key<'b>(e: &'b AssetEntry<'_>) -> (Kind, Option<&'b str>, Option<u16>, usize) {
+pub(super) fn entry_sym_key<'b>(
+    e: &'b AssetEntry<'_>,
+) -> (Kind, Option<&'b str>, Option<u16>, usize) {
     (e.kind, e.name.as_deref(), e.id, e.order)
 }
 
@@ -569,11 +576,19 @@ pub(super) fn assign_stage_canonicals<'a>(
     stage_pairs.sort_unstable_by(|(a1, b1), (a2, b2)| {
         let k1 = {
             let (ka, kb) = (entry_sym_key(a1), entry_sym_key(b1));
-            if ka <= kb { (ka, kb) } else { (kb, ka) }
+            if ka <= kb {
+                (ka, kb)
+            } else {
+                (kb, ka)
+            }
         };
         let k2 = {
             let (ka, kb) = (entry_sym_key(a2), entry_sym_key(b2));
-            if ka <= kb { (ka, kb) } else { (kb, ka) }
+            if ka <= kb {
+                (ka, kb)
+            } else {
+                (kb, ka)
+            }
         };
         k1.cmp(&k2)
     });
@@ -791,8 +806,16 @@ pub(super) fn pair_rekeyed_payloads<'a>(
         }
     }
     if old_left.is_empty() || new_left.is_empty() {
-        outcomes.extend(old_left.into_iter().map(|entry| Outcome::Removed(Box::new(entry))));
-        outcomes.extend(new_left.into_iter().map(|entry| Outcome::Added(Box::new(entry))));
+        outcomes.extend(
+            old_left
+                .into_iter()
+                .map(|entry| Outcome::Removed(Box::new(entry))),
+        );
+        outcomes.extend(
+            new_left
+                .into_iter()
+                .map(|entry| Outcome::Added(Box::new(entry))),
+        );
         return;
     }
 
@@ -908,73 +931,8 @@ pub(super) fn normalize_entry(entry: &mut AssetEntry<'_>, version: u8, side: Sid
         ),
         _ => return,
     };
-    (entry.hash, entry.bytes) =
-        hash_with_companions(hash, &entry.companions, Some((side, id_map)));
+    (entry.hash, entry.bytes) = hash_with_companions(hash, &entry.companions, Some((side, id_map)));
 }
-
-pub(super) fn emit_assets<'a>(
-    paired: Vec<Paired<'a>>,
-    old_swf: &'a Swf,
-    new_swf: &'a Swf,
-    id_map: &IdMap,
-    opts: &DiffOptions,
-    report: &mut DiffReport,
-) {
-    let old_renderer = OnceCell::new();
-    let new_renderer = OnceCell::new();
-    let old_version = old_swf.header.version;
-    let new_version = new_swf.header.version;
-
-    for Paired { key, outcome } in paired {
-        let entry = outcome.report_entry();
-        let kind = entry.kind;
-        if !includes(opts, DiffKind::Export(kind)) {
-            continue;
-        }
-        if opts.filter.is_some()
-            && !matches_filter(opts, &key)
-            && !matches_filter(opts, &base_key(entry))
-        {
-            match &outcome {
-                Outcome::Pair(old, _) if matches_filter(opts, &base_key(old)) => {}
-                _ => continue,
-            }
-        }
-        match outcome {
-            Outcome::Pair(mut old, mut new) => {
-                // Final normalization pass handles Button->Sprite and Sprite->Sprite references.
-                if matches!(old.kind, Kind::Buttons | Kind::Sprites) {
-                    normalize_entry(&mut old, old_version, Side::Old, id_map);
-                    normalize_entry(&mut new, new_version, Side::New, id_map);
-                }
-                compare_pair(
-                    &old,
-                    &new,
-                    key,
-                    opts,
-                    old_swf,
-                    new_swf,
-                    &old_renderer,
-                    &new_renderer,
-                    report,
-                );
-            }
-            Outcome::Removed(mut old) => {
-                if matches!(old.kind, Kind::Buttons | Kind::Sprites) {
-                    normalize_entry(&mut old, old_version, Side::Old, id_map);
-                }
-                record_removed(&old, key, report);
-            }
-            Outcome::Added(mut new) => {
-                if matches!(new.kind, Kind::Buttons | Kind::Sprites) {
-                    normalize_entry(&mut new, new_version, Side::New, id_map);
-                }
-                record_added(&new, key, report);
-            }
-        }
-    }
-}
-
 pub(super) fn sort_entries(entries: &mut [AssetEntry<'_>]) {
     entries.sort_by_key(|entry| (entry.id, entry.order));
 }
@@ -1001,192 +959,6 @@ fn sprite_references(tag: &Tag) -> Vec<u16> {
         .collect()
 }
 
-pub(super) fn lazy_text_lines<'a>(
-    entry: &AssetEntry<'a>,
-    side: &str,
-    swf: &'a Swf,
-    cell: &OnceCell<Renderer<'a>>,
-    warnings: &mut Vec<String>,
-) -> Option<Vec<String>> {
-    if !matches!(
-        entry.tag.code,
-        code::DEFINE_TEXT | code::DEFINE_TEXT2 | code::DEFINE_EDIT_TEXT
-    ) {
-        return None;
-    }
-    let renderer = cell.get_or_init(|| Renderer::new(swf));
-    match text_lines(entry.tag, renderer) {
-        Ok(lines) => Some(lines),
-        Err(error) => {
-            let path = entry
-                .path
-                .iter()
-                .map(usize::to_string)
-                .collect::<Vec<_>>()
-                .join(".");
-            warnings.push(format!(
-                "{side} {path} {}: text unavailable: {error}",
-                entry.tag.name()
-            ));
-            None
-        }
-    }
-}
-
-/// Emits `Modified`, `IdShifted`, or nothing for a paired asset.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn compare_pair<'a>(
-    old: &AssetEntry<'a>,
-    new: &AssetEntry<'a>,
-    key: String,
-    opts: &DiffOptions,
-    old_swf: &'a Swf,
-    new_swf: &'a Swf,
-    old_renderer: &OnceCell<Renderer<'a>>,
-    new_renderer: &OnceCell<Renderer<'a>>,
-    report: &mut DiffReport,
-) {
-    let kind = old.kind;
-    if old.hash == new.hash {
-        // A rename must be decided before the id check: an anonymous asset that gained a
-        // symbol name keeps its character id, so `old.id == new.id` would swallow the change.
-        if old.name != new.name {
-            record_renamed(kind, old, new, key, report);
-            return;
-        }
-        if old.id == new.id {
-            return;
-        }
-        let (Some(old_id), Some(new_id)) = (old.id, new.id) else {
-            return;
-        };
-        record_id_shifted(kind, old_id, new_id, &new.hash, key, opts, report);
-        return;
-    }
-    let old_meta = metadata_fields(old.tag, &old.companions);
-    let new_meta = metadata_fields(new.tag, &new.companions);
-    let details = diff_field_maps(&old_meta, &new_meta);
-    let text_hunks = if opts.include_hunks {
-        let old_text = lazy_text_lines(old, "old", old_swf, old_renderer, &mut report.warnings);
-        let new_text = lazy_text_lines(new, "new", new_swf, new_renderer, &mut report.warnings);
-        match (&old_text, &new_text) {
-            (Some(a), Some(b)) if a != b => diff_lines(a, b, opts.context_lines, None),
-            _ => Vec::new(),
-        }
-    } else {
-        // Verdict-only run: no asset text is rendered or diffed.
-        Vec::new()
-    };
-    // Decoding happens only here: the hashes differ, the asset is an image, and both sides
-    // parsed. A format that cannot be decoded leaves the comparison out and warns instead
-    // of failing the whole diff.
-    let image = if kind == Kind::Images {
-        match crate::diff::image::compare_images(old.tag, old.jpeg_tables, new.tag, new.jpeg_tables) {
-            Ok(image) => Some(image),
-            Err(error) => {
-                report
-                    .warnings
-                    .push(format!("{key}: image pixels unavailable: {error}"));
-                None
-            }
-        }
-    } else {
-        None
-    };
-    report.assets.push(AssetDiff {
-        kind,
-        key,
-        change: AssetChange::Modified {
-            old_id: old.id,
-            new_id: new.id,
-            old_hash: old.hash.clone(),
-            new_hash: new.hash.clone(),
-            old_bytes: old.bytes,
-            new_bytes: new.bytes,
-            details,
-            text_hunks,
-            image,
-        },
-    });
-    report.summary.modified += 1;
-}
-
-pub(super) fn record_id_shifted(
-    kind: Kind,
-    old_id: u16,
-    new_id: u16,
-    hash: &str,
-    key: String,
-    opts: &DiffOptions,
-    report: &mut DiffReport,
-) {
-    if opts.show_non_semantic {
-        report.assets.push(AssetDiff {
-            kind,
-            key,
-            change: AssetChange::IdShifted {
-                old_id,
-                new_id,
-                hash: hash.to_string(),
-            },
-        });
-        report.summary.modified += 1;
-    } else {
-        report.summary.non_semantic_suppressed += 1;
-    }
-}
-
-/// Emits one `Renamed` entry for a pair whose payload is byte identical but whose key moved.
-/// Both keys are kept because `key` alone is the new side's: a reader has to see what the asset
-/// used to be addressed by to recognise the rename.
-pub(super) fn record_renamed(
-    kind: Kind,
-    old: &AssetEntry<'_>,
-    new: &AssetEntry<'_>,
-    key: String,
-    report: &mut DiffReport,
-) {
-    report.assets.push(AssetDiff {
-        kind,
-        key,
-        change: AssetChange::Renamed {
-            old_key: base_key(old),
-            new_key: base_key(new),
-            old_id: old.id,
-            new_id: new.id,
-            hash: new.hash.clone(),
-            bytes: new.bytes,
-        },
-    });
-    report.summary.renamed += 1;
-}
-
-pub(super) fn record_removed(entry: &AssetEntry<'_>, key: String, report: &mut DiffReport) {
-    report.assets.push(AssetDiff {
-        kind: entry.kind,
-        key,
-        change: AssetChange::Removed {
-            old_id: entry.id,
-            old_hash: entry.hash.clone(),
-            old_bytes: entry.bytes,
-        },
-    });
-    report.summary.removed += 1;
-}
-
-pub(super) fn record_added(entry: &AssetEntry<'_>, key: String, report: &mut DiffReport) {
-    report.assets.push(AssetDiff {
-        kind: entry.kind,
-        key,
-        change: AssetChange::Added {
-            new_id: entry.id,
-            new_hash: entry.hash.clone(),
-            new_bytes: entry.bytes,
-        },
-    });
-    report.summary.added += 1;
-}
-
 pub(super) fn base_key(entry: &AssetEntry<'_>) -> String {
     entry.name.clone().unwrap_or_else(|| match entry.id {
         Some(id) => format!("{}:{}", entry.kind.dir(), id),
@@ -1203,7 +975,7 @@ impl<'a> Outcome<'a> {
         }
     }
 
-    fn report_entry(&self) -> &AssetEntry<'a> {
+    pub(super) fn report_entry(&self) -> &AssetEntry<'a> {
         match self {
             Self::Pair(_, new) | Self::Added(new) => new,
             Self::Removed(old) => old,
