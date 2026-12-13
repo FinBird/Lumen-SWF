@@ -10,8 +10,9 @@ use crate::asc::semantics::value::{KeyValuePair, KeylessValue, Value};
 use crate::asc::util::context::{Context, ContextRef};
 use crate::asc::util::errors::*;
 
-pub const GO_TO_CTOR_DEFINITION_HELP: &str = "__go_to_ctor_definition_help";
-pub const GO_TO_DEFINITION_HELP: &str = "__go_to_definition_help";
+// The canonical literals live with the classifier in `abc::metadata`; the evaluator emits
+// these markers and re-exports the names for its existing importers.
+pub use crate::abc::metadata::{GO_TO_CTOR_DEFINITION_HELP, GO_TO_DEFINITION_HELP};
 
 #[derive(Default)]
 pub struct MetaDataEvaluator {

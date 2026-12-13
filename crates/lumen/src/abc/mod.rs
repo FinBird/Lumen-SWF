@@ -2,6 +2,7 @@
 
 pub mod asm;
 pub mod decomp;
+pub mod metadata;
 pub mod names;
 pub mod opcodes;
 pub mod pcode;

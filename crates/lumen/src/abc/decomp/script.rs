@@ -14,6 +14,7 @@ use super::item::*;
 use super::method::{self, ClosureRecord, ConvertData, Converted, MethodReq, TRAIT_CLASS_INITIALIZER, TRAIT_INSTANCE_INITIALIZER, TRAIT_SCRIPT_INITIALIZER};
 use super::names::{Dotted, Idents};
 use super::writer::{ClosureCollector, Writer};
+use crate::abc::metadata::{classify_metadata, MetadataKind};
 use crate::abc::opcodes::Operand;
 use crate::abc::{instance_flags, method_flags, ns_kind, trait_attr, Abc, Multiname, Trait, TraitData};
 
@@ -299,6 +300,7 @@ impl<'c, 'a> Sp<'c, 'a> {
             cd: &self.cd,
             declaration_initializers: &self.declaration_initializers.values,
             absence_trustworthy,
+            ctx: Some(self.ctx),
         }
     }
 }
@@ -333,9 +335,15 @@ pub struct PackAst<'a> {
     cd: &'a ConvertData,
     declaration_initializers: &'a [DeclarationInitializerRecord],
     absence_trustworthy: bool,
+    ctx: Option<&'a Ctx<'a>>,
 }
 
 impl<'a> PackAst<'a> {
+    /// The conversion context for projecting a method body during diff inspection.
+    pub(crate) fn ctx(&self) -> Option<&'a Ctx<'a>> {
+        self.ctx
+    }
+
     /// Converted bodies in method order.
     pub fn methods(&self) -> impl Iterator<Item = (usize, &'a Result<Converted, String>)> + '_ {
         self.order.iter().map(|&m| (m, &self.convs[&m]))
@@ -537,13 +545,13 @@ fn holds_new_function(value: &It) -> bool {
 /// render prints the value only with its owning declaration, in whichever pack renders it, and
 /// an embed identifier allocated here would reorder the pool and change the printed names, and
 /// with them the paths of packs computed after this one.
-struct ProbeIdents<'a> {
+pub(crate) struct ProbeIdents<'a> {
     ids: &'a Idents,
     snapshot: Vec<(String, String)>,
 }
 
 impl<'a> ProbeIdents<'a> {
-    fn new(ids: &'a Idents) -> ProbeIdents<'a> {
+    pub(crate) fn new(ids: &'a Idents) -> ProbeIdents<'a> {
         ProbeIdents { ids, snapshot: ids.snapshot() }
     }
 }
@@ -1906,7 +1914,8 @@ fn metadata(ctx: &Ctx, t: &Trait, w: &mut Writer) {
     for &m in &t.metadata {
         let Some(md) = abc.metadata.get(m) else { continue };
         let name = abc.str(md.name);
-        if name == "__go_to_definition_help" || name == "__go_to_ctor_definition_help" {
+        let keys: Vec<&str> = md.keys.iter().map(|&k| abc.str(k)).collect();
+        if classify_metadata(name, &keys) == MetadataKind::CompilerLocation {
             continue;
         }
         w.append("[").append(&ctx.ids.print(name));
@@ -2263,6 +2272,7 @@ returnvoid"#);
             cd: &ConvertData::default(),
             declaration_initializers: &[],
             absence_trustworthy: true,
+            ctx: None,
         };
         assert!(matches!(ast.body_states().next().expect("the instance").1, BodyState::PrintPanic), "a root print panic is visible as PrintPanic, not Ok");
         assert_eq!(ast.body_states().nth(1).unwrap().1, BodyState::Ok);
@@ -2290,6 +2300,7 @@ returnvoid"#);
             cd: &ConvertData::default(),
             declaration_initializers: &[],
             absence_trustworthy: true,
+            ctx: None,
         };
         let states: Vec<(usize, BodyState)> = ast.body_states().map(|(b, s)| (b.method, s)).collect();
         assert!(matches!(states.iter().find(|(m, _)| *m == 8).map(|(_, s)| s), Some(BodyState::CfgFallbackEmpty)), "degradation outranks the print panic: {states:?}");
