@@ -28,6 +28,8 @@ use crate::names::Names;
 use crate::tags::{code, Tag, Timeline};
 use crate::Swf;
 
+#[cfg(test)]
+use crate::types::Matrix;
 
 use self::emit::emit_assets;
 use self::hash::*;
@@ -513,4 +515,403 @@ fn add_stream_sounds<'a>(swf: &'a Swf, index: &mut SideIndex<'a>, order: &mut us
     }
     let mut base_path = Vec::new();
     visit(&swf.timeline, &mut base_path, index, order, &mut 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diff::DiffSummary;
+    use crate::io::Writer;
+    use crate::types::Rect;
+    use crate::{Compression, SaveOptions};
+
+    fn parsed(rate: f32, mut tags: Vec<Tag>) -> Swf {
+        tags.push(Tag::new(code::SHOW_FRAME, vec![]));
+        tags.push(Tag::new(code::END, vec![]));
+        let swf = Swf::new(
+            10,
+            Rect {
+                x_min: 0,
+                x_max: 16000,
+                y_min: 0,
+                y_max: 12000,
+            },
+            rate,
+            1,
+            tags,
+        );
+        let bytes = swf
+            .save(&SaveOptions {
+                compression: Compression::None,
+                encrypt: false,
+            })
+            .unwrap();
+        Swf::parse(&bytes).unwrap()
+    }
+
+    fn binary(id: u16, data: &[u8]) -> Tag {
+        let mut body = id.to_le_bytes().to_vec();
+        body.extend([0; 4]);
+        body.extend_from_slice(data);
+        Tag::new(code::DEFINE_BINARY_DATA, body)
+    }
+
+    fn export_name(id: u16, name: &str) -> Tag {
+        let mut body = 1u16.to_le_bytes().to_vec();
+        body.extend(id.to_le_bytes());
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        Tag::new(code::EXPORT_ASSETS, body)
+    }
+
+    fn symbol_class(ids: &[(u16, &str)]) -> Tag {
+        let mut body = (ids.len() as u16).to_le_bytes().to_vec();
+        for &(id, name) in ids {
+            body.extend(id.to_le_bytes());
+            body.extend_from_slice(name.as_bytes());
+            body.push(0);
+        }
+        Tag::new(code::SYMBOL_CLASS, body)
+    }
+
+    fn serialize(tags: &[Tag]) -> Vec<u8> {
+        let mut writer = Writer::new();
+        for tag in tags {
+            tag.write(&mut writer);
+        }
+        writer.data
+    }
+
+    fn sprite(id: u16, children: Vec<Tag>) -> Tag {
+        let mut body = id.to_le_bytes().to_vec();
+        body.extend(1u16.to_le_bytes());
+        body.extend(serialize(&children));
+        Tag::new(code::DEFINE_SPRITE, body)
+    }
+
+    fn place(id: u16) -> Tag {
+        let mut body = vec![0x02];
+        body.extend(1u16.to_le_bytes());
+        body.extend(id.to_le_bytes());
+        Tag::new(code::PLACE_OBJECT2, body)
+    }
+
+    fn button(actions: &[u8]) -> Tag {
+        let mut body = 3u16.to_le_bytes().to_vec();
+        body.push(0);
+        body.extend_from_slice(actions);
+        Tag::new(code::DEFINE_BUTTON, body)
+    }
+
+    fn button2(actions: &[u8]) -> Tag {
+        let mut body = 3u16.to_le_bytes().to_vec();
+        body.push(0);
+        // ActionOffset is relative to the offset field at byte 3; conditions start at byte 6.
+        body.extend(3u16.to_le_bytes());
+        body.push(0);
+        body.extend(((actions.len() + 4) as u16).to_le_bytes());
+        body.extend(0u16.to_le_bytes());
+        body.extend_from_slice(actions);
+        Tag::new(code::DEFINE_BUTTON2, body)
+    }
+
+    fn report() -> DiffReport {
+        DiffReport {
+            summary: DiffSummary::default(),
+            header: Vec::new(),
+            swf: Vec::new(),
+            bindings: Vec::new(),
+            abc: Vec::new(),
+            assets: Vec::new(),
+            scripts: Vec::new(),
+            warnings: Vec::new(),
+            incomplete: Vec::new(),
+            mode: super::super::ReportMode::Semantic,
+            include_hunks: true,
+        }
+    }
+
+    fn run(old: &Swf, new: &Swf, opts: &DiffOptions) -> DiffReport {
+        let mut report = report();
+        diff_assets(old, new, opts, false, &mut report);
+        report
+    }
+
+    #[test]
+    fn header_and_named_binary_asset_changes() {
+        let old = parsed(
+            24.0,
+            vec![
+                binary(3, b"same"),
+                binary(7, b"old bytes"),
+                export_name(7, "payload"),
+            ],
+        );
+        let new = parsed(
+            30.0,
+            vec![
+                binary(4, b"same"),
+                binary(8, b"new bytes"),
+                export_name(8, "payload"),
+            ],
+        );
+        let report = run(&old, &new, &DiffOptions::default());
+        assert_eq!(report.header.len(), 1, "{report:#?}");
+        assert_eq!(
+            (report.header[0].old.as_str(), report.header[0].new.as_str()),
+            ("24", "30")
+        );
+        assert_eq!(report.summary.non_semantic_suppressed, 1);
+        assert_eq!(report.assets.len(), 1, "{report:#?}");
+        assert_eq!(report.assets[0].key, "payload");
+        assert!(matches!(
+            report.assets[0].change,
+            AssetChange::Modified {
+                old_id: Some(7),
+                new_id: Some(8),
+                ..
+            }
+        ));
+
+        let opts = DiffOptions {
+            kinds: [DiffKind::Export(Kind::BinaryData)].into(),
+            show_non_semantic: true,
+            ..Default::default()
+        };
+        let shown = run(&old, &new, &opts);
+        assert!(shown.header.is_empty());
+        assert!(shown.assets.iter().any(|asset| matches!(
+            &asset.change,
+            AssetChange::IdShifted {
+                old_id: 3,
+                new_id: 4,
+                ..
+            }
+        )));
+        assert_eq!(shown.summary.modified, 2);
+    }
+
+    #[test]
+    fn single_symbol_class_name_is_a_fallback_identity() {
+        let old = parsed(
+            24.0,
+            vec![binary(3, b"old"), symbol_class(&[(3, "assets.Pic")])],
+        );
+        let new = parsed(
+            24.0,
+            vec![binary(9, b"new"), symbol_class(&[(9, "assets.Pic")])],
+        );
+        let report = run(&old, &new, &DiffOptions::default());
+        assert!(report.header.is_empty());
+        assert_eq!(report.assets.len(), 1, "{report:#?}");
+        assert_eq!(report.assets[0].key, "assets.Pic");
+        assert!(matches!(
+            report.assets[0].change,
+            AssetChange::Modified {
+                old_id: Some(3),
+                new_id: Some(9),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn sprite_timeline_ignores_actions_and_nested_definitions_but_sees_placements() {
+        let old = parsed(
+            24.0,
+            vec![sprite(
+                5,
+                vec![
+                    Tag::new(code::DO_ACTION, b"a".to_vec()),
+                    Tag::new(code::DEFINE_SHAPE, vec![1, 2, 3]),
+                ],
+            )],
+        );
+        let new = parsed(
+            24.0,
+            vec![sprite(
+                5,
+                vec![
+                    Tag::new(code::DO_ACTION, b"longer".to_vec()),
+                    Tag::new(code::DEFINE_SHAPE, vec![9, 9, 9]),
+                ],
+            )],
+        );
+        let report = run(&old, &new, &DiffOptions::default());
+        assert!(
+            report
+                .assets
+                .iter()
+                .all(|asset| asset.kind != Kind::Sprites),
+            "{report:#?}"
+        );
+
+        let old = parsed(24.0, vec![sprite(5, vec![place(1)])]);
+        let new = parsed(24.0, vec![sprite(5, vec![place(2)])]);
+        let report = run(&old, &new, &DiffOptions::default());
+        assert!(report.assets.iter().any(|asset| {
+            asset.kind == Kind::Sprites
+                && asset.key == "sprites:5"
+                && matches!(
+                    asset.change,
+                    AssetChange::Modified {
+                        old_id: Some(5),
+                        new_id: Some(5),
+                        ..
+                    }
+                )
+        }));
+    }
+
+    #[test]
+    fn button_actions_do_not_change_the_display_payload() {
+        let old = parsed(24.0, vec![button(b"a"), button2(b"a")]);
+        let new = parsed(24.0, vec![button(b"much longer"), button2(b"much longer")]);
+        let report = run(&old, &new, &DiffOptions::default());
+        assert!(
+            report
+                .assets
+                .iter()
+                .all(|asset| asset.kind != Kind::Buttons),
+            "{report:#?}"
+        );
+    }
+
+    #[test]
+    fn root_placements_are_a_frame_timeline_change() {
+        let old = parsed(24.0, vec![place(1)]);
+        let new = parsed(24.0, vec![place(2)]);
+        let report = run(&old, &new, &DiffOptions::default());
+        assert!(report.assets.iter().any(|asset| {
+            asset.kind == Kind::Frames
+                && asset.key == "frames:root"
+                && matches!(
+                    asset.change,
+                    AssetChange::Modified {
+                        old_id: None,
+                        new_id: None,
+                        ..
+                    }
+                )
+        }));
+    }
+
+    #[test]
+    fn stream_sound_blocks_are_a_sound_asset() {
+        let head = || Tag::new(code::SOUND_STREAM_HEAD, vec![0, 0, 0, 0, 0, 0]);
+        let old = parsed(
+            24.0,
+            vec![head(), Tag::new(code::SOUND_STREAM_BLOCK, b"a".to_vec())],
+        );
+        let new = parsed(
+            24.0,
+            vec![
+                head(),
+                Tag::new(code::SOUND_STREAM_BLOCK, b"longer".to_vec()),
+            ],
+        );
+        let report = run(&old, &new, &DiffOptions::default());
+        assert!(report.assets.iter().any(|asset| {
+            asset.kind == Kind::Sounds
+                && asset.key == "sounds:stream:1"
+                && matches!(
+                    asset.change,
+                    AssetChange::Modified {
+                        old_id: None,
+                        new_id: None,
+                        ..
+                    }
+                )
+        }));
+    }
+
+    #[test]
+    fn composite_child_ids_rewrite_through_id_map() {
+        let w_bmp = |id: u16| {
+            let mut body = id.to_le_bytes().to_vec();
+            body.extend([3u8, 1, 0, 1, 0, 0]);
+            Tag::new(code::DEFINE_BITS_LOSSLESS, body)
+        };
+        let make_shape = |id: u16, bmp_id: u16| {
+            let mut w = Writer::new();
+            w.u16(id);
+            Rect {
+                x_min: 0,
+                x_max: 200,
+                y_min: 0,
+                y_max: 200,
+            }
+            .write(&mut w);
+            w.u8(1); // 1 fill style
+            w.u8(0x41); // clipped bitmap fill
+            w.u16(bmp_id);
+            Matrix::IDENTITY.write(&mut w);
+            w.u8(0); // 0 line styles
+            w.ub(4, 1);
+            w.ub(4, 0);
+            w.ub(1, 0);
+            w.ub(5, 0); // EndShapeRecord
+            w.flush_bits();
+            Tag::new(code::DEFINE_SHAPE, w.data)
+        };
+        let make_button = |id: u16, shape_id: u16| {
+            let mut w = Writer::new();
+            w.u16(id);
+            w.u8(0x01); // up state
+            w.u16(shape_id);
+            w.u16(1); // depth
+            Matrix::IDENTITY.write(&mut w);
+            w.u8(0); // end of button records
+            w.u8(0); // end of actions
+            Tag::new(code::DEFINE_BUTTON, w.data)
+        };
+        let old = parsed(24.0, vec![w_bmp(1), make_shape(2, 1), make_button(3, 2)]);
+        let new = parsed(
+            24.0,
+            vec![w_bmp(11), make_shape(12, 11), make_button(13, 12)],
+        );
+
+        let report = run(&old, &new, &DiffOptions::default());
+        assert!(report.assets.is_empty(), "{report:#?}");
+        assert_eq!(report.summary.non_semantic_suppressed, 3);
+
+        let shown = run(
+            &old,
+            &new,
+            &DiffOptions {
+                show_non_semantic: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(shown.assets.len(), 3, "{shown:#?}");
+        assert!(shown
+            .assets
+            .iter()
+            .all(|a| matches!(a.change, AssetChange::IdShifted { .. })));
+    }
+
+    #[test]
+    fn free_character_is_timeline_relevant_and_orphan_companion_warns() {
+        let orphan = Tag::new(code::DEFINE_SCALING_GRID, vec![1]);
+        let old = parsed(
+            24.0,
+            vec![
+                orphan,
+                Tag::new(code::FREE_CHARACTER, 1u16.to_le_bytes().to_vec()),
+            ],
+        );
+        let new = parsed(
+            24.0,
+            vec![Tag::new(code::FREE_CHARACTER, 2u16.to_le_bytes().to_vec())],
+        );
+        let report = run(&old, &new, &DiffOptions::default());
+        assert!(report
+            .assets
+            .iter()
+            .any(|a| a.kind == Kind::Frames && a.key == "frames:root"));
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.contains("old companion") && w.contains("no character id")));
+    }
 }

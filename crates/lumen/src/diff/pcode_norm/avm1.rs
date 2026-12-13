@@ -644,3 +644,180 @@ fn format_define_function2(f: &DefineFunction2) -> String {
         escape_pcode(&f.name)
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::action::read_action_list;
+
+    /// A source part: labels carry no bytes, jumps get their fixed offsets in a second pass.
+    enum Part<'a> {
+        Label(&'a str),
+        Jump(&'a str),
+        If(&'a str),
+        Raw(Vec<u8>),
+    }
+
+    fn assemble(parts: &[Part<'_>]) -> Vec<u8> {
+        let mut labels: HashMap<&str, u64> = HashMap::new();
+        let mut address = 0u64;
+        for part in parts {
+            match part {
+                Part::Label(name) => {
+                    labels.insert(*name, address);
+                }
+                Part::Jump(_) | Part::If(_) => address += 5,
+                Part::Raw(bytes) => address += bytes.len() as u64,
+            }
+        }
+        let mut out = Vec::new();
+        for part in parts {
+            match part {
+                Part::Label(_) => {}
+                Part::Jump(target) | Part::If(target) => {
+                    let target = *target;
+                    let offset = labels[target] as i64 - out.len() as i64 - 5;
+                    let code = if matches!(part, Part::Jump(_)) { 0x99 } else { 0x9d };
+                    out.extend_from_slice(&[code, 0x02, 0x00]);
+                    out.extend_from_slice(&(offset as i16).to_le_bytes());
+                }
+                Part::Raw(bytes) => out.extend_from_slice(bytes),
+            }
+        }
+        out
+    }
+
+    fn cpool_bytes(strings: &[&str]) -> Vec<u8> {
+        let mut content = Vec::new();
+        content.extend_from_slice(&(strings.len() as u16).to_le_bytes());
+        for s in strings {
+            content.extend_from_slice(s.as_bytes());
+            content.push(0);
+        }
+        let mut out = vec![0x88];
+        out.extend_from_slice(&(content.len() as u16).to_le_bytes());
+        out.extend_from_slice(&content);
+        out
+    }
+
+    fn push_const_bytes(indices: &[u8]) -> Vec<u8> {
+        let mut content = Vec::new();
+        for &i in indices {
+            content.push(8);
+            content.push(i);
+        }
+        let mut out = vec![0x96];
+        out.extend_from_slice(&(content.len() as u16).to_le_bytes());
+        out.extend_from_slice(&content);
+        out
+    }
+
+    fn define_function_bytes(name: &str, body_size: u16) -> Vec<u8> {
+        let mut content = Vec::new();
+        content.extend_from_slice(name.as_bytes());
+        content.push(0);
+        content.extend_from_slice(&0u16.to_le_bytes());
+        content.extend_from_slice(&body_size.to_le_bytes());
+        let mut out = vec![0x9b];
+        out.extend_from_slice(&(content.len() as u16).to_le_bytes());
+        out.extend_from_slice(&content);
+        out
+    }
+
+    fn normalized_lines(bytes: &[u8]) -> Vec<String> {
+        let list = read_action_list(bytes, 0, bytes.len(), 6);
+        format_as2_pcode(&list, false, None)
+    }
+
+    #[test]
+    fn same_pool_on_every_path_resolves_the_literal() {
+        // Both the taken and the fallthrough edge reach the one `ConstantPool`.
+        let bytes = assemble(&[
+            Part::If("pool"),
+            Part::Jump("pool"),
+            Part::Label("pool"),
+            Part::Raw(cpool_bytes(&["alpha"])),
+            Part::Raw(push_const_bytes(&[0])),
+            Part::Raw(vec![0x00]),
+        ]);
+        let lines = normalized_lines(&bytes);
+        assert!(lines.iter().any(|l| l == "Push \"alpha\""), "{lines:?}");
+    }
+
+    #[test]
+    fn differing_pools_at_a_merge_keep_the_index() {
+        // Taken edge reaches pool ["beta"], fallthrough reaches ["alpha"], then both merge.
+        let bytes = assemble(&[
+            Part::If("beta"),
+            Part::Raw(cpool_bytes(&["alpha"])),
+            Part::Jump("merge"),
+            Part::Label("beta"),
+            Part::Raw(cpool_bytes(&["beta"])),
+            Part::Label("merge"),
+            Part::Raw(push_const_bytes(&[0])),
+            Part::Raw(vec![0x00]),
+        ]);
+        let lines = normalized_lines(&bytes);
+        assert!(lines.iter().any(|l| l == "Push constant0"), "{lines:?}");
+        assert!(
+            !lines.iter().any(|l| l.starts_with("Push \"")),
+            "an ambiguous merge must not pick a pool: {lines:?}"
+        );
+        for value in ["alpha", "beta"] {
+            assert!(lines.iter().any(|l| l.starts_with("ConstantPool ") && l.contains(value)), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn branchless_pool_reorder_with_synced_indices_stays_equivalent() {
+        let make = |pool: &[&str], indices: &[u8]| {
+            assemble(&[
+                Part::Raw(cpool_bytes(pool)),
+                Part::Raw(push_const_bytes(indices)),
+                Part::Raw(vec![0x17, 0x17, 0x00]),
+            ])
+        };
+        let old = make(&["alpha", "beta"], &[0, 1]);
+        let new = make(&["beta", "alpha"], &[1, 0]);
+        let a = normalized_lines(&old);
+        let b = normalized_lines(&new);
+        assert_eq!(a, b, "{a:?} != {b:?}");
+        assert!(a.iter().any(|l| l == "Push \"alpha\", \"beta\""), "{a:?}");
+    }
+
+    #[test]
+    fn function_body_inherits_its_definition_pool_without_leaks() {
+        let body_pool = cpool_bytes(&["inner"]);
+        let body_push = push_const_bytes(&[0]);
+        let body_size = (body_pool.len() + body_push.len() + 1) as u16;
+        let bytes = assemble(&[
+            Part::Raw(cpool_bytes(&["outer"])),
+            Part::Raw(push_const_bytes(&[0])),
+            Part::Raw(define_function_bytes("f", body_size)),
+            Part::Raw(body_pool),
+            Part::Raw(body_push),
+            Part::Raw(vec![0x00]),
+            Part::Raw(cpool_bytes(&["after"])),
+            Part::Raw(push_const_bytes(&[0])),
+            Part::Raw(vec![0x00]),
+        ]);
+        let lines = normalized_lines(&bytes);
+        assert_eq!(lines.iter().filter(|l| l.as_str() == "Push \"outer\"").count(), 1, "{lines:?}");
+        assert_eq!(lines.iter().filter(|l| l.as_str() == "Push \"inner\"").count(), 1, "{lines:?}");
+        assert_eq!(lines.iter().filter(|l| l.as_str() == "Push \"after\"").count(), 1, "{lines:?}");
+    }
+
+    #[test]
+    fn unknown_action_abstains_downstream() {
+        // 0x82 is not a decoded action: its pool effect and control flow are unknown.
+        let bytes = assemble(&[
+            Part::Raw(cpool_bytes(&["alpha"])),
+            Part::Raw(vec![0x82, 0x01, 0x00, 0xff]),
+            Part::Raw(push_const_bytes(&[0])),
+            Part::Raw(vec![0x00]),
+        ]);
+        let lines = normalized_lines(&bytes);
+        assert!(lines.iter().any(|l| l == "Push constant0"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("ConstantPool ") && l.contains("alpha")), "{lines:?}");
+    }
+}

@@ -369,3 +369,33 @@ impl SlotTracker {
         SlotSource::Other
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{SlotSource, SlotTracker};
+
+    #[test]
+    fn tracker_discards_only_available_arguments() {
+        let mut tracker = SlotTracker::default();
+        tracker.start();
+        tracker.step(0xd0, &[]);
+        assert!(tracker.step(0x43, &[1, i64::from(u32::MAX >> 2)]) == SlotSource::Other);
+        assert_eq!(tracker.stack.len(), 1);
+    }
+
+    #[test]
+    fn tracker_forgets_scope_and_locals_at_merges() {
+        let mut tracker = SlotTracker::default();
+        tracker.start();
+        tracker.step(0x64, &[]);
+        tracker.step(0x30, &[]);
+        tracker.step(0xd0, &[]);
+        tracker.step(0x30, &[]);
+        assert!(tracker.step(0x65, &[1]) == SlotSource::This);
+        tracker.step(0x57, &[]);
+        tracker.step(0xd5, &[]);
+        tracker.reset();
+        assert!(tracker.step(0xd1, &[]) == SlotSource::Other);
+        assert!(tracker.step(0x65, &[1]) == SlotSource::Other);
+    }
+}

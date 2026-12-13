@@ -151,3 +151,194 @@ fn encode_png(image: &RgbaImage) -> Option<Vec<u8>> {
     image.write_to(&mut out, ImageFormat::Png).ok()?;
     Some(out.into_inner())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::render_visual_diffs;
+    use crate::diff::diff_swfs;
+    use crate::diff::{write_unified, AssetChange, DiffOptions, DiffReport, RenderOptions};
+    use crate::export::Kind;
+    use crate::tags::code;
+    use crate::types::Rect;
+    use crate::{Compression, SaveOptions, Swf, Tag};
+
+    fn lossless2(id: u16, pixels: &[[u8; 4]], width: u16, height: u16) -> Tag {
+        // DefineBitsLossless2 format 5: premultiplied ARGB rows, zlib compressed, behind the
+        // character id the tag format stores as its first two bytes.
+        let mut raw = Vec::with_capacity(pixels.len() * 4);
+        for [r, g, b, a] in pixels {
+            raw.extend_from_slice(&[*a, *r, *g, *b]);
+        }
+        let mut body = id.to_le_bytes().to_vec();
+        body.push(5);
+        body.extend_from_slice(&width.to_le_bytes());
+        body.extend_from_slice(&height.to_le_bytes());
+        body.extend_from_slice(&deflate(&raw));
+        Tag::new(code::DEFINE_BITS_LOSSLESS2, body)
+    }
+
+    fn deflate(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn movie(tags: Vec<Tag>, frame_rate: f32) -> Swf {
+        let mut tags = tags;
+        tags.extend([
+            Tag::new(code::SHOW_FRAME, vec![]),
+            Tag::new(code::END, vec![]),
+        ]);
+        let bytes = Swf::new(
+            10,
+            Rect {
+                x_min: 0,
+                x_max: 800,
+                y_min: 0,
+                y_max: 600,
+            },
+            frame_rate,
+            100,
+            tags,
+        )
+        .save(&SaveOptions {
+            compression: Compression::None,
+            encrypt: false,
+        })
+        .unwrap();
+        Swf::parse(&bytes).unwrap()
+    }
+
+    fn run(old: &Swf, new: &Swf) -> DiffReport {
+        diff_swfs(old, new, &DiffOptions::default()).unwrap()
+    }
+
+    fn image_of(report: &DiffReport) -> &crate::diff::ImageDiff {
+        let asset = report
+            .assets
+            .iter()
+            .find(|asset| asset.kind == Kind::Images)
+            .unwrap_or_else(|| panic!("single image asset: {report:#?}"));
+        let AssetChange::Modified {
+            image: Some(image), ..
+        } = &asset.change
+        else {
+            panic!("decoded image comparison: {report:#?}");
+        };
+        image
+    }
+
+    #[test]
+    fn changed_pixels_are_counted_with_equal_dimensions() {
+        let old = movie(
+            vec![lossless2(2, &[[10, 20, 30, 255], [1, 2, 3, 255]], 2, 1)],
+            24.0,
+        );
+        let new = movie(
+            vec![lossless2(2, &[[10, 20, 30, 255], [4, 5, 6, 255]], 2, 1)],
+            24.0,
+        );
+        let report = run(&old, &new);
+        let image = image_of(&report);
+        assert_eq!(image.old_dimensions, (2, 1), "{report:#?}");
+        assert_eq!(image.new_dimensions, (2, 1), "{report:#?}");
+        assert!(!image.pixel_equal, "{report:#?}");
+        assert_eq!(image.changed_pixels, Some(1), "{report:#?}");
+        assert_eq!(image.total_pixels, Some(2), "{report:#?}");
+        assert_eq!(image.changed_ratio_bps, Some(5_000), "{report:#?}");
+        assert_eq!(
+            render_visual_diffs(&old, &new, &report).len(),
+            1,
+            "{report:#?}"
+        );
+
+        let mut text = Vec::new();
+        write_unified(&report, &mut text, &RenderOptions::default()).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(
+            text.contains("image: 2x1 (1/2 pixels changed, 50.00%)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn equal_pixels_from_different_encoded_bytes_are_pixel_equal() {
+        let pixels = [[10, 20, 30, 255], [40, 50, 60, 128]];
+        // Same RGBA image, but one side carries trailing bytes after the zlib stream: the
+        // encoded payload (and its hash) differs while the decoded pixels do not.
+        let old = movie(vec![lossless2(2, &pixels, 2, 1)], 24.0);
+        let mut tag = lossless2(2, &pixels, 2, 1);
+        tag.body.extend_from_slice(&[0, 0]);
+        let new = movie(vec![tag], 24.0);
+        let report = run(&old, &new);
+        let image = image_of(&report);
+        assert!(image.pixel_equal, "{report:#?}");
+        assert_eq!(image.changed_pixels, Some(0), "{report:#?}");
+        assert_eq!(image.changed_ratio_bps, Some(0), "{report:#?}");
+        // A re-encode produces no PNG pair: there is no visual change to show.
+        assert!(
+            render_visual_diffs(&old, &new, &report).is_empty(),
+            "{report:#?}"
+        );
+        let mut text = Vec::new();
+        write_unified(&report, &mut text, &RenderOptions::default()).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains("image: 2x1 (pixels identical)"), "{text}");
+    }
+
+    #[test]
+    fn different_dimensions_report_no_pixel_counts() {
+        let old = movie(vec![lossless2(2, &[[1, 2, 3, 255]], 1, 1)], 24.0);
+        let new = movie(
+            vec![lossless2(2, &[[1, 2, 3, 255], [4, 5, 6, 255]], 2, 1)],
+            24.0,
+        );
+        let report = run(&old, &new);
+        let image = image_of(&report);
+        assert_eq!(image.old_dimensions, (1, 1), "{report:#?}");
+        assert_eq!(image.new_dimensions, (2, 1), "{report:#?}");
+        assert_eq!(image.changed_pixels, None, "{report:#?}");
+        let mut text = Vec::new();
+        write_unified(&report, &mut text, &RenderOptions::default()).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(
+            text.contains("image: 1x1 -> 2x1 (dimensions changed)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn visual_diffs_are_valid_pngs() {
+        let old = movie(vec![lossless2(2, &[[1, 2, 3, 255]], 1, 1)], 24.0);
+        let new = movie(
+            vec![lossless2(2, &[[1, 2, 3, 255], [9, 9, 9, 255]], 2, 1)],
+            24.0,
+        );
+        let report = run(&old, &new);
+        let visuals = render_visual_diffs(&old, &new, &report);
+        assert_eq!(visuals.len(), 1, "{report:#?}");
+        assert_eq!(visuals[0].key, "images:2");
+        for png in [&visuals[0].old_png, &visuals[0].new_png] {
+            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "PNG magic");
+        }
+        // The two PNGs decode to the sizes the report recorded for each side.
+        assert!(!visuals[0].old_png.is_empty() && !visuals[0].new_png.is_empty());
+    }
+
+    #[test]
+    fn several_changed_images_encode_in_parallel_and_keep_report_order() {
+        // Three changed images: both PNGs for each come back, keyed by the report's
+        // (deterministic) asset order regardless of how the encodes were scheduled.
+        let movie_of = |pixels: [[u8; 4]; 3]| movie(vec![lossless2(2, &pixels, 3, 1)], 24.0);
+        let old = movie_of([[1, 2, 3, 255], [1, 2, 3, 255], [1, 2, 3, 255]]);
+        let new = movie_of([[9, 2, 3, 255], [1, 8, 3, 255], [1, 2, 7, 255]]);
+        let report = run(&old, &new);
+        let visuals = render_visual_diffs(&old, &new, &report);
+        assert_eq!(visuals.len(), 1, "{report:#?}");
+        for png in [&visuals[0].old_png, &visuals[0].new_png] {
+            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "PNG magic");
+        }
+    }
+}

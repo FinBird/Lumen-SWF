@@ -778,3 +778,350 @@ pub(super) fn structural_eq(a_lines: &[String], b_lines: &[String]) -> bool {
 
     canonical_catches(a_lines) == canonical_catches(b_lines)
 }
+
+#[cfg(test)]
+mod non_semantic_tests {
+    use std::collections::BTreeSet;
+
+    use super::{
+        as_lines_eq_ignoring_this, canonical_lines, diff_lines_by_key, is_slot_renumber_only,
+    };
+    use crate::diff::DiffLine;
+
+    fn lines(values: &[&str]) -> Vec<String> {
+        values.iter().copied().map(str::to_owned).collect()
+    }
+
+    fn eq(one: &[&str], two: &[&str]) -> bool {
+        as_lines_eq_ignoring_this("", "", &lines(one), &lines(two))
+    }
+
+    fn eq_sig(signature: &str, one: &[&str], two: &[&str]) -> bool {
+        as_lines_eq_ignoring_this(signature, signature, &lines(one), &lines(two))
+    }
+
+    #[test]
+    fn implicit_and_explicit_receivers_compare_equal() {
+        assert!(eq(&["return audioPlayer;"], &["return this.audioPlayer;"]));
+        assert!(eq(
+            &["this._state = CombatStates.WAITING_CALL;"],
+            &["_state = CombatStates.WAITING_CALL;"],
+        ));
+        assert!(eq(
+            &["this._openCombatData.handler.call(this.resultInfo.finished);"],
+            &["_openCombatData.handler.call(resultInfo.finished);"],
+        ));
+    }
+
+    #[test]
+    fn receiver_rewrite_is_symmetric() {
+        let explicit = ["this.cache.put(this.key, this.value);"];
+        let implicit = ["cache.put(key, value);"];
+        assert!(eq(&explicit, &implicit));
+        assert!(eq(&implicit, &explicit));
+        assert!(!eq(&explicit, &["cache.put(otherKey, value);"]));
+    }
+
+    #[test]
+    fn shadowed_or_generated_names_keep_the_receiver() {
+        // A parameter named like the field: `this.state` means the field and `state` the
+        // parameter, so the receiver must not be stripped.
+        let single =
+            "method [attributes 0] \"demo:Demo/run\" (\"state\": QName(PackageNamespace(\"\"),\"String\")) -> * [flags 08]";
+        assert!(
+            !eq_sig(single, &["return this.state;"], &["return state;"]),
+            "a shadowed field name cannot be folded"
+        );
+
+        // Every parameter in a multi-parameter signature shadows, not just the first.
+        let multi = "method [attributes 0] \"demo:Demo/run\" (\"a\": QName(PackageNamespace(\"\"),\"int\"), \"state\": QName(PackageNamespace(\"\"),\"String\")) -> * [flags 08]";
+        assert!(
+            !eq_sig(multi, &["return this.state;"], &["return state;"]),
+            "the second parameter must shadow too"
+        );
+        // A member no parameter names still folds.
+        assert!(eq_sig(multi, &["return this.alpha;"], &["return alpha;"]));
+
+        // Generated locals are always local<N>; keep them as written.
+        assert!(!eq(&["return this.local0;"], &["return local0;"]));
+    }
+
+    #[test]
+    fn strings_comments_and_member_chains_are_untouched() {
+        assert!(!eq(&["trace(\"this.value\");"], &["trace(\"value\");"]));
+        assert!(!eq(&["// this.value stays"], &["// value stays"]));
+        assert!(!eq(&["obj.this.value;"], &["obj.value;"]));
+    }
+
+    #[test]
+    fn var_declarations_shadow_members_with_token_boundaries() {
+        assert!(!eq(
+            &["var state:String;", "return this.state;"],
+            &["var state:String;", "return state;"],
+        ));
+        // `myvar` is not a `var` declaration; it must not shadow the field.
+        assert!(eq(
+            &["myvar(state);", "return this.state;"],
+            &["myvar(state);", "return state;"]
+        ));
+        // A `var` inside a string is not a declaration either.
+        assert!(eq(
+            &["trace(\"var state\");", "return this.state;"],
+            &["trace(\"var state\");", "return state;"],
+        ));
+    }
+
+    #[test]
+    fn different_line_counts_are_not_equivalent() {
+        assert!(!eq(&["return this.a;"], &["return a;", "return b;"]));
+        assert!(!eq(&[], &[]));
+    }
+
+    #[test]
+    fn every_local_binding_form_shadows_members() {
+        // `const` declares a local exactly as `var` does.
+        assert!(!eq(
+            &["const state:String = \"a\";", "return this.state;"],
+            &["const state:String = \"a\";", "return state;"],
+        ));
+        // A `catch (`e:Type)` binding shadows.
+        assert!(!eq(
+            &[
+                "try {",
+                "} catch(error:Error) {",
+                "   return this.error;",
+                "}"
+            ],
+            &["try {", "} catch(error:Error) {", "   return error;", "}"],
+        ));
+        // Only a binding with a type is a catch binding.
+        assert!(eq(&["catch(e);"], &["catch(e);"]));
+        // The second declarator of `var a, b` shadows too.
+        assert!(!eq(
+            &["var first:int, state:String;", "return this.state;"],
+            &["var first:int, state:String;", "return state;"],
+        ));
+        // An initializer containing a comma or a call does not hide the next declarator.
+        assert!(!eq(
+            &[
+                "var a:int = f(1, 2), state:String = g(3);",
+                "return this.state;"
+            ],
+            &["var a:int = f(1, 2), state:String = g(3);", "return state;"],
+        ));
+        // A nested function literal's parameter shadows inside its own body (and anywhere in
+        // the unit, which is the conservative direction).
+        assert!(!eq(
+            &[
+                "var cb = function (state:String):void {",
+                "   return this.state;",
+                "};"
+            ],
+            &[
+                "var cb = function (state:String):void {",
+                "   return state;",
+                "};"
+            ],
+        ));
+        // A `for (var i = 0; ...)` header declares `i`.
+        assert!(!eq(
+            &[
+                "for (var index:int = 0; index < 3; index++) {",
+                "   return this.index;",
+                "}"
+            ],
+            &[
+                "for (var index:int = 0; index < 3; index++) {",
+                "   return index;",
+                "}"
+            ],
+        ));
+    }
+
+    #[test]
+    fn block_comments_keep_their_state_across_lines() {
+        // Comment text is documentation and stays verbatim: a `this.` inside a multi-line
+        // block comment is not an implicit receiver to fold, so a comment that differs from
+        // the other side stays a real difference.
+        assert!(eq(
+            &["/* explain", "this.value;", "*/"],
+            &["/* explain", "this.value;", "*/"],
+        ));
+        assert!(!eq(
+            &["/* explain", "this.value;", "*/"],
+            &["/* explain", "value;", "*/"],
+        ));
+        // A closed comment resumes normal scanning, so code after `*/` still folds.
+        assert!(eq(
+            &["/* note */ return this.audioPlayer;"],
+            &["/* note */ return audioPlayer;"],
+        ));
+
+        // The same holds for the line-by-line key view used by alignment.
+        let old = lines(&["/* note", "this.value;", "*/", "return this.audioPlayer;"]);
+        let new = lines(&["/* note", "value;", "*/", "return audioPlayer;"]);
+        let keys_old = super::canonical_lines(&old, &BTreeSet::new());
+        let keys_new = super::canonical_lines(&new, &BTreeSet::new());
+        assert_ne!(keys_old, keys_new, "{keys_old:?} vs {keys_new:?}");
+    }
+
+    #[test]
+    fn slot_renumbering_is_layout_noise_only() {
+        assert!(is_slot_renumber_only(
+            "QName(PrivateNamespace(null,\"4\"),\"_combatData\") slot [attributes 0] QName(...CombatData) [slot 10]",
+            "QName(PrivateNamespace(null,\"4\"),\"_combatData\") slot [attributes 0] QName(...CombatData) [slot 13]",
+        ));
+        // Same id is not a renumbering (and would have compared equal already).
+        assert!(!is_slot_renumber_only(
+            "QName(Pkg,\"Object\") [slot 10]",
+            "QName(Pkg,\"Object\") [slot 10]"
+        ));
+        // Different payload text is a real change, even if both carry ids.
+        assert!(!is_slot_renumber_only(
+            "QName(PackageNamespace(\"\"),\"Object\") [slot 7]",
+            "QName(PackageNamespace(\"\"),\"String\") [slot 9]",
+        ));
+        // A missing id on either side is a real layout difference.
+        assert!(!is_slot_renumber_only("no layout", "[slot 9]"));
+        assert!(!is_slot_renumber_only("[slot 7]", "no layout"));
+    }
+
+    #[test]
+    fn canonical_keys_fold_in_hunk_noise_but_keep_real_edits() {
+        let old = lines(&[
+            "  if (x.id == _data.id) {",
+            "    effectnm = effectnm - 1;",
+            "  }",
+        ]);
+        let new = lines(&[
+            "  if (x.id == this._data.id) {",
+            "    --this.effectnm;",
+            "    trace(1);",
+            "  }",
+        ]);
+        let shadowed = BTreeSet::new();
+        let old_keys = canonical_lines(&old, &shadowed);
+        let new_keys = canonical_lines(&new, &shadowed);
+        let hunks = diff_lines_by_key(
+            &old,
+            &new,
+            &old_keys,
+            &new_keys,
+            0,
+            None,
+            Some(crate::diff::line_diff::MaskStrategy::always(
+                crate::diff::script::mask::local_register_mask,
+            )),
+        );
+        let shown: Vec<_> = hunks.iter().flat_map(|hunk| &hunk.lines).collect();
+        // Only the inserted statement survives; the receiver and update spellings are context.
+        assert_eq!(shown.len(), 1, "{hunks:?}");
+        assert!(
+            matches!(shown[0], DiffLine::Insert(text) if text.contains("trace(1)")),
+            "{hunks:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod numeric_and_update_tests {
+    use super::{as_lines_eq_ignoring_this, canonicalize_update, is_numeric_default_equiv};
+
+    fn lines(values: &[&str]) -> Vec<String> {
+        values.iter().copied().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn standalone_updates_fold_at_the_same_position_and_reject_reordering() {
+        let eq = |one: &[&str], two: &[&str]| {
+            as_lines_eq_ignoring_this("", "", &lines(one), &lines(two))
+        };
+        // Same statement position, different update spelling: the bytecode order is unchanged.
+        assert!(eq(
+            &["effectnm = effectnm - 1;", "if(this.effectnm <= 0)"],
+            &["--this.effectnm;", "if(this.effectnm <= 0)"],
+        ));
+        assert!(eq(
+            &[
+                "   this.totalCount = this.totalCount - 1;",
+                "if(this.totalCount == 0)"
+            ],
+            &["   --this.totalCount;", "if(this.totalCount == 0)"],
+        ));
+        // A moved update changes execution order: it stays a real difference.
+        assert!(!eq(&["--x;", "if(x <= 0)"], &["if(x <= 0)", "--x;"]));
+        // A different target, a different magnitude, or an added update stays real.
+        assert!(!eq(&["x = x - 1;"], &["--y;"]));
+        assert!(!eq(&["x = x - 2;"], &["--x;"]));
+        assert!(!eq(&["--x;", "return;"], &["return;"]));
+        // Value-consuming updates are not standalone statements.
+        assert!(!eq(&["if(--x <= 0)"], &["if(x-- <= 0)"]));
+        assert!(!eq(&["y = x++;"], &["y = ++x;"]));
+        assert!(!eq(&["arr[i]++;", "return;"], &["--arr[i];", "return;"]));
+    }
+
+    #[test]
+    fn update_spellings_canonicalize_to_the_same_marker() {
+        for spelling in [
+            "--this.effectnm;",
+            "this.effectnm--;",
+            "this.effectnm -= 1;",
+            "this.effectnm = this.effectnm - 1;",
+        ] {
+            assert_eq!(
+                canonicalize_update(&super::LineStripper::new(&Default::default()).line(spelling)),
+                "\u{1}dec(effectnm);",
+                "{spelling}"
+            );
+        }
+        for spelling in [
+            "++this.totalCount;",
+            "this.totalCount++;",
+            "this.totalCount += 1;",
+            "this.totalCount = this.totalCount + 1;",
+        ] {
+            assert_eq!(
+                canonicalize_update(&super::LineStripper::new(&Default::default()).line(spelling)),
+                "\u{1}inc(totalCount);",
+                "{spelling}"
+            );
+        }
+        assert_eq!(canonicalize_update("x = y - 1;"), "x = y - 1;");
+        assert_eq!(canonicalize_update("x = x - 1"), "x = x - 1");
+    }
+
+    #[test]
+    fn exact_integral_double_matches_the_integer_pool() {
+        let prefix = "QName(PrivateNamespace(null,\"4\"),\"ballId\") slot [attributes 0] QName(PackageNamespace(\"\"),\"int\")";
+        let as_double = format!(
+            "{prefix} = double({:016x}) [slot 5]",
+            17039362.0f64.to_bits()
+        );
+        let as_int = format!("{prefix} = Integer(17039362) [slot 5]");
+        assert!(is_numeric_default_equiv(&as_double, &as_int, false));
+        assert!(is_numeric_default_equiv(&as_int, &as_double, false));
+
+        let non_integral = format!("{prefix} = double({:016x}) [slot 5]", 1.5f64.to_bits());
+        assert!(!is_numeric_default_equiv(&non_integral, &as_int, false));
+        let negative_zero = format!("{prefix} = double({:016x}) [slot 5]", (-0.0f64).to_bits());
+        let zero = format!("{prefix} = Integer(0) [slot 5]");
+        assert!(!is_numeric_default_equiv(&negative_zero, &zero, false));
+        // A different declared type (even with the same value) is a real layout change.
+        let other_type = "QName(PrivateNamespace(null,\"4\"),\"ballId\") slot [attributes 0] QName(PackageNamespace(\"\"),\"Number\")";
+        let as_number = format!("{other_type} = Integer(17039362) [slot 5]");
+        assert!(!is_numeric_default_equiv(&as_number, &as_int, false));
+        // Different slot ids alone are not folded unless the caller allows an instance renumber.
+        let other_slot = format!("{prefix} = Integer(17039362) [slot 6]");
+        assert!(!is_numeric_default_equiv(&other_slot, &as_int, false));
+        assert!(
+            is_numeric_default_equiv(&other_slot, &as_int, true),
+            "combined instance renumber"
+        );
+        // A missing id on either side is a real layout difference, even for an instance slot.
+        let no_slot = format!("{prefix} = Integer(17039362)");
+        assert!(!is_numeric_default_equiv(&no_slot, &as_int, true));
+        // Different values stay real.
+        let other_value = format!("{prefix} = Integer(17039363) [slot 5]");
+        assert!(!is_numeric_default_equiv(&other_value, &as_int, false));
+    }
+}

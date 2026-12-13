@@ -107,3 +107,43 @@ pub(super) fn matches_filter(opts: &DiffOptions, key: &str) -> bool {
     }
     pattern[p..].iter().all(|&ch| ch == '*')
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{diff_field_maps, hex_bytes, update_framed};
+
+    #[test]
+    fn hex_is_lowercase_and_pairs_per_byte() {
+        assert_eq!(hex_bytes(&[0x00, 0x0f, 0xf0, 0xff]), "000ff0ff");
+        assert_eq!(hex_bytes(&[]), "");
+    }
+
+    #[test]
+    fn framing_distinguishes_where_the_split_falls() {
+        let mut a = blake3::Hasher::new();
+        update_framed(&mut a, 7, b"ab");
+        update_framed(&mut a, 7, b"c");
+        let mut b = blake3::Hasher::new();
+        update_framed(&mut b, 7, b"a");
+        update_framed(&mut b, 7, b"bc");
+        assert_ne!(a.finalize(), b.finalize());
+        // The label is part of the frame too.
+        let mut c = blake3::Hasher::new();
+        update_framed(&mut c, 8, b"ab");
+        update_framed(&mut c, 7, b"c");
+        assert_ne!(a.finalize(), c.finalize());
+    }
+
+    #[test]
+    fn one_sided_keys_compare_against_empty_and_equal_keys_are_skipped() {
+        let old: BTreeMap<&str, String> = [("same", "v".into()), ("gone", "x".into())].into();
+        let new: BTreeMap<&str, String> = [("same", "v".into()), ("fresh", "y".into())].into();
+        let changes = diff_field_maps(&old, &new);
+        let fields: Vec<&str> = changes.iter().map(|change| change.field.as_str()).collect();
+        assert_eq!(fields, ["fresh", "gone"], "key order, same value skipped");
+        assert_eq!((changes[0].old.as_str(), changes[0].new.as_str()), ("", "y"));
+        assert_eq!((changes[1].old.as_str(), changes[1].new.as_str()), ("x", ""));
+    }
+}

@@ -602,3 +602,38 @@ pub(in crate::diff) fn render_body(
         lines.push(event.render(strict))
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Labels;
+    use crate::abc::opcodes::{disassemble_checked_raw, Dialect};
+    use crate::abc::MethodBody;
+
+    #[test]
+    fn labels_keep_the_exact_target_order_in_large_tables() {
+        let label_count = 16_384;
+        let mut code = Vec::with_capacity(label_count * 4 + 1);
+        for _ in 0..label_count {
+            code.extend([0x10, 0, 0, 0]);
+        }
+        code.push(0x47);
+        let disasm = disassemble_checked_raw(&code, &[], Dialect::default());
+        let body = MethodBody {
+            method: 0,
+            max_stack: 0,
+            max_regs: 1,
+            init_scope_depth: 0,
+            max_scope_depth: 0,
+            code,
+            exceptions: Vec::new(),
+            traits: Vec::new(),
+        };
+        let labels = Labels::of(&body, &disasm.items);
+        assert_eq!(labels.offsets.len(), label_count);
+        assert!(labels
+            .aliases
+            .iter()
+            .enumerate()
+            .all(|(i, &(offset, id))| offset == 4 * (i + 1) && id == i as u64));
+    }
+}

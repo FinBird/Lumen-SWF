@@ -109,3 +109,51 @@ impl LocalMasker {
         (!numbers.is_empty()).then_some((out, numbers))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::LocalMasker;
+
+    /// Masks one line as a one-line view.
+    fn mask(line: &str) -> Option<(String, Vec<u32>)> {
+        LocalMasker::default().line(line)
+    }
+
+    #[test]
+    fn generated_locals_are_masked_outside_literals_comments_and_members() {
+        // A plain body: every number is kept in appearance order, and the line gets one key.
+        let (masked, numbers) = mask("   use(local2, local7);").expect("two generated locals");
+        assert_eq!(masked, "   use(local#, local#);");
+        assert_eq!(numbers, vec![2, 7]);
+
+        // Nothing generated: the caller must not use a mask key.
+        assert!(mask("   use(param1);").is_none());
+        assert!(mask("   trace(\"local3\");").is_none());
+        assert!(mask("   // local3 stays").is_none());
+        assert!(mask("   /** local3 */").is_none());
+
+        // A member that happens to be named `localN` is not a register.
+        assert!(mask("   obj.local3;").is_none());
+        // ... but a register next to one is still masked.
+        let (mixed, numbers) = mask("   obj.local3 = local4;").expect("one register");
+        assert_eq!(mixed, "   obj.local3 = local#;");
+        assert_eq!(numbers, vec![4]);
+
+        // A string next to a register keeps its text.
+        let (quoted, numbers) = mask("   trace(\"local9\", local5);").expect("one register");
+        assert_eq!(quoted, "   trace(\"local9\", local#);");
+        assert_eq!(numbers, vec![5]);
+
+        // A block comment opened on one line is documentation through the next: a `localN`
+        // inside it is not a register, so neither line contributes a mask key.
+        let mut masker = LocalMasker::default();
+        assert!(masker.line("   /* local3 here").is_none());
+        assert!(masker.line("      local4 too */").is_none());
+        // After the comment closes, a register on the same line is masked again.
+        let (closed, numbers) = masker
+            .line("   /* x */ use(local6);")
+            .expect("one register");
+        assert_eq!(closed, "   /* x */ use(local#);");
+        assert_eq!(numbers, vec![6]);
+    }
+}

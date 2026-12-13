@@ -133,3 +133,68 @@ pub(super) fn max_weight_matching(
     }
     Some(assignment)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assignment(weights: &[Vec<usize>]) -> Vec<Option<usize>> {
+        max_weight_matching(weights, usize::MAX).expect("matching should exist")
+    }
+
+    #[test]
+    fn empty_oversized_and_zero_columns() {
+        assert_eq!(max_weight_matching(&[], usize::MAX), None);
+        let big = vec![vec![0usize; HUNGARIAN_MAX_NODES]; HUNGARIAN_MAX_NODES + 1];
+        assert_eq!(max_weight_matching(&big, usize::MAX), None);
+        let big_cols = vec![vec![0usize; HUNGARIAN_MAX_NODES + 1]; 2];
+        assert_eq!(max_weight_matching(&big_cols, usize::MAX), None);
+        assert_eq!(
+            max_weight_matching(&[vec![], vec![]], usize::MAX),
+            Some(vec![None, None])
+        );
+    }
+
+    #[test]
+    fn rectangular_ragged_and_custom_sentinel() {
+        // Rectangular with a missing edge: row 0 has none, row 1 owns the only edge.
+        let absent = usize::MAX;
+        let weights = vec![vec![absent], vec![1]];
+        assert_eq!(assignment(&weights), vec![None, Some(0)]);
+
+        // Ragged rows under a custom sentinel: row 1 is empty; row 0 takes the only
+        // feasible column it shares with row 2, leaving row 2 its heavier free column.
+        let absent = 100;
+        let weights = vec![vec![100, 3], vec![], vec![2, 100, 4]];
+        assert_eq!(
+            max_weight_matching(&weights, absent),
+            Some(vec![Some(1), None, Some(2)])
+        );
+    }
+
+    #[test]
+    fn one_heavy_edge_outranks_cheap_edges() {
+        let weights = vec![vec![100, 1], vec![1, usize::MAX]];
+        assert_eq!(assignment(&weights), vec![Some(0), None]);
+    }
+
+    #[test]
+    fn extreme_weights_are_exact() {
+        // Weights near usize::MAX (but not the sentinel) must stay exact: the
+        // near-MAX diagonal is the unique optimum, so no wrap or saturation occurs.
+        let big = usize::MAX - 5;
+        let weights = vec![vec![big, 0], vec![0, big - 1]];
+        assert_eq!(assignment(&weights), vec![Some(0), Some(1)]);
+        // The sentinel itself stays forbidden even next to huge weights.
+        let weights = vec![vec![usize::MAX, big], vec![big, usize::MAX]];
+        assert_eq!(assignment(&weights), vec![Some(1), Some(0)]);
+    }
+
+    #[test]
+    fn augmentation_reassigns_a_taken_column() {
+        // Taking (0, 0) first strands row 1; the augmenting step moves row 0 to
+        // column 1 and gives column 0 to row 1: 9 + 10 = 19 beats 10 + 0.
+        let weights = vec![vec![10, 9], vec![10, 0]];
+        assert_eq!(assignment(&weights), vec![Some(1), Some(0)]);
+    }
+}

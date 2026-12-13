@@ -133,6 +133,28 @@ pub(in crate::diff) fn as3_body_fingerprint(
     }
 }
 
+/// Accumulates the opcode histogram and resolved constant set of exactly one AS3 method
+/// (no closure recursion: the caller's method graph drives traversal with a visited set),
+/// for fuzzy rename matching.
+#[cfg(test)]
+pub(in crate::diff) fn as3_method_fingerprint(
+    abc: &Abc,
+    pools: &AbcFastPools,
+    method_idx: usize,
+    opcodes: &mut FxHashMap<u16, usize>,
+    constants: &mut Vec<u128>,
+) {
+    if let Some(body) = abc.body(method_idx) {
+        as3_body_fingerprint(
+            abc,
+            pools,
+            &super::decode_body(abc, body),
+            opcodes,
+            constants,
+            &mut Vec::new(),
+        );
+    }
+}
 
 /// Accumulates the action histogram and resolved constant set of one AS1/2 action list,
 /// tracking sequential `ConstantPool` blocks.

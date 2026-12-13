@@ -561,3 +561,88 @@ pub(super) fn align<'a, K: Ord + Sync, V: Sync>(
     pairs.extend(new_only.into_iter().map(Pair::Added));
     pairs
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fingerprint(counts: &[usize], exact: &[u8]) -> ScriptFingerprint {
+        let mut fp = ScriptFingerprint {
+            opcodes: (0u16..)
+                .zip(counts.iter().copied())
+                .filter(|&(_, n)| n != 0)
+                .collect(),
+            exact: Some(exact.to_vec()),
+            ..Default::default()
+        };
+        fp.finalize();
+        fp
+    }
+
+    #[test]
+    fn exact_locks() {
+        let mut old = BTreeMap::from([(&1, fingerprint(&[4], b"x"))]);
+        let new = BTreeMap::from([(&3, fingerprint(&[0, 3], b"x"))]);
+        assert_eq!(
+            pair_renames(&old, &new, 7500, &|_, _| true, false),
+            [(&1, &3, 10000)]
+        );
+        assert!(pair_renames(&old, &new, 0, &|_, _| true, false).is_empty());
+        assert!(pair_renames(&old, &new, 7500, &|_, _| false, false).is_empty());
+
+        // Duplicate bytes unlock the exact pair. Only key 2 reaches the threshold.
+        old.insert(&2, fingerprint(&[0, 4], b"x"));
+        assert_eq!(
+            pair_renames(&old, &new, 7500, &|_, _| true, false),
+            [(&2, &3, 7500)]
+        );
+        assert!(pair_renames(&old, &new, 7501, &|_, _| true, false).is_empty());
+    }
+
+    #[test]
+    fn equal_totals_keep_greedy() {
+        // Both assignments score 9000. The best single edge must keep priority.
+        let old = BTreeMap::from([(&1, fingerprint(&[3], &[])), (&2, fingerprint(&[8], &[]))]);
+        let new = BTreeMap::from([(&3, fingerprint(&[6], &[])), (&4, fingerprint(&[20], &[]))]);
+        assert_eq!(
+            pair_renames(&old, &new, 1000, &|_, _| true, false),
+            [(&2, &3, 7500), (&1, &4, 1500)]
+        );
+    }
+
+    #[test]
+    fn component_limit_is_local() {
+        // Both components benefit from crossing the pairs. Only the first can exceed the limit.
+        let keys: Vec<_> = (0..=HUNGARIAN_MAX_NODES + 6).collect();
+        let [a, b, x, y, c, d, u, v, fillers @ ..] = keys.as_slice() else {
+            unreachable!()
+        };
+        let mut old = BTreeMap::from([
+            (a, fingerprint(&[10, 8, 7], &[])),
+            (b, fingerprint(&[8, 7, 4], &[])),
+            (c, fingerprint(&[0, 0, 0, 10, 8, 7], &[])),
+            (d, fingerprint(&[0, 0, 0, 8, 7, 4], &[])),
+        ]);
+        let new = BTreeMap::from([
+            (x, fingerprint(&[11, 8, 3], &[])),
+            (y, fingerprint(&[11, 10, 4], &[])),
+            (u, fingerprint(&[0, 0, 0, 11, 8, 3], &[])),
+            (v, fingerprint(&[0, 0, 0, 11, 10, 4], &[])),
+        ]);
+        let (last, rest) = fillers.split_last().unwrap();
+        old.extend(rest.iter().map(|k| (k, fingerprint(&[9, 8], &[]))));
+        assert_eq!(
+            pair_renames(&old, &new, 7500, &|_, _| true, false),
+            [(a, y, 7857), (b, x, 7826), (c, v, 7857), (d, u, 7826)]
+        );
+        old.insert(last, fingerprint(&[9, 8], &[]));
+        assert_eq!(
+            pair_renames(&old, &new, 7500, &|_, _| true, false),
+            [(a, x, 8076), (b, y, 7600), (c, v, 7857), (d, u, 7826)]
+        );
+        assert_eq!(
+            pair_renames(&new, &old, 7500, &|_, _| true, false),
+            [(x, a, 8076), (y, b, 7600), (v, c, 7857), (u, d, 7826)]
+        );
+    }
+}

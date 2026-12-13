@@ -240,3 +240,118 @@ pub(super) fn scan_frame_registrations(
     registrations.dedup();
     Some(registrations)
 }
+
+#[cfg(test)]
+mod frame_scan_tests {
+    use super::*;
+    use crate::abc::{ns_kind, pool};
+
+    #[test]
+    fn scan_reads_a_findpropstrict_pushbyte_getlex_callpropvoid_pair() {
+        let mut abc = Abc::empty();
+        let iinit = {
+            let m = abc.methods.len();
+            abc.methods.push(crate::abc::MethodInfo {
+                param_types: vec![],
+                return_type: 0,
+                name: 0,
+                flags: 0,
+                optional: vec![],
+                param_names: vec![],
+            });
+            abc.body_of.push(Some(abc.bodies.len()));
+            abc.bodies.push(crate::abc::MethodBody {
+                method: m,
+                max_stack: 4,
+                max_regs: 4,
+                init_scope_depth: 0,
+                max_scope_depth: 2,
+                code: vec![0x47],
+                exceptions: vec![],
+                traits: vec![],
+            });
+            m
+        };
+        let pkg = pool::ns(&mut abc, ns_kind::PACKAGE, "demo");
+        let call_mn = pool::qname(&mut abc, pkg, "addFrameScript");
+        let handler_mn = pool::qname(&mut abc, pkg, "onEnter");
+        abc.bodies[iinit].code = vec![
+            0x5d,
+            call_mn as u8,
+            0x24,
+            2,
+            0x60,
+            handler_mn as u8,
+            0x4f,
+            call_mn as u8,
+            0x02,
+            0x47,
+        ];
+        let pools = AbcFastPools::new(&abc);
+        let frame = 2;
+        let pairs =
+            scan_frame_registrations(&abc, &pools, iinit, &[]).expect("readable registration");
+        assert_eq!(pairs.len(), 1, "{pairs:?}");
+        assert_eq!(
+            pairs[0].frame,
+            frame + 1,
+            "addFrameScript is zero-based: {pairs:?}"
+        );
+        assert_eq!(pairs[0].method, "onEnter", "{pairs:?}");
+    }
+
+    #[test]
+    fn unrelated_calls_before_the_registration_do_not_degrade_the_pack() {
+        let mut abc = Abc::empty();
+        let iinit = {
+            let m = abc.methods.len();
+            abc.methods.push(crate::abc::MethodInfo {
+                param_types: vec![],
+                return_type: 0,
+                name: 0,
+                flags: 0,
+                optional: vec![],
+                param_names: vec![],
+            });
+            abc.body_of.push(Some(abc.bodies.len()));
+            abc.bodies.push(crate::abc::MethodBody {
+                method: m,
+                max_stack: 4,
+                max_regs: 4,
+                init_scope_depth: 0,
+                max_scope_depth: 2,
+                code: vec![0x47],
+                exceptions: vec![],
+                traits: vec![],
+            });
+            m
+        };
+        let pkg = pool::ns(&mut abc, ns_kind::PACKAGE, "demo");
+        let call_mn = pool::qname(&mut abc, pkg, "addFrameScript");
+        let stop_mn = pool::qname(&mut abc, pkg, "stop");
+        let handler_mn = pool::qname(&mut abc, pkg, "onEnter");
+        // getlocal0; callpropvoid stop 0; findpropstrict addFrameScript;
+        // pushbyte 4; getlex onEnter; callpropvoid addFrameScript 2; returnvoid
+        abc.bodies[iinit].code = vec![
+            0xd0,
+            0x4f,
+            stop_mn as u8,
+            0x00,
+            0x5d,
+            call_mn as u8,
+            0x24,
+            4,
+            0x60,
+            handler_mn as u8,
+            0x4f,
+            call_mn as u8,
+            0x02,
+            0x47,
+        ];
+        let pools = AbcFastPools::new(&abc);
+        let pairs = scan_frame_registrations(&abc, &pools, iinit, &[])
+            .expect("unrelated calls are not registrations");
+        assert_eq!(pairs.len(), 1, "{pairs:?}");
+        assert_eq!(pairs[0].frame, 5, "{pairs:?}");
+    }
+}

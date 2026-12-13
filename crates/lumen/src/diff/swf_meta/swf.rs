@@ -467,3 +467,103 @@ fn parse_scene_and_frame_labels(out: &mut TagFields, r: &mut Reader, tag: &Tag) 
         Err(_) => out.set_truncated(prefix, &tag.body),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::compile_date;
+    use crate::diff::{diff_swfs, write_json, DiffKind, DiffOptions, RenderOptions};
+    use crate::tags::{code, Tag};
+    use crate::types::Rect;
+    use crate::{Compression, SaveOptions, Swf};
+
+    fn make_swf(tags: Vec<Tag>) -> Swf {
+        let mut all = tags;
+        all.push(Tag::new(code::SHOW_FRAME, vec![]));
+        all.push(Tag::new(code::END, vec![]));
+        let swf = Swf::new(
+            10,
+            Rect {
+                x_min: 0,
+                x_max: 16000,
+                y_min: 0,
+                y_max: 12000,
+            },
+            24.0,
+            1,
+            all,
+        );
+        let bytes = swf
+            .save(&SaveOptions {
+                compression: Compression::None,
+                encrypt: false,
+            })
+            .unwrap();
+        Swf::parse(&bytes).unwrap()
+    }
+
+    fn rdf_metadata(date: &str) -> Vec<u8> {
+        format!("<rdf:RDF><rdf:Description><dc:date>{date}</dc:date></rdf:Description></rdf:RDF>\0")
+            .into_bytes()
+    }
+
+    #[test]
+    fn only_the_expanded_metadata_tag_is_replaced_by_leaf_fields() {
+        let old = make_swf(vec![
+            Tag::new(code::METADATA, rdf_metadata("2024-6-21")),
+            Tag::new(
+                code::METADATA,
+                b"<rdf:RDF><rdf:Description>broken\0".to_vec(),
+            ),
+            Tag::new(code::METADATA, b"plain old\0".to_vec()),
+        ]);
+        let new = make_swf(vec![
+            Tag::new(code::METADATA, rdf_metadata("2026-10-30")),
+            Tag::new(
+                code::METADATA,
+                b"<rdf:RDF><rdf:Description>broken too\0".to_vec(),
+            ),
+            Tag::new(code::METADATA, b"plain new\0".to_vec()),
+        ]);
+        let report = diff_swfs(
+            &old,
+            &new,
+            &DiffOptions {
+                kinds: [DiffKind::Swf].into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let fields: Vec<&str> = report
+            .swf
+            .iter()
+            .map(|field| field.field.as_str())
+            .collect();
+        // Only the tag that actually expanded is replaced by its leaf fields.
+        assert!(fields.contains(&"metadata.dc:date"), "{report:#?}");
+        assert!(
+            !fields.contains(&"metadata"),
+            "the expanded raw field is replaced: {report:#?}"
+        );
+        // A second RDF tag and a non-RDF tag keep their raw fields, so their changes stay visible.
+        assert!(fields.contains(&"metadata #2"), "{report:#?}");
+        assert!(fields.contains(&"metadata #3"), "{report:#?}");
+        assert_eq!(report.summary.modified, fields.len(), "{report:#?}");
+
+        // The JSON envelope flattens the report, so the surviving keys are visible there too.
+        let mut json = Vec::new();
+        write_json(&report, &mut json, &RenderOptions::default()).unwrap();
+        let json = String::from_utf8(json).unwrap();
+        assert!(json.contains("\"metadata #2\""), "{json}");
+        assert!(json.contains("\"metadata #3\""), "{json}");
+    }
+
+    #[test]
+    fn compile_date_is_rendered_with_an_iso_timestamp() {
+        // `1718961065576` ms is 2024-06-21T09:11:05Z: the day count is 19 895 and the remaining
+        // 33 065 seconds of that day are 09:11:05.
+        assert_eq!(compile_date(1_718_961_065_576), "1718961065576 (2024-06-21T09:11:05Z)");
+        assert_eq!(compile_date(0), "0 (1970-01-01T00:00:00Z)");
+        // A stamp outside the plausible range keeps the bare number instead of a wrong date.
+        assert_eq!(compile_date(u64::MAX), u64::MAX.to_string());
+    }
+}

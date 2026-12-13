@@ -473,3 +473,326 @@ fn duplicate_field(occurrence: usize) -> String {
         String::new()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abc::ns_kind;
+    use crate::abc::pool;
+    use crate::abc::{Class, Instance, MethodBody, MethodInfo, Script, Trait};
+
+    fn add_method(abc: &mut Abc, code: Vec<u8>) -> usize {
+        let method = abc.methods.len();
+        abc.methods.push(MethodInfo {
+            param_types: Vec::new(),
+            return_type: 0,
+            name: 0,
+            flags: 0,
+            optional: Vec::new(),
+            param_names: Vec::new(),
+        });
+        let body = abc.bodies.len();
+        abc.bodies.push(MethodBody {
+            method,
+            max_stack: 2,
+            max_regs: 1,
+            init_scope_depth: 0,
+            max_scope_depth: 1,
+            code,
+            exceptions: Vec::new(),
+            traits: Vec::new(),
+        });
+        abc.body_of.push(Some(body));
+        method
+    }
+
+    fn method_trait(name: usize, method: usize) -> Trait {
+        Trait {
+            name,
+            attrs: 0,
+            data: TraitData::Method { disp_id: 1, method },
+            metadata: Vec::new(),
+        }
+    }
+
+    fn function_trait(name: usize, method: usize) -> Trait {
+        Trait {
+            name,
+            attrs: 0,
+            data: TraitData::Function { slot_id: 1, method },
+            metadata: Vec::new(),
+        }
+    }
+
+    fn class_trait(name: usize, class: usize) -> Trait {
+        Trait {
+            name,
+            attrs: 0,
+            data: TraitData::Class { slot_id: 1, class },
+            metadata: Vec::new(),
+        }
+    }
+
+    fn qname(abc: &mut Abc, name: &str) -> usize {
+        let pkg = pool::ns(abc, ns_kind::PACKAGE, "");
+        pool::qname(abc, pkg, name)
+    }
+
+    #[test]
+    fn script_and_class_anchors_use_canonical_qnames() {
+        let mut abc = Abc::empty();
+        let init = add_method(&mut abc, vec![0x47]);
+        let cinit = add_method(&mut abc, vec![0x47]);
+        let iinit = add_method(&mut abc, vec![0x47]);
+        let inst_method = add_method(&mut abc, vec![0x47]);
+        let static_method = add_method(&mut abc, vec![0x47]);
+
+        let class_name = qname(&mut abc, "Foo");
+        let inst_name = qname(&mut abc, "bar");
+        let static_name = qname(&mut abc, "baz");
+
+        abc.instances.push(Instance {
+            name: class_name,
+            super_name: 0,
+            flags: 0,
+            protected_ns: 0,
+            interfaces: Vec::new(),
+            iinit,
+            traits: vec![method_trait(inst_name, inst_method)],
+        });
+        abc.classes.push(Class {
+            cinit,
+            traits: vec![method_trait(static_name, static_method)],
+        });
+        abc.scripts.push(Script {
+            init,
+            traits: vec![class_trait(class_name, 0)],
+        });
+
+        let names = abc.build_name_cache(false);
+        let ids = MethodIdentities::new(&abc, &names);
+        let class = names.multiname(&abc, class_name, true);
+        let inst = names.multiname(&abc, inst_name, true);
+        let stat = names.multiname(&abc, static_name, true);
+        assert!(
+            !class.contains('|'),
+            "canonical QName never contains a raw field separator"
+        );
+
+        assert_eq!(ids.get(init), Some(format!("script|{class}|init").as_str()));
+        assert_eq!(
+            ids.get(cinit),
+            Some(format!("class|{class}|cinit").as_str())
+        );
+        assert_eq!(
+            ids.get(iinit),
+            Some(format!("class|{class}|iinit").as_str())
+        );
+        assert_eq!(
+            ids.get(inst_method),
+            Some(format!("class|{class}|method|{inst}").as_str())
+        );
+        assert_eq!(
+            ids.get(static_method),
+            Some(format!("class|{class}|static|method|{stat}").as_str())
+        );
+    }
+
+    #[test]
+    fn newfunction_closures_use_lexical_order_and_outer_identity() {
+        let mut abc = Abc::empty();
+        // root: newfunction 1; newfunction 2; returnvoid
+        let root = add_method(&mut abc, vec![0x40, 0x01, 0x40, 0x02, 0x47]);
+        let first = add_method(&mut abc, vec![0x47]);
+        let second = add_method(&mut abc, vec![0x47]);
+        let init = add_method(&mut abc, vec![0x47]);
+
+        let name = qname(&mut abc, "f");
+        abc.scripts.push(Script {
+            init,
+            traits: vec![function_trait(name, root)],
+        });
+
+        let names = abc.build_name_cache(false);
+        let ids = MethodIdentities::new(&abc, &names);
+        let qname_text = names.multiname(&abc, name, true);
+        let anchor = format!("script|{qname_text}|function|{qname_text}");
+
+        assert_eq!(ids.get(root), Some(anchor.as_str()));
+        assert_eq!(ids.get(first), Some(format!("{anchor}|fn#0").as_str()));
+        assert_eq!(ids.get(second), Some(format!("{anchor}|fn#1").as_str()));
+    }
+
+    #[test]
+    fn nested_closures_append_segments() {
+        let mut abc = Abc::empty();
+        let root = add_method(&mut abc, vec![0x40, 0x01, 0x47]);
+        // child: newfunction 2; returnvoid, typed to 1 so it creates the grandchild.
+        let child = add_method(&mut abc, vec![0x40, 0x02, 0x47]);
+        let grandchild = add_method(&mut abc, vec![0x47]);
+        let init = add_method(&mut abc, vec![0x47]);
+
+        let name = qname(&mut abc, "f");
+        abc.scripts.push(Script {
+            init,
+            traits: vec![function_trait(name, root)],
+        });
+
+        let names = abc.build_name_cache(false);
+        let ids = MethodIdentities::new(&abc, &names);
+        let anchor = format!(
+            "script|{}|function|{}",
+            names.multiname(&abc, name, true),
+            names.multiname(&abc, name, true)
+        );
+        assert_eq!(ids.get(child), Some(format!("{anchor}|fn#0").as_str()));
+        assert_eq!(
+            ids.get(grandchild),
+            Some(format!("{anchor}|fn#0|fn#0").as_str())
+        );
+    }
+
+    #[test]
+    fn a_method_with_several_closure_parents_uses_the_orphan_form() {
+        let mut abc = Abc::empty();
+        let left = add_method(&mut abc, vec![0x40, 0x02, 0x47]);
+        let right = add_method(&mut abc, vec![0x40, 0x02, 0x47]);
+        let shared = add_method(&mut abc, vec![0x47]);
+        let init = add_method(&mut abc, vec![0x47]);
+
+        let left_name = qname(&mut abc, "left");
+        let right_name = qname(&mut abc, "right");
+        abc.scripts.push(Script {
+            init,
+            traits: vec![
+                function_trait(left_name, left),
+                function_trait(right_name, right),
+            ],
+        });
+
+        let names = abc.build_name_cache(false);
+        let ids = MethodIdentities::new(&abc, &names);
+        let signature = method_signature(&abc, &names, shared, false);
+        assert_eq!(
+            ids.get(shared),
+            Some(format!("orphan|{}|#1", escaped(&signature)).as_str())
+        );
+    }
+
+    #[test]
+    fn duplicate_trait_owners_get_stable_ordinals() {
+        let mut abc = Abc::empty();
+        let init = add_method(&mut abc, vec![0x47]);
+        let first = add_method(&mut abc, vec![0x47]);
+        let second = add_method(&mut abc, vec![0x47]);
+
+        let name = qname(&mut abc, "same");
+        abc.scripts.push(Script {
+            init,
+            traits: vec![method_trait(name, first), method_trait(name, second)],
+        });
+
+        let names = abc.build_name_cache(false);
+        let ids = MethodIdentities::new(&abc, &names);
+        let qname_text = names.multiname(&abc, name, true);
+        assert_eq!(
+            ids.get(first),
+            Some(format!("script|{qname_text}|method|{qname_text}").as_str())
+        );
+        assert_eq!(
+            ids.get(second),
+            Some(format!("script|{qname_text}|method|{qname_text}|#2").as_str())
+        );
+    }
+
+    #[test]
+    fn ownerless_methods_fall_back_to_signature_and_ordinal() {
+        let mut abc = Abc::empty();
+        let first = add_method(&mut abc, vec![0x47]);
+        let second = add_method(&mut abc, vec![0x47]);
+
+        let names = abc.build_name_cache(false);
+        let ids = MethodIdentities::new(&abc, &names);
+        let signature = method_signature(&abc, &names, first, false);
+        assert_eq!(
+            ids.get(first),
+            Some(format!("orphan|{}|#1", escaped(&signature)).as_str())
+        );
+        assert_eq!(
+            ids.get(second),
+            Some(format!("orphan|{}|#2", escaped(&signature)).as_str())
+        );
+        assert_eq!(ids.get(2), None);
+    }
+
+    #[test]
+    fn closure_cycles_terminate() {
+        let mut abc = Abc::empty();
+        // root -> child, child -> root
+        let root = add_method(&mut abc, vec![0x40, 0x01, 0x47]);
+        let child = add_method(&mut abc, vec![0x40, 0x00, 0x47]);
+        let init = add_method(&mut abc, vec![0x47]);
+
+        let name = qname(&mut abc, "f");
+        abc.scripts.push(Script {
+            init,
+            traits: vec![function_trait(name, root)],
+        });
+
+        let names = abc.build_name_cache(false);
+        let ids = MethodIdentities::new(&abc, &names);
+        let anchor = format!(
+            "script|{}|function|{}",
+            names.multiname(&abc, name, true),
+            names.multiname(&abc, name, true)
+        );
+        assert_eq!(ids.get(root), Some(anchor.as_str()));
+        assert_eq!(ids.get(child), Some(format!("{anchor}|fn#0").as_str()));
+    }
+
+    #[test]
+    fn ownerless_closure_cycle_falls_back_without_hanging() {
+        let mut abc = Abc::empty();
+        // No script: two methods that only create each other.
+        let first = add_method(&mut abc, vec![0x40, 0x01, 0x47]);
+        let second = add_method(&mut abc, vec![0x40, 0x00, 0x47]);
+
+        let names = abc.build_name_cache(false);
+        let ids = MethodIdentities::new(&abc, &names);
+        assert!(ids.get(first).is_some_and(|s| s.starts_with("orphan|")));
+        assert!(ids.get(second).is_some_and(|s| s.starts_with("orphan|")));
+    }
+
+    #[test]
+    fn duplicate_class_names_get_occurrence_suffixes() {
+        let mut abc = Abc::empty();
+        let init_a = add_method(&mut abc, vec![0x47]);
+        let init_b = add_method(&mut abc, vec![0x47]);
+        let name_a = qname(&mut abc, "Dup");
+        let name_b = qname(&mut abc, "Dup");
+
+        for (init, name) in [(init_a, name_a), (init_b, name_b)] {
+            abc.scripts.push(Script {
+                init,
+                traits: vec![class_trait(name, 0)],
+            });
+        }
+
+        let names = abc.build_name_cache(false);
+        let ids = MethodIdentities::new(&abc, &names);
+        let label = names.multiname(&abc, name_a, true);
+        assert_eq!(
+            ids.get(init_a),
+            Some(format!("script|{label}|init").as_str())
+        );
+        assert_eq!(
+            ids.get(init_b),
+            Some(format!("script|{label}|#2|init").as_str())
+        );
+    }
+
+    #[test]
+    fn textual_fields_escape_the_separator() {
+        assert_eq!(escaped("a|b\\c\nd"), "a\\|b\\\\c\\nd");
+    }
+}
