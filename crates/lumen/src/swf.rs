@@ -92,6 +92,14 @@ impl Swf {
         Reader::new(&t.body).u32().ok()
     }
 
+    /// The root-timeline frame rate in its exact on-disk 8.8 fixed-point form, so
+    /// comparisons and renders never round through `f32`.
+    pub fn frame_rate_8_8(&self) -> u16 {
+        let mut r = Reader::new(&self.movie_header_raw);
+        let _ = Rect::read(&mut r);
+        r.u16().unwrap_or((self.frame_rate * 256.0).round() as u16)
+    }
+
     pub fn body_bytes(&self) -> Vec<u8> {
         let mut w = Writer::new();
         if self.frame_rect == self.original_rect && self.movie_header_unchanged() {
